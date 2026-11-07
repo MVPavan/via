@@ -370,25 +370,42 @@ no turn running it fails `no_active_turn`, and a steer sent while the turn is
 being submitted waits for its acceptance. On success it prints
 `{turn, delivery}` once the vendor took the input into that turn, with
 `delivery` the route's declared semantics. `--op-key K` makes the call safe to
-retry: a repeat with the same key and text returns the stored outcome and
-never sends the input twice.
+retry: a repeat with the same key and byte-identical parameters returns
+the stored outcome, success or failure,
+and never sends the input twice; the same key with other parameters is
+refused `invalid_params` (`idempotency_conflict`). `--timeout-ms MS`
+(default 30000) is how long the CLI waits for the answer; past it the CLI
+exits 4 (`daemon_unreachable`) while the input stays with the turn, so pass
+`--op-key` and repeat the call to read the outcome.
 
 Errors (exit 2): `unsupported_verb` where the route has no steer (see
-[Capabilities per route](#capabilities-per-route)); `no_active_turn` (nothing was sent);
-`steer_failed` with `data.reason: not_steerable` (the vendor refused steer in
-the turn's current phase; nothing applied) or `not_delivered` with
+[Capabilities per route](#capabilities-per-route)); `no_active_turn` (no
+turn running, or it ended first; usually nothing was sent, but it can also
+answer a request already written when the turn ended or the vendor found no
+turn to take it); `turn_mismatch` (the steer named another turn than the
+running one; nothing sent); `admission_refused` with
+`data.reason: control_lane_full` (too many steers wait at once; nothing
+sent); `steer_failed` with `data.reason: not_steerable` (the vendor refused
+steer in the turn's current phase; nothing applied), `not_delivered` with
 `data.delivery: uncertain` (the input was sent but its delivery is unknown,
-so the agent may still act on it).
+so the agent may still act on it), or `not_recorded` (the vendor took the
+input, but VIA could not record its `steer.delivered` event).
 
 Per route:
 
 - Codex: `delivery` is `queued_after_current_tool`. Codex takes the input
   after the running tool or model call ends, so a steer during a long command
-  is answered only when the command ends. `via steer` waits up to 30 s for
-  its answer; past that it exits with an error while the input stays queued
-  in the turn, so pass `--op-key` and repeat the call to read the outcome. A
-  steer sent while the agent writes its final answer may be reported
-  delivered without changing that answer, or fail `no_active_turn`.
+  is answered only when the command ends; raise `--timeout-ms` to wait it
+  out, or repeat the keyed call. A steer counts as delivered only once Codex
+  both accepted it for the running turn and recorded it in that turn; any
+  other reply is `not_delivered` (uncertain). A steer sent while the agent
+  writes its final answer may be reported delivered without changing that
+  answer, fail `no_active_turn`, or be `not_delivered` (uncertain). A steer
+  still queued when its turn ends or is cancelled is never sent. If the
+  Codex app server exits around delivery, the steer is `not_delivered`
+  (uncertain) even if Codex applied it. At most three steers wait at once
+  per turn; the next is `admission_refused`, and a cancel always gets
+  through.
 
 ### `cancel`: stop the running or a queued turn
 

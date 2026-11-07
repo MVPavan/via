@@ -3,16 +3,17 @@
 //! vendor's refusals as the steer lane reports them. The request is a
 //! plain control request: its record outlives a waiter that went away,
 //! until its reply or the connection's end, so a late reply always pairs
-//! (item 9.1). It carries no turn write token: the vendor's
-//! `expectedTurnId` precondition, not a withdrawal, keeps it out of any
-//! other turn.
+//! (item 9.1). It carries the turn's write token (C2 §2: a turn's queued
+//! steer is withdrawn when the turn ends by any path), so an input not
+//! started when its turn ends never reaches Wire; one that started is
+//! finished whole and keeps its correlation.
 
 use std::sync::Arc;
 
 use tokio::sync::oneshot;
 use via_wire::{SendOutcome, WriteBounds};
 
-use super::{Connection, Purpose, Response, RpcError, turn_steer};
+use super::{Connection, Purpose, Response, RpcError, TurnWrites, turn_steer};
 use crate::OutboundMessage;
 use crate::steer::{ControlPermit, SteerProgress, SteerRefused, SteerRequest};
 
@@ -91,7 +92,8 @@ pub fn steer_refusal(error: &RpcError) -> SteerRefused {
 
 impl Connection {
     /// Writes `request` as `turn/steer` into `turn` of `thread` under
-    /// `client`, on the control path under `bounds`. `book` receives the
+    /// `client`, on the control path under `bounds`, among the turn's
+    /// `writes` (withdrawn with them before its first byte). `book` receives the
     /// input's acknowledgement before anything is queued, so the vendor's
     /// record of it always finds it. A request the connection no longer
     /// admits is answered `NotActive` at once, nothing written.
@@ -99,7 +101,7 @@ impl Connection {
         &self,
         request: SteerRequest,
         (thread, turn): (&str, &str),
-        (client, bounds): (String, WriteBounds),
+        (client, bounds, writes): (String, WriteBounds, &mut TurnWrites),
         book: impl FnOnce(SteerAck),
     ) -> Option<SteerFlight> {
         let SteerRequest {
@@ -117,7 +119,7 @@ impl Connection {
             |id| turn_steer(id, (thread, turn), &client, &text).map(OutboundMessage::Control),
             bounds,
             Purpose::Plain,
-            None,
+            Some(writes),
         );
         let Ok(requested) = requested else {
             // An error means the steer caller went away: nobody waits.

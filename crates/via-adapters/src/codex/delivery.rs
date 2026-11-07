@@ -52,7 +52,7 @@ use super::normalize::{
     ledger_on,
 };
 use super::plan::STEER_SEMANTICS;
-use super::steer::Steers;
+use super::steer::{Replied, Steers};
 use crate::driver::latch;
 use crate::observation::{
     Acceptance, Charge, InstanceReport, Observation, ObservationItem, ObservationLoss,
@@ -1902,9 +1902,11 @@ impl Normalizing {
             return;
         }
         // via-gaz: the vendor recorded a booked steer input in the turn.
-        if let Some(steered) = steered(notification, &held.cx.steers) {
+        if let Some((client, recorded)) = steered(notification, &held.cx.steers) {
             let steers = Arc::clone(&held.cx.steers);
-            return self.steered(delivery, &steers, steered, at).await;
+            return self
+                .steered(delivery, &steers, (&client, recorded), (at, decoded_at))
+                .await;
         }
         let step = match held.normalizer.as_mut() {
             Some(normalizer) => normalizer.observe(notification, at),
@@ -1992,16 +1994,45 @@ impl Normalizing {
     }
 
     /// via-gaz: the running turn's `userMessage` item recorded its steer
-    /// input `token`, already marked acknowledged: its `steer.delivered`
-    /// goes out, and its caller learns whether it is on the session
-    /// channel in the seal's section, before the turn's end can answer it.
+    /// input `client` (`token`). It is delivered only once its valid
+    /// reply is in too (the two-fact rule): if the reply is not read yet,
+    /// the item waits for it, in decode order, until [`STEER_REPLY_WAIT`]
+    /// past its decode or the turn's seal. Delivered, its
+    /// `steer.delivered` goes out, and its caller learns whether it is on
+    /// the session channel in the seal's section, before the turn's end
+    /// can answer it; otherwise nothing goes out and a valid reply read
+    /// later finds it not recorded.
     async fn steered(
         &mut self,
         delivery: &Arc<Delivery>,
         steers: &Steers,
-        token: u64,
-        at: Instant,
+        (client, (token, mut replied)): (&str, (u64, Replied)),
+        (at, decoded_at): (Instant, Instant),
     ) {
+        let by = decoded_at + STEER_REPLY_WAIT;
+        while replied == Replied::Pending {
+            let changed = steers.changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            replied = steers.replied(client);
+            if replied != Replied::Pending {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = delivery.sealed.cancelled() => {
+                    steers.emitted(token, false);
+                    return;
+                }
+                () = &mut changed => replied = steers.replied(client),
+                () = tokio::time::sleep_until(by) => break,
+            }
+        }
+        if replied != Replied::Valid {
+            steers.emitted(token, false);
+            delivery.complete(self.tools_open());
+            return;
+        }
         let accepted = self
             .held
             .as_ref()
@@ -2206,18 +2237,28 @@ impl Normalizing {
     }
 }
 
-/// via-gaz: the token of the booked steer input whose record
-/// `notification` is (a `userMessage` item started with its client
-/// message ID), marked acknowledged at its first record.
-fn steered(notification: &Notification, steers: &Steers) -> Option<u64> {
+/// via-gaz: the booked steer input whose record `notification` is (a
+/// `userMessage` item started with its client message ID), at its first
+/// record: its client message ID, token and what is known of its reply.
+fn steered(notification: &Notification, steers: &Steers) -> Option<(String, (u64, Replied))> {
     let Notification::ItemStarted(event) = notification else {
         return None;
     };
     if event.item.kind != ItemKind::UserMessage {
         return None;
     }
-    steers.recorded(event.item.client_id.as_deref()?)
+    let client = event.item.client_id.as_deref()?;
+    steers
+        .recorded(client)
+        .map(|recorded| (client.to_owned(), recorded))
 }
+
+/// via-gaz: how long a recorded steer input waits for its reply in the
+/// turn's decode order, as a decline waits for its reply's write
+/// ([`DECLINE_DEADLINE`]). The vendor writes the reply as it queues the
+/// input, so it is normally read before the item; past this the input is
+/// not delivered.
+const STEER_REPLY_WAIT: std::time::Duration = DECLINE_DEADLINE;
 
 /// Releases a staged charge no entry took, when dropped.
 struct Unstage(Arc<Registration>);

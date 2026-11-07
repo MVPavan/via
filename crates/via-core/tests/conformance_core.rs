@@ -4391,6 +4391,10 @@ fn codex_keyed_steer_replays_its_delivery() {
         case.signal(launch);
         let envelope = daemon.wait(&session, 1).await;
         assert_eq!(envelope["state"], "completed", "{envelope}");
+        // via-gaz r1 #5: after the turn settled, the key still answers
+        // with the stored outcome.
+        let settled = steer().await.expect("the stored outcome");
+        assert_eq!(settled, first);
         let delivered = events(&daemon, &session)
             .await
             .into_iter()
@@ -4400,6 +4404,174 @@ fn codex_keyed_steer_replays_its_delivery() {
         daemon.close(&session).await;
         daemon.shutdown().await;
         assert_eq!(case.reads(launch), 7, "one turn/steer, never a second");
+    });
+}
+
+/// `c2_steer`'s copy for the two-fact cases (steps one-based): gate `tool`
+/// (step 18) right after the tool started, then the steer's `turn/steer`,
+/// the steered `userMessage` item before any reply, and the reply line
+/// `answer`; then `then`.
+fn c2_recorded_first(answer: &str, then: Vec<Value>) -> Value {
+    let mut replay = core_codex::replay("c2_steer");
+    let steps = replay["steps"].as_array().unwrap().clone();
+    assert_eq!(
+        steps[17]["expect"]["line"]["method"], "turn/steer",
+        "the c2_steer fixture changed"
+    );
+    let item = |at: usize| {
+        let line = steps[at]["emit"]["line"].as_str().unwrap();
+        assert!(
+            line.contains("\"clientId\":${client}"),
+            "the c2_steer fixture changed"
+        );
+        steps[at].clone()
+    };
+    let mut copy: Vec<Value> = steps[..17].to_vec();
+    copy.push(json!({"await_signal":{"signal":"SIGUSR1"}}));
+    copy.extend([steps[17].clone(), item(21), item(22)]);
+    copy.push(json!({"emit": {"line": answer}}));
+    copy.extend(then);
+    replay["steps"] = Value::Array(copy);
+    replay
+}
+
+/// The steer of a two-fact case's first gate, keyed `k-1`, and its repeat.
+struct KeyedCase {
+    daemon: Daemon,
+    session: SessionId,
+    launch: u64,
+}
+
+impl KeyedCase {
+    async fn open(root: &Path, case: &core_codex::CodexCase) -> Self {
+        let daemon = Daemon::open_with(root, case.config());
+        let session = daemon.spawn(C2_PROMPT, &codex_spawn(case, 60_000)).await;
+        let launch = case.at(18).await;
+        case.signal(launch);
+        Self {
+            daemon,
+            session,
+            launch,
+        }
+    }
+
+    async fn steer(&self) -> Result<Value, via_core::ApiError> {
+        let raw = json!({"session":self.session,"handle":HANDLE,
+                         "text":"Also include token VIA_STEER_159 in your final answer.",
+                         "op_key":"k-1"});
+        let params = serde_json::from_value(raw.clone()).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            self.daemon.engine.steer(params, &raw.to_string()),
+        )
+        .await
+        .unwrap()
+    }
+}
+
+/// The uncertain `steer_failed` a reply that is no valid one leaves.
+#[track_caller]
+fn uncertain(answer: Result<Value, via_core::ApiError>) -> via_core::ApiError {
+    // An `Ok` here is a success: never one.
+    let error = answer.unwrap_err();
+    assert_eq!(
+        (
+            error.kind,
+            &error.data()["reason"],
+            &error.data()["delivery"]
+        ),
+        ("steer_failed", &json!("not_delivered"), &json!("uncertain")),
+        "{error:?}"
+    );
+    error
+}
+
+/// via-gaz r1 #2 (two-fact rule), through Engine: Codex records the steered
+/// input, then its reply names another turn. The record alone never
+/// delivers it: the keyed steer is the uncertain `steer_failed`, no
+/// `steer.delivered` exists, the generation fails `protocol` (its cleanup
+/// interrupt goes out), and the key's repeat replays that failure.
+#[test]
+fn codex_keyed_steer_recorded_then_contradicted_replays_its_failure() {
+    const NAME: &str = "c2_steer";
+    let Some(root) = child(
+        "codex_keyed_steer_recorded_then_contradicted_replays_its_failure",
+        &no_fake(),
+        &[],
+    ) else {
+        return;
+    };
+    let then = vec![
+        json!({"expect": {"line": {"method": "turn/interrupt"}, "capture": {"interrupt": "/id"}}}),
+        json!({"emit": {"line": "{\"id\":${interrupt},\"result\":{}}"}}),
+        json!({"await_eof": {}}),
+    ];
+    let reply =
+        "{\"id\":${steer},\"result\":{\"turnId\":\"019a0000-0000-7000-8000-000000200009\"}}";
+    let case = codex_case(&root, NAME, c2_recorded_first(reply, then));
+    run(async {
+        let keyed = KeyedCase::open(&root, &case).await;
+        let first = uncertain(keyed.steer().await);
+        let envelope = keyed.daemon.wait(&keyed.session, 1).await;
+        assert_eq!(envelope["state"], "failed", "{envelope}");
+        assert_eq!(class(&envelope), "protocol", "{envelope}");
+        let repeat = uncertain(keyed.steer().await);
+        assert_eq!(repeat.message, first.message);
+        assert!(
+            !events(&keyed.daemon, &keyed.session)
+                .await
+                .iter()
+                .any(|event| event["type"] == "steer.delivered")
+        );
+        keyed.daemon.close(&keyed.session).await;
+        keyed.daemon.shutdown().await;
+        let _ = keyed.launch;
+    });
+}
+
+/// via-gaz r1 #2, through Engine: Codex records the steered input, then
+/// its reply is no `{turnId}`. The keyed steer is the uncertain
+/// `steer_failed`, no `steer.delivered` exists, the turn completes, and
+/// the key's repeat after settlement replays the failure with no second
+/// `turn/steer`.
+#[test]
+fn codex_keyed_steer_recorded_then_malformed_replays_its_failure() {
+    const NAME: &str = "c2_steer";
+    let Some(root) = child(
+        "codex_keyed_steer_recorded_then_malformed_replays_its_failure",
+        &no_fake(),
+        &[],
+    ) else {
+        return;
+    };
+    let steps = core_codex::replay(NAME)["steps"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let mut then = vec![steps[19].clone(), steps[20].clone()];
+    then.extend(steps[23..].iter().cloned());
+    let reply = "{\"id\":${steer},\"result\":{\"turnId\":7}}";
+    let case = codex_case(&root, NAME, c2_recorded_first(reply, then));
+    run(async {
+        let keyed = KeyedCase::open(&root, &case).await;
+        let first = uncertain(keyed.steer().await);
+        let envelope = keyed.daemon.wait(&keyed.session, 1).await;
+        assert_eq!(envelope["state"], "completed", "{envelope}");
+        let repeat = uncertain(keyed.steer().await);
+        assert_eq!(repeat.message, first.message);
+        assert!(
+            !events(&keyed.daemon, &keyed.session)
+                .await
+                .iter()
+                .any(|event| event["type"] == "steer.delivered")
+        );
+        keyed.daemon.close(&keyed.session).await;
+        keyed.daemon.shutdown().await;
+        assert_eq!(
+            case.reads(keyed.launch),
+            7,
+            "one turn/steer, never a second"
+        );
     });
 }
 

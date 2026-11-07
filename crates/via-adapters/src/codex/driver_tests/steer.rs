@@ -5,6 +5,9 @@
 //! item with the same `clientId`, at its next step. A steer never becomes a
 //! new turn, and every steer still waiting when the turn ends is answered.
 
+use via_routes::codex::testing::{TestStdio, WriteState};
+
+use super::super::driver::STEER_SHARE;
 use super::*;
 use crate::{Observation, SteerDelivery, SteerError, SteerInput, SteerToken, VendorTurnId};
 
@@ -26,7 +29,26 @@ struct Steering {
 }
 
 async fn steering(rig: &Rig, wall: Duration) -> Steering {
-    let mut vendor = rig.script();
+    steering_over(rig, wall, rig.script()).await
+}
+
+/// [`steering`] over a VIA-to-vendor pipe of `capacity` bytes, with its
+/// Wire seam: a vendor that stops reading holds VIA's writer.
+async fn steering_within(rig: &Rig, capacity: usize) -> (Steering, Arc<TestStdio>) {
+    let (vendor, stdio) = rig
+        .set
+        .codex
+        .as_ref()
+        .unwrap()
+        .servers()
+        .script_within(capacity);
+    (
+        steering_over(rig, Duration::from_secs(600), vendor).await,
+        stdio,
+    )
+}
+
+async fn steering_over(rig: &Rig, wall: Duration, mut vendor: VendorEnds) -> Steering {
     let (driver, observations, _cancel) = rig.session();
     let running = run_timed(
         &driver,
@@ -63,11 +85,20 @@ fn steer(
     token: u64,
     expected: Option<&str>,
 ) -> JoinHandle<Result<SteerDelivery, SteerError>> {
+    steer_input(driver, (1, token), (expected, "also"))
+}
+
+/// A steer of turn `turn` with `token` and `text`, naming `expected`.
+fn steer_input(
+    driver: &Arc<SessionDriver>,
+    (turn, token): (u32, u64),
+    (expected, text): (Option<&str>, &str),
+) -> JoinHandle<Result<SteerDelivery, SteerError>> {
     let driver = Arc::clone(driver);
     let input = SteerInput {
-        turn: TurnNumber::try_from(1).unwrap(),
+        turn: TurnNumber::try_from(turn).unwrap(),
         token: SteerToken::new(token),
-        text: "also".to_owned(),
+        text: text.to_owned(),
         expected_vendor_turn: expected.map(|id| VendorTurnId::try_from(id.to_owned()).unwrap()),
     };
     tokio::spawn(async move { driver.steer(input).await })
@@ -453,4 +484,392 @@ async fn steer_waiting_at_the_wall() {
         other => panic!("not the wall's deadline: {other:?}"),
     }
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+}
+
+/// via-gaz r1 #2 (two-fact rule): the vendor records the input, then its
+/// reply names another turn. The record alone never delivers it: the
+/// generation fails `protocol`, the steer is `NotDelivered`, and no
+/// `steer.delivered` goes out.
+#[tokio::test]
+async fn steer_recorded_then_a_reply_naming_another_turn_is_not_delivered() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&user_message(&client)).await;
+    turn.vendor
+        .emit(&json!({"id": line["id"], "result": {"turnId": "turn-other"}}))
+        .await;
+    assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    let end = ended(turn.running).await;
+    assert!(
+        matches!(&end.outcome, Err(AdapterError::Route(failure))
+            if matches!(failure.cause, RouteError::Protocol { .. })),
+        "{:?}",
+        end.outcome
+    );
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r1 #2: the vendor records the input, then its reply is no
+/// `{turnId}`: nothing proves it queued, so `NotDelivered`, no
+/// `steer.delivered`.
+#[tokio::test]
+async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&user_message(&client)).await;
+    turn.vendor
+        .emit(&json!({"id": line["id"], "result": {"turnId": 7}}))
+        .await;
+    assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("completed")).await;
+    let _end = ended(turn.running).await;
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r1 #2: the vendor records the input, then refuses it: a
+/// refusal is no valid reply, so the input is uncertain (`NotDelivered`),
+/// never delivered, whatever the refusal says.
+#[tokio::test]
+async fn steer_recorded_then_refused_is_not_delivered() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&user_message(&client)).await;
+    turn.vendor
+        .emit(&steer_refusal(&line, "no active turn to steer"))
+        .await;
+    assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r1 #5 (`NotRecorded`): the vendor records the input and its
+/// valid reply comes only past the record's wait: the vendor took it, but
+/// no `steer.delivered` went out, so `NotRecorded` with the delivery a
+/// success would give. The turn goes on.
+#[tokio::test(start_paused = true)]
+async fn steer_reply_after_the_record_wait_is_not_recorded() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&user_message(&client)).await;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    turn.vendor.emit(&steer_reply(&line)).await;
+    assert_eq!(
+        answered(steered).await,
+        Err(SteerError::NotRecorded { delivery: queued() })
+    );
+    assert!(delivered(&mut turn.observations).is_empty());
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("completed")).await;
+    assert!(ended(turn.running).await.outcome.is_ok());
+}
+
+/// via-gaz r1 #3, #5 (documented limitation): the vendor recorded the
+/// input, and the server's stdout ends before its reply. With no valid
+/// reply the input is `NotDelivered` (uncertain), never delivered, and no
+/// `steer.delivered` goes out.
+#[tokio::test]
+async fn steer_recorded_when_the_server_dies_is_not_delivered() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (_line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&user_message(&client)).await;
+    turn.vendor.end_stdout().await;
+    let end = tokio::time::timeout(Duration::from_secs(30), turn.running.task)
+        .await
+        .expect("the turn ended")
+        .unwrap()
+        .0;
+    assert!(end.outcome.is_err(), "{:?}", end.outcome);
+    assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r1 #5: a written steer awaiting its reply when the server's
+/// stdout ends: `NotDelivered`.
+#[tokio::test]
+async fn steer_pending_when_the_server_dies_is_not_delivered() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (_line, _client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.end_stdout().await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(30), steered)
+            .await
+            .expect("the steer is answered")
+            .unwrap(),
+        Err(SteerError::NotDelivered)
+    );
+}
+
+/// via-gaz r1 #5: two steers with the same text at once are two inputs:
+/// distinct client message IDs, each delivered by its own record, in
+/// either order, each with its own token.
+#[tokio::test]
+async fn concurrent_identical_steers_are_delivered_apart() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let first = steer(&turn.driver, 1, None);
+    let (first_line, first_client) = steer_written(&mut turn.vendor).await;
+    let second = steer(&turn.driver, 2, None);
+    let (second_line, second_client) = steer_written(&mut turn.vendor).await;
+    assert_ne!(first_client, second_client);
+    turn.vendor.emit(&steer_reply(&first_line)).await;
+    turn.vendor.emit(&steer_reply(&second_line)).await;
+    turn.vendor.emit(&user_message(&second_client)).await;
+    assert_eq!(answered(second).await, Ok(queued()));
+    assert!(!first.is_finished(), "the other record is not its own");
+    turn.vendor.emit(&user_message(&first_client)).await;
+    assert_eq!(answered(first).await, Ok(queued()));
+    let mut tokens = delivered(&mut turn.observations);
+    tokens.sort_unstable();
+    assert_eq!(tokens, vec![1, 2]);
+}
+
+/// via-gaz r1 #5 (C2 `SteerInput.turn`): a steer naming another turn
+/// number than the running one is `TurnMismatch`, nothing written.
+#[tokio::test]
+async fn steer_of_another_turn_number_is_a_mismatch() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    assert_eq!(
+        answered(steer_input(&turn.driver, (2, 1), (None, "also"))).await,
+        Err(SteerError::TurnMismatch)
+    );
+    assert!(turn.vendor.silent(Duration::from_millis(200)).await);
+}
+
+/// The steers held behind VIA's writer: the vendor stops reading, a first
+/// steer with a long text starts writing into the full pipe, and a second
+/// one is queued behind it, never handed to Wire.
+struct Held {
+    first: JoinHandle<Result<SteerDelivery, SteerError>>,
+    second: JoinHandle<Result<SteerDelivery, SteerError>>,
+}
+
+async fn hold_writer(turn: &Steering, stdio: &TestStdio) -> Held {
+    let writes = stdio.writes();
+    let first = steer_input(&turn.driver, (1, 1), (None, &"x".repeat(8 * 1024)));
+    let by = Instant::now() + Duration::from_secs(5);
+    while stdio.write_state(writes + 1) != Some(WriteState::Started) {
+        assert!(Instant::now() < by, "the first steer never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let second = steer(&turn.driver, 2, None);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(stdio.writes(), writes + 1, "the second is held unstarted");
+    assert!(!second.is_finished());
+    Held { first, second }
+}
+
+/// Reads every line VIA writes from now until it is silent: the started
+/// steer is finished whole, and no other `turn/steer` follows.
+async fn no_steer_after_the_started_one(vendor: &mut VendorEnds) -> Vec<Value> {
+    let mut lines = Vec::new();
+    while let Ok(Some(line)) = tokio::time::timeout(Duration::from_millis(500), vendor.next()).await
+    {
+        lines.push(line);
+    }
+    let steers: Vec<_> = lines
+        .iter()
+        .filter(|line| line["method"] == "turn/steer")
+        .collect();
+    assert_eq!(steers.len(), 1, "{lines:?}");
+    assert_eq!(
+        steers[0]["params"]["input"][0]["text"]
+            .as_str()
+            .map(str::len),
+        Some(8 * 1024)
+    );
+    lines
+}
+
+/// Both held steers end unanswered by the vendor, never delivered.
+async fn neither_delivered(held: Held) {
+    for steered in [held.first, held.second] {
+        let answer = answered(steered).await;
+        assert!(
+            matches!(
+                answer,
+                Err(SteerError::NotDelivered | SteerError::NoActiveTurn)
+            ),
+            "{answer:?}"
+        );
+    }
+}
+
+/// via-gaz r1 #1 (C2 §2 withdrawal): the turn completes while a steer is
+/// queued behind VIA's held writer; once the writer is free, the started
+/// steer is finished whole and the queued one never goes out.
+#[tokio::test]
+async fn a_queued_steer_is_withdrawn_when_the_turn_completes() {
+    let rig = Rig::new();
+    let (mut turn, stdio) = steering_within(&rig, 256).await;
+    let held = hold_writer(&turn, &stdio).await;
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("completed")).await;
+    let end = ended(turn.running).await;
+    assert!(end.outcome.is_ok(), "{:?}", end.outcome);
+    neither_delivered(held).await;
+    no_steer_after_the_started_one(&mut turn.vendor).await;
+}
+
+/// via-gaz r1 #1: a cancel's order withdraws the queued steer before its
+/// interrupt is queued; the interrupt still goes out, the steer never.
+#[tokio::test]
+async fn a_queued_steer_is_withdrawn_when_the_turn_is_cancelled() {
+    let rig = Rig::new();
+    let (mut turn, stdio) = steering_within(&rig, 256).await;
+    let held = hold_writer(&turn, &stdio).await;
+    turn.running.stop.send_replace(Some(order(
+        crate::StopCause::Cancel,
+        Instant::now() + Duration::from_secs(3),
+    )));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("interrupted")).await;
+    let end = ended(turn.running).await;
+    assert_eq!(
+        end.terminal.as_ref().map(|terminal| terminal.status),
+        Some(crate::VendorTerminalStatus::Interrupted)
+    );
+    neither_delivered(held).await;
+    let lines = no_steer_after_the_started_one(&mut turn.vendor).await;
+    assert!(
+        lines.iter().any(|line| line["method"] == "turn/interrupt"),
+        "{lines:?}"
+    );
+}
+
+/// via-gaz r1 #1: a forced stop ends the turn with a steer queued behind
+/// the held writer; the queued steer never goes out.
+#[tokio::test]
+async fn a_queued_steer_is_withdrawn_when_the_turn_is_forced() {
+    let rig = Rig::new();
+    let (mut turn, stdio) = steering_within(&rig, 256).await;
+    let held = hold_writer(&turn, &stdio).await;
+    turn.running.force.send_replace(Some(Instant::now()));
+    let end = ended(turn.running).await;
+    assert!(end.outcome.is_err(), "{:?}", end.outcome);
+    neither_delivered(held).await;
+    no_steer_after_the_started_one(&mut turn.vendor).await;
+}
+
+/// via-gaz r1 #1: the turn's `run_turn` is dropped with a steer queued
+/// behind the held writer; the queued steer never goes out.
+#[tokio::test]
+async fn a_queued_steer_is_withdrawn_when_the_turn_is_dropped() {
+    let rig = Rig::new();
+    let (mut turn, stdio) = steering_within(&rig, 256).await;
+    let held = hold_writer(&turn, &stdio).await;
+    abandon(turn.running).await;
+    neither_delivered(held).await;
+    no_steer_after_the_started_one(&mut turn.vendor).await;
+}
+
+/// The vendor's `turn/steer` line, whatever its text.
+async fn any_steer(vendor: &mut VendorEnds) -> Value {
+    read_method(vendor, "turn/steer").await
+}
+
+/// via-gaz r1 #4 (C2 §2): steers take the control budget less the
+/// cleanup's reserved room. Three written and unanswered fill the steer
+/// share's bytes (each is charged its line's maximum), so a fourth is
+/// `OverCapacity` and nothing is written; one answered frees its share.
+#[tokio::test]
+async fn steers_past_their_byte_share_are_over_capacity() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let mut lines = Vec::new();
+    let mut waiting = Vec::new();
+    for token in 1..=3 {
+        waiting.push(steer(&turn.driver, token, None));
+        lines.push(steer_written(&mut turn.vendor).await.0);
+    }
+    assert_eq!(
+        answered(steer(&turn.driver, 4, None)).await,
+        Err(SteerError::OverCapacity)
+    );
+    assert!(turn.vendor.silent(Duration::from_millis(200)).await);
+    turn.vendor
+        .emit(&steer_refusal(&lines[0], "no active turn to steer"))
+        .await;
+    assert_eq!(
+        answered(waiting.remove(0)).await,
+        Err(SteerError::NoActiveTurn)
+    );
+    let fifth = steer(&turn.driver, 5, None);
+    steer_written(&mut turn.vendor).await;
+    drop(fifth);
+}
+
+/// via-gaz r1 #4: one steer whose line could take more than the steer
+/// share is `OverCapacity` before anything is written; the longest that
+/// fits is written.
+#[tokio::test]
+async fn a_steer_past_the_byte_share_is_over_capacity() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let base = via_routes::codex::turn_steer_len("");
+    let fits = "a".repeat(STEER_SHARE.1 - base);
+    assert_eq!(via_routes::codex::turn_steer_len(&fits), STEER_SHARE.1);
+    let over = format!("{fits}a");
+    assert_eq!(
+        answered(steer_input(&turn.driver, (1, 1), (None, &over))).await,
+        Err(SteerError::OverCapacity)
+    );
+    assert!(turn.vendor.silent(Duration::from_millis(200)).await);
+    let _fitting = steer_input(&turn.driver, (1, 2), (None, &fits));
+    let line = any_steer(&mut turn.vendor).await;
+    assert_eq!(
+        line["params"]["input"][0]["text"].as_str().map(str::len),
+        Some(fits.len())
+    );
+}
+
+/// via-gaz r1 #4: with the steer share full, a cancel still goes out: its
+/// interrupt has its own reserved room, and the turn ends interrupted and
+/// acknowledged.
+#[tokio::test]
+async fn a_cancel_goes_out_while_steers_fill_their_share() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let mut waiting = Vec::new();
+    for token in 1..=3 {
+        waiting.push(steer(&turn.driver, token, None));
+        steer_written(&mut turn.vendor).await;
+    }
+    assert_eq!(
+        answered(steer(&turn.driver, 4, None)).await,
+        Err(SteerError::OverCapacity)
+    );
+    turn.running.stop.send_replace(Some(order(
+        crate::StopCause::Cancel,
+        Instant::now() + Duration::from_secs(3),
+    )));
+    let interrupt = read_method(&mut turn.vendor, "turn/interrupt").await;
+    turn.vendor
+        .emit(&json!({"id": interrupt["id"], "result": {}}))
+        .await;
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("interrupted")).await;
+    let acknowledged = turn.running.acknowledged.clone();
+    let end = ended(turn.running).await;
+    assert_eq!(
+        end.terminal.as_ref().map(|terminal| terminal.status),
+        Some(crate::VendorTerminalStatus::Interrupted)
+    );
+    assert!(*acknowledged.borrow(), "the cancel was acknowledged");
+    for steered in waiting {
+        assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    }
 }

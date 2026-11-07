@@ -1706,7 +1706,8 @@ fn activate(
     if state.closed {
         return None;
     }
-    let (steer, receiver) = via_routes::steer::steer_lane(via_routes::codex::turn_steer_len);
+    let (steer, receiver) =
+        via_routes::steer::steer_lane_within(via_routes::codex::turn_steer_len, STEER_SHARE);
     let active = Active::new(turn, steer, close);
     let emissions = Arc::clone(&active.emissions);
     state.active = Some(active);
@@ -2481,7 +2482,11 @@ async fn run_started(
         start: start_id,
         delivery: &delivery,
     };
-    let cut = wait(facts, (start, &accepted_turn), (orders, force), steering).await;
+    let steer = (steering, &mut *writes);
+    let cut = wait(facts, (start, &accepted_turn), (orders, force), steer).await;
+    // C2 §2: no steer of the turn starts after its wait ended, however it
+    // ended; a started one is finished whole.
+    writes.canceller().cancel();
     cut_seam().await;
     let end = settle_turn(facts, (start, &accepted_turn), orders, cut);
     with_undecoded(end, &start.thread.registration).await
@@ -2778,7 +2783,7 @@ async fn wait(
     facts: &Turn<'_>,
     (start, accepted): (&Started<'_>, &Accepted<'_>),
     (orders, force): (&mut Orders, &mut ForceWatch),
-    steering: &mut Steering,
+    (steering, writes): (&mut Steering, &mut TurnWrites),
 ) -> Cut {
     ordered_seam().await;
     let failing = start.connection.failing();
@@ -2822,6 +2827,10 @@ async fn wait(
             () = detaching, if draining.is_some() => {}
             () = changed, if ending.is_some() => {}
             found = orders.ordered(), if ending.is_none() => {
+                // via-gaz (C2 §2): a stopped turn takes no more steer
+                // input; its unstarted ones are withdrawn before its
+                // interrupt is queued.
+                writes.canceller().cancel();
                 start.connection.interrupt(
                     &start.thread.lease,
                     accepted.start,
@@ -2839,11 +2848,23 @@ async fn wait(
             }
             () = sleep_until(loss_at), if loss_at.is_some() => return Cut::LossDeadline,
             event = steering.next() => {
-                serve_steer(facts, (start, accepted), orders.wall, steering, event);
+                let stopping = ending.is_some();
+                serve_steer(facts, (start, accepted), (orders.wall, stopping), (steering, writes), event);
             }
         }
     }
 }
+
+/// via-gaz (C2 §2 independent lanes): the turn's steers take the control
+/// budget less the room reserved for its cleanup intents, one interrupt
+/// and one unsubscribe at their maximum encodings, which steer can never
+/// use; past it a steer is refused `OverCapacity` before it is queued.
+pub(super) const STEER_SHARE: (usize, usize) = (
+    via_routes::CONTROL_COMMANDS - 2,
+    via_routes::CONTROL_BYTES
+        - via_routes::codex::TURN_INTERRUPT_MAX
+        - via_routes::codex::THREAD_UNSUBSCRIBE_MAX,
+);
 
 /// The reply of a `turn/steer` naming another turn than the running one
 /// (packet §3: conflicting returned turn IDs are protocol failure).
@@ -2851,15 +2872,16 @@ const STEER_CONTRADICTED: &str = "the turn/steer reply names another turn";
 
 /// One steer event of the accepted turn's wait (via-gaz, packet §3
 /// Steer). An admitted input naming another vendor turn is
-/// `TurnMismatch`; once the turn's terminal is retained, `NotActive`;
-/// otherwise it is written as `turn/steer` of the running turn under its
-/// client message ID, by the turn's wall. A reply naming another turn
+/// `TurnMismatch`; once a stop order stands (`stopping`) or the turn's
+/// terminal is retained, `NotActive`; otherwise it is written as
+/// `turn/steer` of the running turn under its client message ID, by the
+/// turn's wall, among the turn's `writes`. A reply naming another turn
 /// fails the generation `protocol`, as a contradicted start does.
 fn serve_steer(
     facts: &Turn<'_>,
     (start, accepted): (&Started<'_>, &Accepted<'_>),
-    wall: Deadline,
-    steering: &mut Steering,
+    (wall, stopping): (Deadline, bool),
+    (steering, writes): (&mut Steering, &mut TurnWrites),
     event: SteerEvent,
 ) {
     match event {
@@ -2871,7 +2893,7 @@ fn serve_steer(
             {
                 return via_routes::codex::refuse(request, via_routes::SteerRefused::TurnMismatch);
             }
-            if accepted.delivery.decided() || accepted.delivery.draining().is_some() {
+            if stopping || accepted.delivery.decided() || accepted.delivery.draining().is_some() {
                 return via_routes::codex::refuse(request, via_routes::SteerRefused::NotActive);
             }
             let client = format!("via-steer-{}-{}", facts.number.get(), request.token);
@@ -2882,7 +2904,7 @@ fn serve_steer(
             steering.write(
                 request,
                 (start.connection, &start.thread.id, &accepted.id),
-                (client, bounds),
+                (client, bounds, writes),
             );
         }
         SteerEvent::Read(index, Read::Written(outcome)) => steering.written(index, outcome.ok()),

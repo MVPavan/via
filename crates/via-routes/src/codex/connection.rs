@@ -419,6 +419,12 @@ impl TurnWrites {
     pub fn canceller(&self) -> WriteCanceller {
         WriteCanceller(Arc::clone(&self.cancel))
     }
+
+    /// Test builds: how many of the turn's handed writes the token holds.
+    #[cfg(all(test, feature = "test-failpoints"))]
+    pub(super) fn tickets(&self) -> usize {
+        self.cancel.tickets()
+    }
 }
 
 /// Cancels one turn's writes as its [`TurnWrites`] drop would, from

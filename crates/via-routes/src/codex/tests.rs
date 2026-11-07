@@ -51,6 +51,26 @@ fn settings(instructions: Option<&str>) -> ThreadSettings<'_> {
     }
 }
 
+/// via-gaz r1 #4: the cleanup room reserved from steer bounds the
+/// longest `turn/interrupt` and `thread/unsubscribe` lines, IDs at their
+/// limit and escaped at six bytes a byte.
+#[test]
+fn reserved_cleanup_room_bounds_its_lines() {
+    let ids = "\u{1}".repeat(crate::SHORT_FIELD_MAX);
+    let interrupt = turn_interrupt(cid(i64::MAX), &ids, &ids).unwrap();
+    assert!(
+        interrupt.len() <= TURN_INTERRUPT_MAX,
+        "{} bytes",
+        interrupt.len()
+    );
+    let unsubscribe = thread_unsubscribe(cid(i64::MAX), &ids).unwrap();
+    assert!(
+        unsubscribe.len() <= THREAD_UNSUBSCRIBE_MAX,
+        "{} bytes",
+        unsubscribe.len()
+    );
+}
+
 /// Packet §1–§3: every request VIA writes, exactly, as the fixtures
 /// expect it: `clientInfo` `via` with no capability or opt-out, the
 /// never-ask settings on every thread and turn, explicit nulls where VIA

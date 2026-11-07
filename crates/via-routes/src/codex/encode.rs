@@ -283,6 +283,18 @@ pub fn turn_steer_len(text: &str) -> usize {
     crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD)
 }
 
+/// The most bytes a `turn/interrupt` line takes: its members and a
+/// 20-digit request ID, and its two IDs at [`crate::SHORT_FIELD_MAX`]
+/// bytes each, escaped at six bytes per byte. Its room in a driver's
+/// control budget is reserved from steer (C2 §2 independent lanes).
+pub const TURN_INTERRUPT_MAX: usize = 256 + 2 * 6 * crate::SHORT_FIELD_MAX;
+
+/// The most bytes a `thread/unsubscribe` line takes: its members and a
+/// 20-digit request ID, and its thread ID at [`crate::SHORT_FIELD_MAX`]
+/// bytes, escaped at six bytes per byte; reserved from steer as
+/// [`TURN_INTERRUPT_MAX`] is.
+pub const THREAD_UNSUBSCRIBE_MAX: usize = 256 + 6 * crate::SHORT_FIELD_MAX;
+
 /// `turn/interrupt` of one turn.
 pub fn turn_interrupt(
     id: ClientId,

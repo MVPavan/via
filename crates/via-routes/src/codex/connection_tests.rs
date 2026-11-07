@@ -288,6 +288,37 @@ async fn turn_writes_guard_withdraws_on_drop() {
     assert_eq!(next.written.await.unwrap(), SendOutcome::Written);
 }
 
+/// via-gaz: a turn's guard keeps only the tickets a withdrawal can still
+/// stop. A turn's steers write all its life, so its finished writes are
+/// pruned as the next is handed: the token stays bounded.
+#[tokio::test]
+async fn turn_writes_guard_prunes_finished_tickets() {
+    let mut vendor = Vendor::open(64 * 1024);
+    let mut writes = TurnWrites::new(&vendor.connection);
+    for n in 0..20 {
+        let requested = vendor
+            .connection
+            .request(
+                |id| {
+                    Ok(OutboundMessage::Control(
+                        format!(
+                            "{{\"id\":{},\"method\":\"turn/steer\",\"params\":{{\"n\":{n}}}}}\n",
+                            id.get()
+                        )
+                        .into_bytes(),
+                    ))
+                },
+                start_by(),
+                Purpose::Plain,
+                Some(&mut writes),
+            )
+            .unwrap();
+        assert_eq!(vendor.read().await["params"]["n"], n);
+        assert_eq!(requested.written.await.unwrap(), SendOutcome::Written);
+    }
+    assert!(writes.tickets() <= 1, "{} tickets kept", writes.tickets());
+}
+
 /// Item 12.2: the guard withdraws on unwinding as on a drop.
 #[tokio::test]
 async fn turn_writes_guard_withdraws_on_panic() {

@@ -278,7 +278,9 @@ running adapter's version at that turn's `turn.started` commit.
 
 ### 3.4 `steer` — input into the active turn
 
-CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K]`
+CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K] [--timeout-ms MS]`
+(`--timeout-ms`, default 30000, bounds only the CLI's wait for the reply and
+is not sent; past it the CLI exits 4 and the steer proceeds in the daemon.)
 
 Result: `{turn, delivery}`; `delivery` is `injected` or the declared partial
 semantics (§4.1). Steer on an idle session is `no_active_turn`; a steer
