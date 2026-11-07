@@ -1062,8 +1062,8 @@ queued cancellation whose retry commits stays `cancelled`.
 ### 8.1 Request errors (JSON-RPC `error`, stable `code` and `data.kind`)
 
 ```json
-{"jsonrpc":"2.0","id":7,"error":{"code":-32006,"message":"steer is unsupported on route claude-cli",
- "data":{"kind":"unsupported_verb","verb":"steer","harness":"claude","route":"claude-cli"}}}
+{"jsonrpc":"2.0","id":7,"error":{"code":-32006,"message":"steer is unsupported on route opencode-serve",
+ "data":{"kind":"unsupported_verb","verb":"steer","harness":"opencode","route":"opencode-serve"}}}
 ```
 
 | Code | `kind` | When |

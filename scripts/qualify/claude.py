@@ -1992,58 +1992,154 @@ def launches_gone(case, name, sampler):
         case.check(name, bool(states) and not any(states), {"launches": len(states)})
 
 
+def steer_transcript(path, marker):
+    """Vendor-turn evidence for one session's transcript: `vendor_turns`,
+    the distinct assistant messages that ended a turn (stop_reason
+    `end_turn`); `marker_records`, the user records holding `marker` (a
+    steer Claude took, merged or as a turn of its own); and
+    `after_marker`, the assistant messages recorded after the first of
+    them (a turn of its own for the steer, or the merged turn going on).
+    Only those counts are kept, never text. An unparsable line is counted
+    (`unparsable`); any makes the evidence incomplete."""
+    ended, after, markers, unparsable, seen = set(), set(), 0, 0, False
+    with open(path) as file:
+        for line in file:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                unparsable += 1
+                continue
+            if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            message = entry.get("message")
+            if not isinstance(message, dict):
+                continue
+            if entry.get("type") == "user" and marker in json.dumps(message.get("content")):
+                markers += 1
+                seen = True
+            elif entry.get("type") == "assistant":
+                ident = message.get("id")
+                if seen:
+                    after.add(ident)
+                if message.get("stop_reason") == "end_turn":
+                    ended.add(ident)
+    return {"vendor_turns": len(ended), "marker_records": markers,
+            "after_marker": len(after), "unparsable": unparsable}
+
+
+def steer_evidence(run, case, label, envelope, marker):
+    """`steer_transcript` of the envelope's session, recorded as evidence,
+    or None (with a not_observable check) when it cannot be read whole."""
+    path = vendor_transcript(run, envelope["vendor_session_id"])
+    found = None if path is None else steer_transcript(path, marker)
+    write_json(case.dir / f"{label}-transcript.json", found)
+    if found is None or found["unparsable"]:
+        case.not_observable(f"{label}: vendor transcript", f"not readable whole: {found}")
+        return None
+    return found
+
+
+def steer_reply(run, case, label, session, marker, results, key=None):
+    """`via steer` with the case's text; (rc, reply, error) into `results`."""
+    extra = () if key is None else ("--op-key", key)
+    results[label] = run.via_call(
+        case.dir, label, "steer", session, "--text",
+        f"Also include the word {marker} in your final reply.", *extra, "--json",
+        timeout=200, handle=run.handles[session])
+
+
+def await_bash(run, case, label, session):
+    """Polls status until Bash runs in the session's turn, or it ended."""
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline and not INTERRUPTED:
+        status = run.status(case, label, session)
+        if status["progress"] is not None and "Bash" in status["progress"]["running_tools"]:
+            return True
+        if status["turns"][-1]["state"] in TERMINAL:
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def spawn_background(run, case, label, ws, prompt):
+    """A background spawn; its receipt, or None with a failed check."""
+    run.budget_guard()
+    run.latch_pending(case, label)
+    _, receipt, err = run.via_call(
+        case.dir, f"{label}-receipt", "spawn", "--json", "--harness", "claude", "--model",
+        run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt", prompt)
+    if receipt is None:
+        case.check(f"{label}: spawn accepted", False, err)
+        return None
+    conform(receipt, "spawn receipt", f"{label} receipt")
+    run.keep_handle(case, receipt)
+    return receipt
+
+
+def settle(run, case, label, receipt, sampler):
+    """The turn's envelope, accounted; Blocked when there is none."""
+    _, envelope, err = run.via_call(case.dir, f"{label}-envelope", "wait", receipt["turn"],
+                                    "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
+                                    timeout=TURN_WAIT_S + 30)
+    launches_gone(case, f"{label}: Claude launch gone as the turn ends", sampler)
+    write_json(case.dir / f"{label}-launches.json", sampler.launches)
+    if envelope is None:
+        raise Blocked(f"{label}: no envelope within {TURN_WAIT_S} s ({err})")
+    envelope = conform(envelope, "envelope", f"{label} envelope")
+    run.account(case, label, envelope)
+    if sampler.error:
+        case.not_observable(f"{label}: one Claude launch observed",
+                            f"launch sampling failed: {sampler.error}")
+    else:
+        check_launch(case, label, sampler.launches, mode="restricted",
+                     session=receipt["session_id"], first=True)
+    return envelope
+
+
+def steer_error(reply):
+    """The C1 error's `data` of a failed `via steer`, or {}."""
+    return ((reply[2] or {}).get("data") or {}) if reply[0] != 0 else {}
+
+
 def case_steer(run, case):
-    """Steer by a mid-turn user message, delivered on its replay (packet §5,
-    §9 claude_live_steer). s1: a steer while a foreground Bash call runs is
-    merged at the next step boundary: delivered before the turn's result, the
-    final text carries its marker. s2: a steer during a tool-free final
-    answer loses to the result: `not_delivered` (or `no_active_turn` when it
-    came after the result, which leaves the race unobserved), one launch,
-    the turn completed without the marker and the launch gone. A version
-    that replayed at enqueue time would report s2 delivered."""
+    """Steer by a mid-turn user message, taken only while a tool runs and
+    delivered on its replay (packet §5, §9 claude_live_steer). Every part
+    counts vendor turns and late-turn output in the vendor's transcript,
+    not only VIA's view and the processes.
+    s1: a steer while a foreground Bash call runs is merged at the step
+    boundary after it: delivered before the turn's result, one
+    `steer.delivered` before `turn.ended`, the final text carries its
+    marker, one vendor turn.
+    s2: a steer during a tool-free answer is `not_steerable` (or
+    `no_active_turn` once the turn ended): nothing is written, so the marker
+    is nowhere in the transcript, one vendor turn.
+    s3: a steer queued during a Bash call, then cancel: the cancel is
+    acknowledged, which means the interrupt's receipt passed VIA's check
+    that `still_queued` lists at most the unreplayed steer (the runner sees
+    no raw vendor output); the steer is `not_delivered`; no assistant
+    output follows the steer in the transcript (no turn of its own did
+    work)."""
     ws = case.dir / "ws"
     ws.mkdir()
     tag = "via-qualify-" + secrets.token_hex(4)
     marker = "STEER" + secrets.token_hex(3).upper()
     run.snapshot(case, "before", tags=(tag,))
+    bash = ("Use the Bash tool to run exactly this command in the foreground (not in the "
+            f"background) and wait for it to finish: python3 -c 'import time; tag = \"{tag}\"; "
+            "time.sleep({secs})'\nThen reply DONE, and follow any further instruction you "
+            "receive.")
+    results = {}
     # s1: merged into the running turn.
-    run.budget_guard()
-    run.latch_pending(case, "s1")
     with LaunchSampler(run) as sampler:
-        _, receipt, err = run.via_call(
-            case.dir, "s1-receipt", "spawn", "--json", "--harness", "claude", "--model",
-            run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt",
-            "Use the Bash tool to run exactly this command in the foreground (not in the "
-            "background) and wait for it to finish: "
-            f"python3 -c 'import time; tag = \"{tag}\"; time.sleep(15)'\nThen reply DONE, "
-            "and follow any further instruction you receive.")
+        receipt = spawn_background(run, case, "s1", ws, bash.format(secs=15))
         if receipt is None:
-            case.check("s1: spawn accepted", False, err)
             return
-        conform(receipt, "spawn receipt", "s1 receipt")
         session = receipt["session_id"]
-        run.keep_handle(case, receipt)
-        running, deadline = False, time.monotonic() + 90
-        while time.monotonic() < deadline and not running and not INTERRUPTED:
-            status = run.status(case, "s1-status-running", session)
-            running = status["progress"] is not None and "Bash" in status["progress"][
-                "running_tools"]
-            if status["turns"][-1]["state"] in TERMINAL:
-                break
-            time.sleep(0.5)
+        running = await_bash(run, case, "s1-status-running", session)
         case.check("s1: Bash observed running before the steer", running)
-        rc, steered, steer_err = run.via_call(
-            case.dir, "s1-steer", "steer", session, "--text",
-            f"Also include the word {marker} in your final reply.", "--op-key", "s1",
-            "--json", timeout=150, handle=run.handles[session])
-        _, envelope, err = run.via_call(case.dir, "s1-envelope", "wait", receipt["turn"],
-                                        "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
-                                        timeout=TURN_WAIT_S + 30)
-    write_json(case.dir / "s1-launches.json", sampler.launches)
-    if envelope is None:
-        raise Blocked(f"s1: no envelope within {TURN_WAIT_S} s ({err})")
-    envelope = conform(envelope, "envelope", "s1 envelope")
-    run.account(case, "s1", envelope)
+        steer_reply(run, case, "s1-steer", session, marker, results, key="s1")
+        envelope = settle(run, case, "s1", receipt, sampler)
+    rc, steered, steer_err = results["s1-steer"]
     case.check("s1: steer delivered with the packet's semantics", rc == 0
                and isinstance(steered, dict) and steered.get("delivery") == STEER_SEMANTICS
                and steered.get("turn") == receipt["turn"],
@@ -2054,65 +2150,78 @@ def case_steer(run, case):
     types, delivered, ended = steer_events(run, case, "s1-events", receipt["turn"])
     case.check("s1: one steer.delivered before turn.ended", len(delivered) == 1
                and ended is not None and delivered[0] < ended, types)
-    if sampler.error:
-        case.not_observable("s1: one Claude launch observed",
-                            f"launch sampling failed: {sampler.error}")
-    else:
-        check_launch(case, "s1", sampler.launches, mode="restricted", session=session,
-                     first=True)
-    # s2: the final-answer race.
-    run.budget_guard()
-    run.latch_pending(case, "s2")
+    found = steer_evidence(run, case, "s1", envelope, marker)
+    if found is not None:
+        case.check("s1: one vendor turn, the steer taken into it",
+                   found["vendor_turns"] == 1 and found["marker_records"] >= 1, found)
+    # s2: no tool running.
     with LaunchSampler(run) as sampler:
-        _, receipt, err = run.via_call(
-            case.dir, "s2-receipt", "spawn", "--json", "--harness", "claude", "--model",
-            run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt",
-            "Use no tools. Write a 700-word essay about rivers.")
+        receipt = spawn_background(run, case, "s2", ws,
+                                   "Use no tools. Write a 700-word essay about rivers.")
         if receipt is None:
-            case.check("s2: spawn accepted", False, err)
             return
-        conform(receipt, "spawn receipt", "s2 receipt")
         session = receipt["session_id"]
-        run.keep_handle(case, receipt)
         time.sleep(4)
-        # VIA holds the steer until the turn's acceptance (the model's first
-        # output), so it is written during the answer or after its result.
-        rc, steered, steer_err = run.via_call(
-            case.dir, "s2-steer", "steer", session, "--text",
-            f"Also include the word {marker} in your final reply.", "--json", timeout=150,
-            handle=run.handles[session])
-        _, envelope, err = run.via_call(case.dir, "s2-envelope", "wait", receipt["turn"],
-                                        "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
-                                        timeout=TURN_WAIT_S + 30)
-        launches_gone(case, "s2: Claude launch gone as the turn ends", sampler)
-    write_json(case.dir / "s2-launches.json", sampler.launches)
-    if envelope is None:
-        raise Blocked(f"s2: no envelope within {TURN_WAIT_S} s ({err})")
-    envelope = conform(envelope, "envelope", "s2 envelope")
-    run.account(case, "s2", envelope)
-    data = (steer_err or {}).get("data") or {}
-    lost = data.get("kind") == "steer_failed" and data.get("reason") == "not_delivered"
-    case.check("s2: steer not delivered (never success)", rc != 0
-               and (lost or data.get("kind") == "no_active_turn"),
-               {"rc": rc, "reply": steered, "error": steer_err})
+        steer_reply(run, case, "s2-steer", session, marker, results)
+        envelope = settle(run, case, "s2", receipt, sampler)
+    data = steer_error(results["s2-steer"])
+    refused = data.get("kind") == "steer_failed" and data.get("reason") == "not_steerable"
+    case.check("s2: steer refused, nothing written",
+               (refused and data.get("delivery") == "none")
+               or data.get("kind") == "no_active_turn",
+               {"rc": results["s2-steer"][0], "error": results["s2-steer"][2]})
     if data.get("kind") == "no_active_turn":
-        case.not_observable("s2: lost race answered not_delivered, delivery uncertain",
-                            "the steer came after the result")
+        case.not_observable("s2: refused not_steerable while the answer streams",
+                            "the steer came after the turn ended")
     else:
-        case.check("s2: lost race answered not_delivered, delivery uncertain",
-                   lost and data.get("delivery") == "uncertain", steer_err)
+        case.check("s2: refused not_steerable while the answer streams", refused, data)
     completed(case, "s2", envelope)
     case.check("s2: final text without the steer's marker",
                isinstance(envelope["final_text"], str)
                and marker not in envelope["final_text"])
     types, delivered, _ = steer_events(run, case, "s2-events", receipt["turn"])
     case.check("s2: no steer.delivered", not delivered, types)
-    if sampler.error:
-        case.not_observable("s2: one Claude launch observed",
-                            f"launch sampling failed: {sampler.error}")
-    else:
-        check_launch(case, "s2", sampler.launches, mode="restricted", session=session,
-                     first=True)
+    found = steer_evidence(run, case, "s2", envelope, marker)
+    if found is not None:
+        case.check("s2: one vendor turn, the steer nowhere in the transcript",
+                   found["vendor_turns"] == 1 and found["marker_records"] == 0, found)
+    # s3: cancel with a queued steer.
+    with LaunchSampler(run) as sampler:
+        receipt = spawn_background(run, case, "s3", ws, bash.format(secs=60))
+        if receipt is None:
+            return
+        session = receipt["session_id"]
+        running = await_bash(run, case, "s3-status-running", session)
+        case.check("s3: Bash observed running before the steer", running)
+        steering = threading.Thread(target=steer_reply,
+                                    args=(run, case, "s3-steer", session, marker, results))
+        steering.start()
+        time.sleep(3)
+        rc, cancel, _ = run.via_call(case.dir, "s3-cancel", "cancel", session, "--wait",
+                                     "--json", timeout=150, handle=run.handles[session])
+        steering.join(timeout=200)
+        envelope = settle(run, case, "s3", receipt, sampler)
+    if rc != 0 or cancel is None or "s3-steer" not in results:
+        raise Blocked(f"s3: cancel --wait (rc {rc}) or the steer did not return")
+    conform(cancel, "cancel reply", "s3 cancel reply")
+    data = steer_error(results["s3-steer"])
+    case.check("s3: queued steer not_delivered, delivery uncertain",
+               data.get("kind") == "steer_failed" and data.get("reason") == "not_delivered"
+               and data.get("delivery") == "uncertain",
+               {"rc": results["s3-steer"][0], "reply": results["s3-steer"][1],
+                "error": results["s3-steer"][2]})
+    cancel_info = envelope["cancel"]
+    case.check("s3: turn cancelled, cancel acknowledged (receipt passed the still_queued check)",
+               envelope["state"] == "cancelled" and cancel_info is not None
+               and cancel_info["outcome"] == "acknowledged",
+               {"state": envelope["state"], "cancel": cancel_info,
+                "failure": envelope["failure"]})
+    types, delivered, _ = steer_events(run, case, "s3-events", receipt["turn"])
+    case.check("s3: no steer.delivered", not delivered, types)
+    found = steer_evidence(run, case, "s3", envelope, marker)
+    if found is not None:
+        case.check("s3: no assistant output after the steer (no turn of its own did work)",
+                   found["after_marker"] == 0, found)
     run.snapshot(case, "after", tags=(tag,))
 
 
@@ -2542,22 +2651,35 @@ def execute(run, cases, info):
     run.prepare()
     print(f"claude --version: {info['claude_version_cli']}; via: {info['via_version']}; "
           f"model {run.model}; budget {run.budget} USD", flush=True)
-    recipe, interrupt, steer, never_ask, mcp, usage, auth = cases
-    home = auth.dir / "home"
-    home.mkdir(mode=0o700)
-    phase(run, "restricted", {"restricted": True}, None, [
-        (recipe, lambda: case_recipe_continuity(run, recipe)),
-        (interrupt, lambda: case_interrupt(run, interrupt)),
-        (steer, lambda: case_steer(run, steer)),
-        (never_ask, lambda: case_never_ask(run, never_ask)),
-        (mcp, lambda: case_mcp_restricted(run, mcp)),
-        (usage, lambda: case_usage(run, usage, getattr(recipe, "usage_inputs", []))),
-    ])
-    phase(run, "unrestricted", {}, None, [(mcp, lambda: case_mcp_unrestricted(run, mcp))])
-    phase(run, "unrestricted-mcp-off", {"inherit": {"mcp_servers": False}}, None,
-          [(mcp, lambda: case_mcp_off(run, mcp))])
-    phase(run, "empty-home", {"restricted": True}, home,
-          [(auth, lambda: case_private_profile(run, auth))])
+    # `--cases` selects; a phase with no selected case starts no daemon.
+    by = {case.name: case for case in cases}
+
+    def steps(*entries):
+        return [(by[name], body) for name, body in entries if name in by]
+
+    def run_phase(name, config, home, entries):
+        if entries:
+            phase(run, name, config, home, entries)
+
+    recipe = by.get("recipe_continuity")
+    home = None
+    if "private_profile_auth" in by:
+        home = by["private_profile_auth"].dir / "home"
+        home.mkdir(mode=0o700)
+    run_phase("restricted", {"restricted": True}, None, steps(
+        ("recipe_continuity", lambda: case_recipe_continuity(run, by["recipe_continuity"])),
+        ("interrupt", lambda: case_interrupt(run, by["interrupt"])),
+        ("steer", lambda: case_steer(run, by["steer"])),
+        ("never_ask", lambda: case_never_ask(run, by["never_ask"])),
+        ("mcp_switches", lambda: case_mcp_restricted(run, by["mcp_switches"])),
+        ("usage", lambda: case_usage(run, by["usage"], getattr(recipe, "usage_inputs", []))),
+    ))
+    run_phase("unrestricted", {}, None, steps(
+        ("mcp_switches", lambda: case_mcp_unrestricted(run, by["mcp_switches"]))))
+    run_phase("unrestricted-mcp-off", {"inherit": {"mcp_servers": False}}, None, steps(
+        ("mcp_switches", lambda: case_mcp_off(run, by["mcp_switches"]))))
+    run_phase("empty-home", {"restricted": True}, home, steps(
+        ("private_profile_auth", lambda: case_private_profile(run, by["private_profile_auth"]))))
 
 
 def cleanup(run, cases, info):
@@ -2590,6 +2712,9 @@ def main():
     parser.add_argument("--budget-usd", type=positive_usd, default=0.75)
     parser.add_argument("--claude", default=shutil.which("claude"),
                         help="Claude Code executable (default: `claude` on PATH)")
+    parser.add_argument("--cases", default=",".join(CASES),
+                        help="comma-separated cases to run (default: all); the summary "
+                             "passes only when every selected case passes")
     parser.add_argument("--self-test", action="store_true",
                         help="check offline parser and terminal-result cases, then exit")
     args = parser.parse_args()
@@ -2599,6 +2724,12 @@ def main():
         return 0 if not failures else 1
     if not args.via or not args.evidence:
         parser.error("--via and --evidence are required")
+    selected = [name for name in args.cases.split(",") if name]
+    unknown = [name for name in selected if name not in CASES]
+    if unknown or not selected or len(set(selected)) != len(selected):
+        parser.error(f"--cases takes distinct names from {', '.join(CASES)}")
+    # Run order follows CASES, whatever the order given.
+    selected = [name for name in CASES if name in selected]
     args.evidence = args.evidence.resolve()
     if "scratchpad" not in args.evidence.parts:
         parser.error("--evidence must be under a scratchpad/ directory")
@@ -2615,7 +2746,8 @@ def main():
     run, cases = None, []
     try:
         run = Run(args)
-        cases = [Case(run, name) for name in CASES]
+        info["cases_selected"] = selected
+        cases = [Case(run, name) for name in selected]
         execute(run, cases, info)
     except BaseException as error:  # the summary is written on every exit path
         info["runner_error"] = f"{type(error).__name__}: {error}"
@@ -2673,7 +2805,7 @@ def verdict(run, cases, info, evidence):
     blocked = ("runner_error" in info or bool(info.get("cleanup_errors")) or bool(interrupted)
                or run.accounting_failed is not None or run.daemon_unverified is not None)
     passed = (stopped and version_ok and within_budget and not blocked
-              and len(records) == len(CASES)
+              and len(records) == len(info.get("cases_selected", CASES))
               and all(record["result"] == "pass" for record in records))
     summary = {
         **info, "ended_at": utc_now(), "interrupted": interrupted,

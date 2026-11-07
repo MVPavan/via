@@ -37,14 +37,15 @@ For this contract, an observed field wins over a shorthand in earlier research.
 | Decision | Resolution | Evidence / remaining gate |
 |---|---|---|
 | A2 / P13 | Version rule (owner OD1, C2 §5): every version is supported; `untested` warns until the maintainers' live check; only a failed handshake check refuses; `allow_untested` has no effect | C0; re-probe D1 (2.1.283 → 2.1.285); §3 |
-| A3 / Q6 | `steer` partial `queued_after_current_tool` (a mid-turn user message, delivered only on its replay before the result, §5); `cancel` partial `aborts_tools_then_result`, requiring `interrupt_receipt_v1` | C3 busy input merged into one result; sp-none/sp-next replay before the one result, sp-text/sp-late a new vendor turn; C7 receipt plus abort terminal |
+| A3 / Q6 | `steer` partial `queued_after_current_tool` (accepted only while a tool runs; a mid-turn user message, delivered on its replay before the result, §5); `cancel` partial `aborts_tools_then_result`, requiring `interrupt_receipt_v1` | C3 busy input merged into one result; sp-none/sp-next replay before the one result, sp-text/sp-late a new vendor turn; C7 receipt plus abort terminal |
 | A6 | Auto-decline deadline 5 s on independent control path; fail closed if a safe reply cannot be encoded | C4 proves one permission-denial path, not every request family |
 | B8 | One private process per VIA turn, persistent vendor UUID; apply effective schema/steps/effort/bound on every launch | C1/C2 fresh-process continuity, schema replace/clear; C3 step reset |
 | B7 | Environment allow-list `HOME`, `PATH`, `LANG`, plus Host-owned process marker; additions need qualification | C8 tool-free and Read succeeded with those three names |
 | B1 | General `read_only`, `workspace_write`, and `network:false` are not qualified; named refusal until §8 closes | Restricted file-tool successes are partial evidence; strict Bash sandbox failed closed for missing `socat` |
 
-A steer that loses the race to the result is `not_delivered`, never a second
-turn (§5). Refusing an unqualified bound
+Steer is taken only while a tool call runs (§5); a steer whose replay the
+result beats is `not_delivered`, and VIA stops the process, though it cannot
+prevent a vendor turn Claude already started for it. Refusing an unqualified bound
 is necessary runtime behavior but **does not complete B1's required validation**.
 The broader bound qualification gate remains open in the release graph. No
 assumption that a refusal or this specification satisfies the release goal.
@@ -63,7 +64,7 @@ FIFO, deadlines, retries, state and final envelope. No new crate or SDK route.
 | `models` | Bundled versioned catalog with `source: bundled`; explicit Claude model identifiers pass as vendor identifiers, never claim account entitlement |
 | `spawn` | Core durable receipt then submission intent; allocate expected UUID; launch private Claude and send one prompt |
 | `resume` | Core FIFO; next process uses exact stored UUID with `--resume`; never `--continue`, name search, fork, or replacement session |
-| `steer` | One user message on the running turn's stdin (§5); delivered on its replay before the result; never a turn of its own |
+| `steer` | While a tool call runs, one user message on the running turn's stdin (§5); delivered on its replay before the result; otherwise `not_steerable`, nothing written |
 | `cancel` | Queued cancellation is Core-local; running cancellation follows §7 |
 | `close` | Core closes admission; graceful drains permitted work and closes stdin; force requests anchor-owned cleanup |
 | `status`, `wait`, `result`, `list`, `events`, `logs` | Core/Store APIs; no vendor readback, polling or transcript scraping |
@@ -116,7 +117,7 @@ Candidate capability snapshot (observed on 2.1.283 and 2.1.285; capabilities bel
 | Surface | Declaration | Qualification |
 |---|---|---|
 | spawn, resume, close | native | C0–C2 support route behavior; final launch recipe still needs end-to-end qualification |
-| steer | partial: `queued_after_current_tool` | sp-none/sp-next: merged at the next step boundary, running tool not cancelled; sp-text: during a tool-free final answer the message loses and Claude would start a new turn. No init signal advertises this; VIA relies on the checked versions and the qualification `steer` case (§9) |
+| steer | partial: `queued_after_current_tool` | Accepted only while a tool call runs; delivered when that tool finishes (sp-none/sp-next: merged at the step boundary after the tool, which is not cancelled). Input written with no tool running misses the turn (sp-text: Claude starts a new turn for it), so it is refused `not_steerable`. No init signal advertises this; VIA relies on the checked versions and the qualification `steer` case (§9) |
 | cancel | partial: `aborts_tools_then_result` | Requires live init capability and matching receipt plus abort terminal |
 | instructions | native | Append frozen session instructions through the system-prompt option; exact recipe test required |
 | output_schema | native | C2 replace and clear succeeded; Core still validates actual output |
@@ -524,11 +525,20 @@ vendor-synthetic API-error message (`is_api_error_message:true`,
 | unknown notification | no observation; moves the turn's activity time; cannot advance lifecycle or the idle timer |
 | malformed known message / contradictory duplicate result | Protocol health failure; never invent a second terminal |
 | user message with `isReplay:true` | Never content or progress. The replay of a steer's `uuid` before the result is that steer's delivery; any other replay is ignored |
+| stderr | written by the operating system to the turn's evidence folder; never read, parsed or used to reset idle |
 
-Steer (sp-none, sp-next, sp-text, sp-late on 2.1.319). Only after the prompt
-line is written and before the result, and never once VIA sent the interrupt
-or the turn stalled, VIA writes one line per steer on the running turn's stdin,
-with a fresh v4 `uuid` and no `priority`:
+Steer (sp-none, sp-next, sp-now, sp-text, sp-late on 2.1.319). Claude reads
+queued input only at the step boundary after a tool call: input written while
+a tool runs joins the running turn there (Claude must call the model again
+after a tool result); input written at any other time (the model streaming
+or thinking, the final answer, after the result) is not merged, and Claude
+starts a new turn for it (sp-text, sp-late). So VIA takes a steer only while
+it has read a `tool_use` of this turn whose `tool_result` it has not read
+(any tool, parallel calls included), before the result, with no interrupt
+sent and no stall; otherwise the steer is `steer_failed` `not_steerable`
+(`delivery:"none"`), nothing written. A steer naming a vendor turn is
+`turn_mismatch`: this route has no vendor turn ID. A taken steer is one line
+on the running turn's stdin, with a fresh v4 `uuid` and no `priority`:
 
 ```json
 {"type":"user","parent_tool_use_id":null,"uuid":"FRESH_UUID","message":{"role":"user","content":"TEXT"}}
@@ -537,20 +547,31 @@ with a fresh v4 `uuid` and no `priority`:
 `priority:"now"` is never sent: it cuts the turn and starts a second one
 (sp-now). With `--replay-user-messages` Claude echoes the line back as a user
 message with `isReplay:true` and the same `uuid`. That replay arriving before
-the turn's `result` is the delivery acknowledgement: Claude takes the message
-at the next step boundary (after the running tool, which is not cancelled) and
-the same turn ends with one result. VIA then emits `steer.delivered` and
-answers the steer. A write alone is not delivery. If the `result` comes first
-with any steer unreplayed, the steer lost the race (sp-text: a tool-free final
-answer has no later step boundary): Claude would start a new, unowned vendor
-turn for it (sp-late, 1–3 s later). VIA stops reading the stream at that
-result, stops the process at once with no exit grace, and answers
-`steer_failed` `not_delivered` (delivery uncertain: the vendor transcript may
-hold the message). A steer naming a vendor turn is `turn_mismatch`: this route
-has no vendor turn ID. Steer has no init capability; if a version replays at
-enqueue time rather than at the step boundary, a lost steer would read as
-delivered, which the qualification `steer` case detects (§9).
-| stderr | written by the operating system to the turn's evidence folder; never read, parsed or used to reset idle |
+the turn's `result` is the delivery acknowledgement: Claude took the message
+at the boundary after the running tool and the same turn ends with one
+result. VIA then emits `steer.delivered` and answers the steer. A write alone
+is not delivery.
+
+The remaining window. VIA's view that a tool runs lags the tool's real end
+by the time it takes VIA to read the `tool_result`, and a turn can end after
+a tool without another model call (its step limit, `error_max_turns`). A
+steer written in that window can miss the turn: the `result` then comes with
+it unreplayed. Claude may then start a vendor turn of its own for it at once
+(sp-text: the next `system/init` 16 ms after the result; sp-late about 29 ms;
+the late turn's first assistant message 1.7 s (sp-text) and 3.4 s (sp-late)
+after its init). VIA reads
+nothing more from the process once it read that result, stops it at once with
+no exit grace, and answers `steer_failed` `not_delivered` (delivery
+uncertain). This stops the late turn as soon as VIA reads the result; it does
+not prevent Claude starting it, and the session transcript may hold the
+input, which a later explicit `resume` then sees. The window is the
+`tool_result` read latency, and the step-limit case; in sp-none/sp-next
+the replay followed the `tool_result` by 11–15 ms.
+
+Steer has no init capability; if a version replayed at enqueue time rather
+than at the step boundary, a steer that missed the turn would read as
+delivered, which the qualification `steer` case's merged run would not show
+but its vendor-turn count would (§9).
 
 VIA does not report file changes. Preserve unknown
 metadata in bounded vendor data, not invented portable fields. Late messages
@@ -684,7 +705,8 @@ the independent control lane, then closes stdin, then follows S1's close:
 graceful, then the hard stop (the anchor's own-group stop) at the stop
 order's bound. The interrupt stops what is still in Claude's parent tree;
 stdin EOF alone does not stop an active tool, so EOF never replaces the
-interrupt. VIA sends nothing else.
+interrupt. VIA sends nothing else for the cancel, and once the interrupt is
+sent a steer is `not_steerable` (§5).
 
 ```json
 {"type":"control_request","request_id":"UNIQUE_ID","request":{"subtype":"interrupt"}}
@@ -811,8 +833,8 @@ checked between turns, with the overshoot bounded to one turn.
 | `claude_reserved_options` | Every normalized alias for owned flags/settings/env is refused before vendor I/O; no arbitrary argv |
 | `claude_lazy_init_acceptance` | Logical open returns with internal expected UUID, public ID null/verified false and no opened event; init emitted only after input cannot deadlock; matching init confirms identity/opened but is not acceptance; sole successful terminal confirms before one acceptance token; pre-init rejection echoes UUID without confirming or opening |
 | `claude_identity_resume` | Same UUID across three children; historical confirmed ID remains visible with verified false during reopening; matching init/non-rejection result commits one reopened event and verified true; late prior-generation message cannot confirm; mismatch/missing-session rejection never reopens or creates fresh; no duplicate input after loss |
-| `claude_steer_*` (via-cli `claude_daemon`) | Steer delivered mid-turn on its replay (state running, one `steer.delivered`); replay just before the result delivers; result before replay is `not_delivered` with the late turn unread and the process stopped; after the result or with no turn `no_active_turn`; an expected turn `turn_mismatch`; waiting at cancel or the wall `not_delivered`; a keyed retry replays the stored outcome |
-| `claude_live_steer` | `scripts/qualify/claude.py` case `steer`: a steer during a running Bash call is delivered before the result and the final text carries it; a steer during a tool-free final answer is `not_delivered` with one launch, the turn completed and the process gone |
+| `claude_steer_*` (via-cli `claude_daemon`) | Admission: a steer outside a tool call (model answering, after the tool's result, after the result, while cancelling) is `not_steerable` with nothing written; delivered mid-turn on its replay (state running, one `steer.delivered`); replay just before the result delivers; two identical-text steers pair by `uuid` with replays in reverse order; result before replay is `not_delivered` and the fake's late vendor turn never reaches its work marker; replay then cancel and cancel then replay both deliver with the cancel acknowledged; a receipt listing the waiting steer acknowledges and the steer is `not_delivered`; exit with no result, forced close, the wall (`deadline_wall`) and overflow before the replay give `not_delivered`; overflow after the replay keeps the delivery; a stale steer never reaches the queued successor on its resumed launch, and `expect_turn` of the ended turn is `turn_mismatch`; keyed retries replay a delivery, a refusal and an uncertain outcome. Daemon shutdown and restart are the shared paths of `a_dropped_turn_answers_its_written_steer`, `a_forced_turn_answers_its_acknowledged_steer` (via-core `conformance_driver`) and `a_keyed_steer_intent_left_open_by_a_restart_is_never_sent` (via-core engine) |
+| `claude_live_steer` | `scripts/qualify/claude.py` case `steer`: s1 a steer during a running Bash call is delivered before the result, the final text carries it, one vendor turn in the transcript; s2 a steer during a tool-free answer is `not_steerable`, nothing written, one vendor turn; s3 a steer queued during a Bash call, then cancel: the cancel is acknowledged (so the receipt passed VIA's `still_queued` check) and the steer is `not_delivered`; no assistant output follows the steer in the transcript (no turn of its own did work); `--cases steer` runs it alone |
 | `claude_fifo_busy_input` | Queue two VIA turns while fake tool runs; first process receives exactly one user message; second starts only after terminal/cleanup; vendor queue count has no authority |
 | `claude_schema_replace_clear` | Disjoint schemas A/B and null across same UUID; actual structured output validated by Core; present-but-invalid output fails `structured_output_invalid`; missing output keeps `completed` with warning `structured_output_missing`; launch rejection never recreates session |
 | `claude_agentic_step_limit` | N=1 terminal error_max_turns maps failed/budget_exceeded/max_steps even with num_turns=2; N=2 on resume succeeds; null clears flag; N counts agentic iterations, not tool calls |

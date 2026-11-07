@@ -8,6 +8,7 @@
 //! no Claude semantics. Identity, acceptance, the handshake check and the
 //! terminal mapping are the Adapter's normalizer.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::hash::{BuildHasher, Hasher, RandomState};
@@ -17,8 +18,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use super::messages::{
-    ControlRequest, DecodeError, Message, ResultMessage, control_decline, decode,
-    interrupt_request, user_start, user_steer,
+    Block, ControlRequest, DecodeError, Message, ResultMessage, UserContent, control_decline,
+    decode, interrupt_request, user_start, user_steer,
 };
 use crate::private::{
     self, AfterTerminal, Closed, Failed, Hop, Interrupt, PrivateProtocol, Serving, pending,
@@ -171,10 +172,19 @@ pub(crate) struct ClaudeLane {
     writing: Option<PendingWrite>,
     /// The steers written, or being written, that are not answered yet.
     steers: Vec<Steer>,
-    /// A steer was still unreplayed at the result: Claude would start a
-    /// turn of its own for it, so the process stops at once (packet §5).
+    /// A steer was still unreplayed at the result: Claude may already
+    /// have started a turn of its own for it, so the process stops at once
+    /// (packet §5).
     lost: bool,
+    /// The tool calls of this turn whose result VIA has not read yet: a
+    /// steer is taken only while one is open (packet §5). At most
+    /// [`OPEN_TOOLS_MAX`]; a call past it is not tracked, which can only
+    /// refuse a steer.
+    open_tools: HashSet<String>,
 }
+
+/// The most open tool calls a turn tracks for steer admission.
+const OPEN_TOOLS_MAX: usize = 256;
 
 /// A steer Route started writing, until it is answered.
 struct Steer {
@@ -269,6 +279,36 @@ impl ClaudeLane {
         }
     }
 
+    /// Packet §5: a `tool_use` opens a call, its `tool_result` closes it.
+    fn track_tools(&mut self, message: &Message) {
+        match message {
+            Message::Assistant(assistant) => {
+                for block in &assistant.content {
+                    if let Block::ToolUse { id, .. } = block
+                        && self.open_tools.len() < OPEN_TOOLS_MAX
+                    {
+                        self.open_tools.insert(id.clone());
+                    }
+                }
+            }
+            Message::User(user) => {
+                if let UserContent::Blocks(blocks) = &user.content {
+                    for block in blocks {
+                        if let Block::ToolResult { tool_use_id, .. } = block {
+                            self.open_tools.remove(tool_use_id);
+                        }
+                    }
+                }
+            }
+            Message::Init(_)
+            | Message::PermissionDenied(_)
+            | Message::Result(_)
+            | Message::ControlRequest(_)
+            | Message::ControlResponse(_)
+            | Message::Unknown { .. } => {}
+        }
+    }
+
     fn send(self, outcome: Result<ClaudeRouteResult, RouteFailure>) {
         // The driver's turn was dropped: nobody reads the end.
         let _unread = self.end.send(ClaudeTurn {
@@ -313,11 +353,14 @@ impl ClaudeLane {
         }
     }
 
-    /// Starts one steer line's write (packet §5), or answers why not. A
-    /// steer joins only the running turn: before the prompt was written
-    /// whole, once the result was read, after the interrupt or the
-    /// Adapter's stall it is refused, nothing written. Claude's turn has no
-    /// vendor turn ID, so a steer naming one names another turn.
+    /// Starts one steer line's write (packet §5), or answers why not,
+    /// nothing written. Before the prompt was written whole there is no
+    /// running turn. Claude's turn has no vendor turn ID, so a steer naming
+    /// one names another turn. Otherwise a steer is taken only while a tool
+    /// call is open: Claude reads queued input at the step boundary after a
+    /// tool, so input written with none open would miss this turn (and
+    /// start one of its own). Without one, once the result was read, after
+    /// the interrupt or the Adapter's stall it is `NotSteerable`.
     fn steer(serving: &mut Serving<'_, Self>, request: SteerRequest) {
         let SteerRequest {
             text,
@@ -327,14 +370,16 @@ impl ClaudeLane {
             progress,
             permit,
         } = request;
-        let refused = if !serving.written
-            || serving.lane.result.is_some()
-            || serving.interrupt != Interrupt::NotSent
-            || serving.stall.is_some()
-        {
+        let refused = if !serving.written {
             Some(SteerRefused::NotActive)
         } else if expected_vendor_turn.is_some() {
             Some(SteerRefused::TurnMismatch)
+        } else if serving.lane.result.is_some()
+            || serving.interrupt != Interrupt::NotSent
+            || serving.stall.is_some()
+            || serving.lane.open_tools.is_empty()
+        {
+            Some(SteerRefused::NotSteerable)
         } else {
             None
         };
@@ -431,6 +476,7 @@ impl PrivateProtocol for ClaudeLane {
             writing: None,
             steers: Vec::new(),
             lost: false,
+            open_tools: HashSet::new(),
         }
     }
 
@@ -501,9 +547,10 @@ impl PrivateProtocol for ClaudeLane {
     /// handed on only once its decline was written whole, and Claude's
     /// replay of a steer line is that steer's delivery (packet §5); any
     /// other replay is handed on as the user line it is, which the
-    /// normalizer never takes as content. The first result answers every
-    /// steer still waiting; when one lost the race, nothing after the
-    /// result is handed on.
+    /// normalizer never takes as content. Before the result, each
+    /// `tool_use` and `tool_result` is tracked for steer admission. The
+    /// first result answers every steer still waiting; when one lost the
+    /// race, nothing after the result is handed on.
     async fn admit(
         serving: &mut Serving<'_, Self>,
         message: Message,
@@ -538,6 +585,9 @@ impl PrivateProtocol for ClaudeLane {
         // The finalization ends at once; what it reads meanwhile is dropped.
         if read && serving.lane.lost {
             return Ok(None);
+        }
+        if !read {
+            serving.lane.track_tools(&message);
         }
         match message {
             Message::Result(_) if read => Err(protocol(turn, "a second result").into()),

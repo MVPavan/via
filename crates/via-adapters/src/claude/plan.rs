@@ -49,10 +49,9 @@ pub(super) fn catalog() -> Vec<CatalogModel> {
         .collect()
 }
 
-/// Claude's steer semantics (packet §3): the input is taken into the
-/// running turn at the agent's next step boundary, once its running tool
-/// ended; a turn that ends first (its final answer) leaves it undelivered.
-/// One of C2 §6.3's fixed strings.
+/// Claude's steer semantics (packet §3, §5): accepted only while a tool
+/// call runs, delivered when that tool finishes, at the step boundary
+/// after it. One of C2 §5's fixed strings.
 pub(crate) const STEER_SEMANTICS: &str = "queued_after_current_tool";
 
 /// The declared steer support, which the driver reports a delivery with.

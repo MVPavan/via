@@ -251,10 +251,14 @@ between stdin/stdout and the daemon socket.
 
 `steer` support per route ([`steer`](#steer-input-into-the-running-turn)):
 
-- Claude: the text reaches the agent after its current tool call, inside the
-  same turn; a steer sent during the final answer is not delivered.
-- Codex, OpenCode and Pi: deferred past this release; `via steer` is refused
-  with `unsupported_verb`.
+- Claude: accepted only while a tool runs; the text reaches the agent when
+  that tool finishes, inside the same turn.
+- Codex: deferred past this release; `via steer` is refused with
+  `unsupported_verb`.
+- OpenCode: deferred past this release; `via steer` is refused with
+  `unsupported_verb`.
+- Pi: deferred past this release; `via steer` is refused with
+  `unsupported_verb`.
 
 Where steer is refused or not delivered, `cancel` the turn and `resume` with a
 new prompt. `via describe` prints the live capability set for a route.
@@ -368,15 +372,21 @@ Prints `{turn, delivery}` once the agent has taken the text into the running
 turn, and adds a `steer.delivered` event. With no running turn it returns
 `no_active_turn`; `--op-key K` makes a retry return the stored outcome.
 
-- Claude: the text is queued and the agent reads it after its current tool
-  call (a running tool is not cancelled). If the turn ends first (for example
-  the agent is already writing its final answer), or is cancelled or hits its
-  deadline, the steer fails with `steer_failed`, `data.reason:"not_delivered"`
-  (`delivery:"uncertain"`: the vendor's transcript may hold the text); VIA
-  stops the agent rather than let it start an extra turn. Resume with the text
-  instead.
-- Codex, OpenCode and Pi: unsupported in this release; it returns
-  `unsupported_verb` (exit 2).
+- Claude: accepted only while a tool runs; the agent reads the text when
+  that tool finishes (the tool is not cancelled). At any other time (the
+  agent thinking or writing its answer, the turn cancelling or ending) the
+  steer fails with `steer_failed`, `data.reason:"not_steerable"`
+  (`delivery:"none"`): nothing was sent; send it again while a tool runs, or
+  resume with it. If the turn ends right after the tool without reading the
+  text, or is cancelled or hits its deadline first, the steer fails with
+  `data.reason:"not_delivered"` (`delivery:"uncertain"`). Claude may then
+  have started a turn of its own for the text: VIA stops it as soon as it
+  sees the turn's end, but cannot prevent it starting, and the session's
+  transcript may hold the text, which a later `resume` sees.
+- Codex: unsupported in this release; it returns `unsupported_verb` (exit 2).
+- OpenCode: unsupported in this release; it returns `unsupported_verb`
+  (exit 2).
+- Pi: unsupported in this release; it returns `unsupported_verb` (exit 2).
 
 ### `cancel`: stop the running or a queued turn
 
@@ -614,7 +624,7 @@ Common errors (`data.kind`) and what to do:
 | `harness_unavailable` | install the vendor CLI and put it on `PATH`, then `via daemon stop` so the daemon restarts with the new `PATH`; or set `harnesses.<name>.binary`. `data.reason: handshake_refused`: the vendor version is not usable (OpenCode: install version 2 with `curl -fsSL https://opencode.ai/v2/install | bash`) |
 | `bound_unsupported` | choose a bound the route accepts ([Bounds](#bounds)) |
 | `missing_capability` | a `--require` verb is not supported on that route |
-| `unsupported_verb` | the route does not support the verb (`steer` on Codex, OpenCode and Pi in this release) |
+| `unsupported_verb` | the route does not support the verb (for `steer`, see [the per-route list](#steer-input-into-the-running-turn)) |
 | `invalid_handle` | pass the handle printed in the spawn receipt for this session |
 | `session_not_found`, `turn_not_found` | check the ID; `via list` |
 | `session_closed` | the session is closed or closing; spawn a new one |
@@ -685,9 +695,11 @@ are refused (the daemon will not start). Example:
 
 - **Linux x86_64 only.** macOS, ARM64 Linux and Windows are not supported in
   this release.
-- **Claude `steer`** reaches the agent only at its next tool-call boundary; a
-  steer during the final answer is `not_delivered`.
-- **No `steer`** on Codex, OpenCode or Pi; cancel and resume instead.
+- **Claude `steer`** is accepted only while a tool runs; otherwise it is
+  `not_steerable`.
+- **Codex `steer`** is not supported; cancel and resume instead.
+- **OpenCode `steer`** is not supported; cancel and resume instead.
+- **Pi `steer`** is not supported; cancel and resume instead.
 - **OpenCode change-set overflow.** OpenCode's per-step changed-files event
   can exceed VIA's 1 MiB event limit when one step creates thousands of
   non-ignored files; the turn then fails with `overflow`. Deferred (bead
