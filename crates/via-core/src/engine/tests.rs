@@ -1763,8 +1763,8 @@ fn a_failed_proof_before_a_page_read_failure_fails_the_restart_close() {
     });
 }
 
-/// Design §4 "Restart": a held group no probe can prove (an earlier boot's)
-/// is ordinary unproved absence, not a Store failure. The completion still
+/// Design §4 "Restart": a held group no probe can prove (of this boot, in
+/// another PID namespace) is ordinary unproved absence, not a Store failure. The completion still
 /// commits `Closed`, and its cleanup derives `uncertain` from the missing
 /// proof.
 #[test]

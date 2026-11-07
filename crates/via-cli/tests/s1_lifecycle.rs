@@ -2047,8 +2047,15 @@ fn s1_reprobe_returns_capacity() -> TestResult {
     })
 }
 
+/// Two valid, distinct boot ids in the kernel's form: the first one that
+/// is not this machine's names the earlier boot.
+const EARLIER_BOOT: [&str; 2] = [
+    "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+    "6f9619ff-8b86-4011-b42d-00c04fc964ff",
+];
+
 /// Inserts anchors an earlier boot left (bead via-joc), copying a real
-/// anchor's identity under another boot id: three owned by turn 1 of
+/// anchor's identity under another valid boot id: three owned by turn 1 of
 /// `owner` (at `arm_intent`, at `identified`, and one with an absence proof
 /// that boot committed) and two server-owned ones, named `0-earlier-<n>`.
 /// Their groups are pids above any `pid_max`.
@@ -2066,7 +2073,7 @@ fn insert_earlier_boot_anchors(sandbox: &Sandbox, owner: &str) -> TestResult {
     for (index, (session, server, phase, absence)) in (0_u32..).zip(rows) {
         let changed = tx.execute(
             "INSERT INTO anchors(anchor_id,generation,marker,socket_path,owner_session,owner_turn,owner_server,uid,boot_id,pid_namespace,phase,record_version,pid,pgid,start_ticks,absence_time)
-             SELECT ?1,'g'||?1,a.marker,'/nonexistent',?2,iif(?2 IS NULL,NULL,1),?3,a.uid,'earlier-'||a.boot_id,a.pid_namespace,?4,1,?5,?5,1,?6
+             SELECT ?1,'g'||?1,a.marker,'/nonexistent',?2,iif(?2 IS NULL,NULL,1),?3,a.uid,iif(a.boot_id=?7,?8,?7),a.pid_namespace,?4,1,?5,?5,1,?6
              FROM anchors a WHERE a.pid IS NOT NULL LIMIT 1",
             rusqlite::params![
                 format!("0-earlier-{index}"),
@@ -2074,7 +2081,9 @@ fn insert_earlier_boot_anchors(sandbox: &Sandbox, owner: &str) -> TestResult {
                 server,
                 phase,
                 4_194_305 + index,
-                absence
+                absence,
+                EARLIER_BOOT[0],
+                EARLIER_BOOT[1]
             ],
         )?;
         check(changed == 1, || "no real anchor to copy".to_owned())?;
