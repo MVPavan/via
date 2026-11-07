@@ -163,7 +163,8 @@ pub(crate) fn recipe_key(
 }
 
 /// The exact argv (packet §4, in the fixtures' order): `-p`, the stream
-/// formats, `--model`, the session, the fixed flags, then `--add-dir` per
+/// formats with `--replay-user-messages` (packet §5: a steer's delivery is
+/// its replay), `--model`, the session, the fixed flags, then `--add-dir` per
 /// extra directory, `--append-system-prompt`, `--effort`, `--json-schema`
 /// (compact, sorted keys) and `--max-turns` when set, then the session's
 /// raw arguments unchanged (C2 §6.3).
@@ -175,6 +176,7 @@ pub(crate) fn argv(recipe: &Recipe<'_>) -> Result<Vec<OsString>, RecipeError> {
         "--output-format",
         "stream-json",
         "--verbose",
+        "--replay-user-messages",
         "--model",
     ]
     .into_iter()
@@ -409,7 +411,7 @@ mod tests {
             vendor_args: &[],
         })
         .unwrap();
-        let tail: Vec<_> = args[10..].iter().map(|a| a.to_str().unwrap()).collect();
+        let tail: Vec<_> = args[11..].iter().map(|a| a.to_str().unwrap()).collect();
         assert_eq!(
             tail,
             [
@@ -509,7 +511,7 @@ mod tests {
             vendor_args: &[],
         };
         let flags = |mode, inherit| -> Vec<String> {
-            argv(&recipe(mode, inherit)).unwrap()[10..12]
+            argv(&recipe(mode, inherit)).unwrap()[11..13]
                 .iter()
                 .map(|arg| arg.to_str().unwrap().to_owned())
                 .collect()

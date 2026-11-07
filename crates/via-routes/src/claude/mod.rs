@@ -9,6 +9,6 @@ mod route;
 pub use messages::{
     AssistantMessage, Block, ControlRequest, ControlResponse, DecodeError, Init, Message,
     PermissionDenial, PermissionDenied, ResultMessage, ResultUsage, UserContent, UserMessage,
-    control_decline, decode, interrupt_request, user_start,
+    control_decline, decode, interrupt_request, steer_line_len, user_start, user_steer,
 };
 pub use route::{ClaudeItem, ClaudeRoute, ClaudeRouteResult, ClaudeStart, ClaudeTurn};

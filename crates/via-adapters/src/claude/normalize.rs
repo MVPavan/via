@@ -15,6 +15,10 @@
 //! - a pre-init result with `is_error` is a rejection that confirms
 //!   nothing; a pre-init success confirms, accepts and ends.
 //!
+//! Steer (packet §5): Claude's replay of a user line VIA wrote is a
+//! delivery fact Route pairs, never content: a replay ends no tool call
+//! and is no model output, the prompt's own included.
+//!
 //! Denials and declines (Q9 mapping, C2 §7 item 9): a live
 //! `permission_denied` and each terminal `permission_denials` entry give
 //! one `action.denied` per `tool_use_id`; a call VIA declined gives only
@@ -188,6 +192,9 @@ pub(crate) struct Normalizer {
     receipt: bool,
     /// Frozen at the terminal: the receipt and the qualified abort.
     acknowledged: bool,
+    /// Steer lines VIA began writing that no replay answered yet: what an
+    /// interrupt receipt may still list as queued.
+    steers_queued: usize,
     unmatched: u64,
     /// The bytes the tracked sets hold, against [`TRACKED_BYTES`].
     tracked_bytes: usize,
@@ -218,6 +225,7 @@ impl Normalizer {
             interrupt: None,
             receipt: false,
             acknowledged: false,
+            steers_queued: 0,
             unmatched: 0,
             tracked_bytes: 0,
             overflowed: false,
@@ -250,6 +258,16 @@ impl Normalizer {
     /// Records the interrupt VIA wrote, for pairing its receipt.
     pub(crate) fn interrupt_sent(&mut self, request_id: String) {
         self.interrupt = Some(request_id);
+    }
+
+    /// VIA began writing a steer line: until its replay it may be queued.
+    pub(crate) fn steer_written(&mut self) {
+        self.steers_queued = self.steers_queued.saturating_add(1);
+    }
+
+    /// Claude replayed a steer line: it is no longer queued.
+    pub(crate) fn steer_delivered(&mut self) {
+        self.steers_queued = self.steers_queued.saturating_sub(1);
     }
 
     /// Packet §7: a qualified receipt of VIA's interrupt, then the
@@ -505,6 +523,10 @@ impl Normalizer {
     }
 
     fn user(&mut self, user: &UserMessage) -> Batch {
+        // Packet §5: a replay repeats a line VIA wrote; it is no content.
+        if user.replay {
+            return Batch::default();
+        }
         let UserContent::Blocks(blocks) = &user.content else {
             // Vendor-inserted text, such as an interrupt note.
             return Batch::default();
@@ -746,7 +768,9 @@ impl Normalizer {
 
     /// Packet §7: a receipt qualifies when it answers VIA's interrupt with
     /// `success` and the nested `still_queued` body, read before the
-    /// terminal; after it, a receipt changes nothing.
+    /// terminal; after it, a receipt changes nothing. The only input VIA
+    /// writes besides the prompt is steer, so at most the steer lines not
+    /// yet replayed may be listed queued; anything more is a contradiction.
     fn control_response(&mut self, response: &ControlResponse) -> Batch {
         if self.ended
             || self.interrupt.is_none()
@@ -758,11 +782,10 @@ impl Normalizer {
         match &response.still_queued {
             // No nested body: not the qualified receipt.
             None => Batch::default(),
-            Some(queued) if queued.is_empty() => {
+            Some(queued) if queued.len() <= self.steers_queued => {
                 self.receipt = true;
                 Batch::default()
             }
-            // One input per process: queued input is a contradiction.
             Some(_) => Batch::ended(End::Protocol("an interrupt receipt with queued input")),
         }
     }

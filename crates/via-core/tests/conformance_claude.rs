@@ -23,7 +23,7 @@
 //! configures `harnesses.claude.restricted: true` and
 //! `inherit.mcp_servers: false`), in this order:
 //! `-p --input-format stream-json --output-format stream-json --verbose
-//! --model M (--session-id {capture sid} | --resume <ID>)
+//! --replay-user-messages --model M (--session-id {capture sid} | --resume <ID>)
 //! --restricted --strict-mcp-config --permission-mode dontAsk
 //! --permission-prompts none --tools T --allowedTools T`, then
 //! `--append-system-prompt`, `--effort` and `--json-schema` (compact, sorted

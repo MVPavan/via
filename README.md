@@ -32,7 +32,14 @@ faking it.
 | OpenCode | `opencode` | `opencode-serve` | `provider/id` |
 | Pi | `pi` | `pi-rpc` | `provider/id`, e.g. `openai/gpt-6-luna` |
 
-`steer` is not supported by any route in this release. Linux x86_64 only.
+`steer` per route:
+
+- Claude: partial, accepted only while a tool runs.
+- Codex: not supported in this release.
+- OpenCode: not supported in this release.
+- Pi: not supported in this release.
+
+Linux x86_64 only.
 
 ## Install
 
@@ -93,7 +100,11 @@ In the pipeline, not yet released:
   VIA to many more harnesses at once.
 - **More harnesses:** Cursor, Gemini CLI, Devin, Amp, Kimi, Goose, Droid,
   Cline and others.
-- **More lifecycle control:** steering a running turn, and pause.
+- **More lifecycle control:** pause, and steering a running turn:
+  - Claude: partial in this release (only while a tool runs).
+  - Codex: planned.
+  - OpenCode: planned.
+  - Pi: planned.
 - **macOS.** Help from Mac users is very welcome.
 - **Leftover-process reporting** in the result envelope.
 
