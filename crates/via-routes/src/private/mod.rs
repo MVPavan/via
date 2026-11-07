@@ -216,6 +216,11 @@ pub(crate) trait PrivateProtocol: Sized + Send {
     ) -> impl Future<Output = Result<Self::Result, RouteFailure>> + Send + 's;
     /// Whether a failure leaves the server running.
     fn keeps_server(serving: &Serving<'_, Self>, cause: &RouteError) -> Option<Self::Keep>;
+    /// The turn failed: before its connection closes, the protocol
+    /// withdraws any queued input of its own not yet started (C2 §2: a
+    /// turn's queued input is withdrawn when the turn ends by any path).
+    /// Nothing by default.
+    fn abandon(_serving: &mut Serving<'_, Self>) {}
     /// A failure whose server stays: its logical end, then the retirement.
     fn keep<'s>(
         serving: &'s mut Serving<'_, Self>,
@@ -472,6 +477,7 @@ async fn serve_turn<P: PrivateProtocol>(
         | RouteError::InvalidParam { .. }
         | RouteError::ResumeMismatch { .. } => failed.close_by.unwrap_or_else(cleanup_deadline),
     };
+    P::abandon(serving);
     if let Some(keep) = P::keeps_server(serving, &failed.cause) {
         return Err(P::keep(serving, (sender, messages), keep, (failed, cleanup)).await);
     }

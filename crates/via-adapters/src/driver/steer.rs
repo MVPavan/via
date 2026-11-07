@@ -166,5 +166,6 @@ pub(super) fn steer_error(refused: SteerRefused) -> SteerError {
         SteerRefused::NotWritten => SteerError::NotDelivered,
         SteerRefused::TurnMismatch => SteerError::TurnMismatch,
         SteerRefused::OverCapacity => SteerError::OverCapacity,
+        SteerRefused::NotSteerable => SteerError::NotSteerable,
     }
 }

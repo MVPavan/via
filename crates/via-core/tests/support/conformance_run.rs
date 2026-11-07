@@ -16,7 +16,9 @@
 //!   turn event (`accepted`, `tool_started`, `handshake`, the first
 //!   identity confirmation or acceptance, whichever comes first) seen on
 //!   the session's observation channel, or a gate's `at <step> launch <n>`
-//!   line on the fake's progress log;
+//!   line on the fake's progress log (a steer's `after` names one as
+//!   `progress:<line>`); a steer attempt with `overlap` is made at its
+//!   event without waiting for the answer of the one before it;
 //! - a session's stated `close` runs as soon as its own last turn settled;
 //! - `launches` and every checkpoint come from the launch log, and each
 //!   launch a per-turn route's turn made is judged by the replay's own
@@ -1131,9 +1133,8 @@ impl<'a> Run<'a> {
             Observation::RequestDeclined(decline) => json!({"kind": "vendor.request_declined",
                 "vendor_method": decline.vendor_method, "summary": decline.summary,
                 "blocking": decline.blocking}),
-            Observation::SteerDelivered { delivery, .. } => {
-                json!({"kind": "steer.delivered", "delivery": delivery_name(delivery)})
-            }
+            Observation::SteerDelivered { delivery, token } => json!({"kind": "steer.delivered",
+                "delivery": delivery_name(delivery), "token": token.get()}),
             Observation::Warning(warning) => json!({"kind": "warning", "code": warning.code}),
             Observation::VendorClosed(reason) => {
                 json!({"kind": "session.vendor_closed", "reason": reason})
@@ -1176,6 +1177,26 @@ impl<'a> Run<'a> {
             let ms = close["deadline_ms"].as_u64().unwrap_or(1);
             let deadline = Deadline::at(tokio::time::Instant::now() + Duration::from_millis(ms));
             let _report = session.driver.close(CloseMode::Force, deadline).await;
+        }
+    }
+
+    /// Makes steer attempt `index` once `after` (a turn event, whose
+    /// wait is `event`, or `progress:<line>`) came, and names its answer:
+    /// `never_attempted` if it never came.
+    async fn steer_after(
+        &self,
+        after: &str,
+        event: impl Future<Output = bool>,
+        (session, number, index, attempt): (&Session, TurnNumber, usize, &Value),
+    ) -> String {
+        let seen = match after.strip_prefix("progress:") {
+            Some(line) => self.until_progress(line).await.is_ok(),
+            None => event.await,
+        };
+        if seen {
+            steer_once(session, number, index, attempt).await
+        } else {
+            "never_attempted".to_owned()
         }
     }
 
@@ -1235,28 +1256,35 @@ impl<'a> Run<'a> {
             }
             Ok(())
         };
+        // Each attempt is made at its event, once the attempt before it
+        // was answered; one with `overlap` is made at its event without
+        // waiting for that answer, so its request is outstanding with the
+        // earlier ones (polled in order, each is admitted in order). Token
+        // `n` is the `n`th attempt's.
         let steering = async {
-            let mut results = Vec::new();
-            for (token, attempt) in turn["steer"].as_array().into_iter().flatten().enumerate() {
-                let after = attempt["after"].as_str().unwrap_or_default().to_owned();
-                if !at_event(after).await {
-                    results.push("never_attempted".to_owned());
-                    continue;
+            let attempts: Vec<&Value> = turn["steer"].as_array().into_iter().flatten().collect();
+            let results: RefCell<Vec<Option<String>>> = RefCell::new(vec![None; attempts.len()]);
+            let mut group: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
+            for (index, attempt) in attempts.iter().copied().enumerate() {
+                if !attempt["overlap"].as_bool().unwrap_or(false) {
+                    join_in_order(std::mem::take(&mut group)).await;
                 }
-                let input = SteerInput {
-                    turn: number,
-                    token: SteerToken::new(u64::try_from(token).unwrap_or(u64::MAX) + 1),
-                    text: attempt["text"].as_str().unwrap_or_default().to_owned(),
-                    expected_vendor_turn: attempt["expected_vendor_turn"]
-                        .as_str()
-                        .and_then(|id| VendorTurnId::try_from(id.to_owned()).ok()),
-                };
-                results.push(match session.driver.steer(input).await {
-                    Ok(delivery) => delivery_name(&delivery),
-                    Err(error) => steer_error_name(&error).to_owned(),
-                });
+                let after = attempt["after"].as_str().unwrap_or_default().to_owned();
+                let event = at_event(after.clone());
+                let results = &results;
+                group.push(Box::pin(async move {
+                    let result = self
+                        .steer_after(&after, event, (session, number, index, attempt))
+                        .await;
+                    results.borrow_mut()[index] = Some(result);
+                }));
             }
+            join_in_order(group).await;
             results
+                .into_inner()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
         };
         let gating = async {
             let mut snapshots = Vec::new();
@@ -2156,6 +2184,50 @@ fn denial_kind(kind: DenialKind) -> &'static str {
         DenialKind::Network => "network",
         DenialKind::Other => "other",
     }
+}
+
+/// Makes steer attempt `index` (token `index + 1`) on turn `number` and
+/// names its answer.
+async fn steer_once(
+    session: &Session,
+    number: TurnNumber,
+    index: usize,
+    attempt: &Value,
+) -> String {
+    let input = SteerInput {
+        turn: number,
+        token: SteerToken::new(u64::try_from(index).unwrap_or(u64::MAX) + 1),
+        text: attempt["text"].as_str().unwrap_or_default().to_owned(),
+        expected_vendor_turn: attempt["expected_vendor_turn"]
+            .as_str()
+            .and_then(|id| VendorTurnId::try_from(id.to_owned()).ok()),
+    };
+    match session.driver.steer(input).await {
+        Ok(delivery) => delivery_name(&delivery),
+        Err(error) => steer_error_name(&error).to_owned(),
+    }
+}
+
+/// Polls `futures` in order until every one completed, each first in
+/// its order on every wake: steer attempts made together are admitted in
+/// their order.
+async fn join_in_order<'a>(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + 'a>>>) {
+    let mut done = vec![false; futures.len()];
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, done) in futures.iter_mut().zip(done.iter_mut()) {
+            if !*done {
+                *done = future.as_mut().poll(cx).is_ready();
+                pending |= !*done;
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 fn delivery_name(delivery: &SteerDelivery) -> String {

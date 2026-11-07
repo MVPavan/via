@@ -212,9 +212,21 @@ fake-provider and live evidence (E19–E23, E55).
   `started` reply was read, before `agent_settled`, with no abort sent and
   no stall; otherwise `no_active_turn`, nothing written. A steer naming
   another vendor turn than the prompt's request ID (`via-N-prompt`) is
-  `turn_mismatch`, nothing written. The line is
+  `turn_mismatch`, nothing written. Text that starts with `/skill:`
+  (leading whitespace ignored) is `not_steerable`, nothing written: Pi
+  expands skill commands before it queues a steer (`rpc-commands.md`
+  "steer"), so what it injects is not the caller's text. Prompt templates
+  also expand, but `-np` removes them. Extension commands are not allowed
+  and need extensions, which `-ne` removes. The line is
   `{"id":"via-N-steer-T","type":"steer","message":TEXT}` (T is Core's steer
-  token), written whole on the control lane, so at most 64 KiB encoded.
+  token), written whole on the control lane. It is at most 59,328 bytes:
+  Wire's 64 KiB control budget less the room of the longest dialog
+  cancellation (6,208 bytes, §6). Route keeps at most one steer and one
+  cancellation outstanding, so a cancellation always fits beside a steer.
+  A longer steer is `control_lane_full`, nothing written. A write that
+  answers with nothing written is definite: Wire's budget refusal is
+  `control_lane_full`; a withdrawal or the first byte's deadline is
+  `no_active_turn`.
   VIA never writes `follow_up`, a `prompt` with `streamingBehavior`, or a
   steer outside the run: an idle steer is queued and leaks into the next
   run (E22), and a busy `prompt` is refused (E23). A steer therefore never
@@ -225,21 +237,41 @@ fake-provider and live evidence (E19–E23, E55).
   set the mode (no handshake change). It makes every queue change and
   injection name that one steer: two steers of one text, or a steer of the
   prompt's text, are never confused.
+- **Withdrawal (C2 §2).** A steer whose write has not started when the run
+  settles (`agent_settled`), when VIA queues its abort (a cancel or a
+  stall), or when the turn fails or is dropped is withdrawn through Wire's
+  write ticket: no byte of it reaches Pi, and it is `no_active_turn`. A
+  started line is finished whole. A withdrawal comes before the abort,
+  which Wire writes behind any queued control message.
 - **Delivered** means Pi injected it into the run: a `queue_update` lists
   its text, a later one drops it, and the next user `message_end` carries
   exactly that text (E20, E55). Route then hands `steer.delivered` on, and
   C1 answers after its commit. The `queued` reply alone is not delivery.
+  After VIA queued its abort, an injection counts only when Pi wrote it
+  first. When the abort is queued, Route takes Wire's count of the
+  messages read so far (`WireSender::received`). That count is the cut:
+  Route's messages come in Wire's order, so a user message at or before
+  it was written by Pi before the abort. It counts even if Route decodes
+  it later, for example while held in a dialog's cancellation. One past
+  the cut may follow Pi's taking the abort (E19) and is not delivery. An
+  injection Route decoded after the session channel filled is delivered,
+  but if a stall then drops its report the caller gets `not_recorded`.
+- **Refused** (`steer_failed`, `not_steerable`, `delivery:"none"`) when
+  Pi answers the command with anything but `queued` (`success:false`, or
+  `handled` by an input handler, unreachable under `-ne`) before any
+  `queue_update` listed it: Pi did not queue it.
 - **Not delivered** (`steer_failed`, `not_delivered`, `delivery:"uncertain"`)
   when the turn ends with the steer still in Pi's queue: settled first,
   cancelled, the wall, a failure. Queues live in Pi's memory only (E11) and
   die with the per-turn process. On abort Pi dequeues a queued steer into
   the session's history, but the aborted model call never answers it (E19):
   not delivery, though a later turn's model may read the text. Also when
-  the next user message carries other text (Pi expands a `/skill:name`
-  steer, so such a steer is never reported delivered), or Pi refuses the
-  command or reports it `handled` (unreachable under `-ne`). A request still
-  waiting behind the open steer when the turn ends was never written:
-  `no_active_turn`.
+  the next user message carries other text, or when a `queue_update` lists
+  the steer as other text (Pi changed it). Such a steer is answered once
+  Pi takes the entry out of its queue, so the next steer goes on. A reply
+  other than `queued` after Pi listed the steer is also `not_delivered`.
+  A request still waiting behind the open steer when the turn ends was
+  never written: `no_active_turn`.
 
 ## 3. Capabilities, version and handshake checks
 
@@ -881,7 +913,13 @@ hostile profiles only in scratch agent directories. Selection as Claude's:
 | `pi_steer_races_the_end` | Queued while the last answer streams: the run continues and delivers it, and the prompt's echo of the same text is not its delivery. Queued after the last turn ended: the run settles with it queued → `not_delivered`; a steer after the turn → `no_active_turn`, nothing written |
 | `pi_steer_wrong_turn` | `expected_vendor_turn` of another turn → `turn_mismatch`, nothing written; the running turn's ID is delivered |
 | `pi_steer_turn_stopped` | Cancel while the steer is queued: Pi dequeues it into history on the abort (E19) → `not_delivered`, no `steer.delivered`; the wall while it is queued → `not_delivered` |
-| `s_launch_pi_keyed_steer_replays_its_outcome` | Through the binary, daemon and Store: `{turn, delivery:"queued_after_current_tool"}`; a keyed repeat while the turn runs replays it and writes nothing; one `steer.delivered`; a steer after the turn → `no_active_turn` |
+| `pi_steer_withdrawn_at_settlement` | Pi's stdin is full behind a dialog's cancellation when the run settles: the unstarted steer is withdrawn → `no_active_turn`, and no byte of it reaches Pi after `agent_settled` |
+| `pi_steer_cut_at_the_abort` | `pi_steer_evidence_before_cancel`: Pi drops and injects the steer before VIA queues the abort, while Route is held in a dialog's cancellation → delivered. `pi_steer_cancel_before_evidence`: the injection follows the abort → `not_delivered` |
+| `pi_steer_overlapping_same_text` | Three overlapping steers of one text with distinct tokens, each injection gated on its own: each caller gets its own token's `steer.delivered`, the third `not_delivered` at settlement. `pi_steer_settles_with_callers_waiting`: the open steer → `not_delivered`, the two behind it → `no_active_turn` |
+| `pi_steer_refusals` | `pi_steer_expanded_refused`: `/skill:` text → `not_steerable`, nothing written; the next steer is delivered. `pi_steer_changed_by_pi`: a queue entry of other text → `not_delivered` at its dequeue; the next steer is delivered. `pi_steer_refused_by_pi`: `success:false` → `not_steerable`; the next steer is delivered |
+| `pi_steer_lifecycle` | A queued steer across a forced stop and across process death → `not_delivered`; across an observation stall: injected after the abort → `not_delivered`, before the channel filled → delivered, while it was full → `not_recorded` |
+| `pi_steer_resumed` | On a resumed session's turn, the earlier turn's ID → `turn_mismatch`; the running turn's steer is delivered |
+| `s_launch_pi_keyed_steer_replays_its_outcome` | Through the binary, daemon and Store: `{turn, delivery:"queued_after_current_tool"}`; a keyed repeat while the turn runs replays it and writes nothing; one `steer.delivered`; a keyed `/skill:` steer → `not_steerable`, `delivery:"none"`, its repeat identical; a steer after the turn → `no_active_turn`; after a daemon restart both keys replay their stored outcomes |
 
 ## 9. Live qualification (L-list)
 

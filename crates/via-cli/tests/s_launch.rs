@@ -1365,6 +1365,32 @@ impl Sandbox {
         }
     }
 
+    /// The refusal of the steer `args`: its exit status and its error.
+    fn steer_error(&self, args: &[&str]) -> TestResult<(Option<i32>, Value)> {
+        let run = self.run_within(args, Duration::from_secs(30))?;
+        let error: Value = serde_json::from_slice(&run.stderr).unwrap_or(Value::Null);
+        check(!run.status.success() && error.is_object(), || {
+            format!(
+                "via {args:?}: expected a refusal, got {} {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            )
+        })?;
+        Ok((run.status.code(), error))
+    }
+
+    /// Stops the idle daemon with `via daemon stop`, reaps it, and starts a
+    /// new one on the same state.
+    fn restart_daemon(&mut self) -> TestResult {
+        self.json_ok(&["daemon", "stop", "--json"])?;
+        let mut child = self.daemon.take().ok_or("no directly owned daemon")?;
+        check(
+            outer_cleanup::reap_by(&mut child, Instant::now() + Duration::from_secs(20)),
+            || "the stopped daemon did not exit".to_owned(),
+        )?;
+        self.start_daemon().map(|_| ())
+    }
+
     /// A steer of `text` into `session` refused with request error `kind`.
     fn steer_refused(&self, session: &str, text: &str, kind: &str) -> TestResult {
         let args = [
@@ -1407,9 +1433,16 @@ fn fake_progress(program: &Path, line: &str) -> TestResult {
 /// injected it, `{turn, delivery: queued_after_current_tool}`. A repeat
 /// under its `op_key` replays the stored outcome while the turn still
 /// runs and writes nothing (the fake, held at its gate, would read a
-/// second steer line and fail its replay). The turn then completes, with
-/// one `steer.delivered`, and a steer after it is `no_active_turn`.
+/// second steer line and fail its replay). A keyed steer Pi would expand
+/// (`/skill:`) is `steer_failed` `not_steerable`, nothing written, and its
+/// repeat replays that refusal. The turn then completes, with one
+/// `steer.delivered`, and a steer after it is `no_active_turn`. After the
+/// daemon restarts, both keys replay their stored outcomes.
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end story: keyed outcomes before and after a restart"
+)]
 fn s_launch_pi_keyed_steer_replays_its_outcome() -> TestResult {
     evidenced(|| {
         let mut sandbox = Sandbox::new()?;
@@ -1462,6 +1495,28 @@ fn s_launch_pi_keyed_steer_replays_its_outcome() -> TestResult {
         check(repeat == first, || {
             format!("the repeat {repeat} is not the stored {first}")
         })?;
+        let expanded = [
+            "steer",
+            &session,
+            "--handle",
+            HANDLE,
+            "--text",
+            "/skill:review the docs",
+            "--op-key",
+            "pi-steer-2",
+            "--json",
+        ];
+        let refused = sandbox.steer_error(&expanded)?;
+        check(
+            refused.1["data"]["kind"] == "steer_failed"
+                && refused.1["data"]["reason"] == "not_steerable"
+                && refused.1["data"]["delivery"] == "none",
+            || format!("the expanded steer's refusal: {refused:?}"),
+        )?;
+        let again = sandbox.steer_error(&expanded)?;
+        check(again == refused, || {
+            format!("the repeat {again:?} is not the stored {refused:?}")
+        })?;
         let pid = fake_pids(&pi)?
             .first()
             .copied()
@@ -1487,6 +1542,15 @@ fn s_launch_pi_keyed_steer_replays_its_outcome() -> TestResult {
             || format!("steer.delivered events: {events}"),
         )?;
         sandbox.steer_refused(&session, "late", "no_active_turn")?;
+        sandbox.restart_daemon()?;
+        let replayed = sandbox.json_ok(&steer)?;
+        check(replayed == first, || {
+            format!("after the restart, {replayed} is not the stored {first}")
+        })?;
+        let replayed = sandbox.steer_error(&expanded)?;
+        check(replayed == refused, || {
+            format!("after the restart, {replayed:?} is not the stored {refused:?}")
+        })?;
         nothing_left(&sandbox, &[&pi], Instant::now() + Duration::from_secs(15))
     })
 }

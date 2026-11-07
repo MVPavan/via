@@ -355,6 +355,9 @@ struct Shared {
     unterminated: AtomicBool,
     /// Bytes the reader discarded after a failure.
     discarded: AtomicU64,
+    /// Complete stdout messages queued for Route since the connection
+    /// opened, skipped lines' records included ([`WireSender::received`]).
+    received: AtomicU64,
     /// An interrupt was enqueued (coalescing).
     interrupt_sent: AtomicBool,
     /// A close of stdin was enqueued (coalescing).
@@ -1170,6 +1173,15 @@ impl WireSender {
         self.io.withdraw(ticket)
     }
 
+    /// How many complete stdout messages Wire queued for Route so far,
+    /// skipped lines' records included. Read at an instant, it tells the
+    /// messages the vendor wrote before it from those it may have written
+    /// after: Route's messages come in this order, and the first this many
+    /// were all read by then.
+    pub fn received(&self) -> u64 {
+        self.io.shared.received.load(Ordering::Acquire)
+    }
+
     /// Keeps the writer off unstarted data messages while it lives, so
     /// control messages go first (x.3.2 X0 item 12.3).
     pub fn hold_data(&self) -> DataHold {
@@ -1639,6 +1651,7 @@ where
         eof: AtomicBool::new(false),
         unterminated: AtomicBool::new(false),
         discarded: AtomicU64::new(0),
+        received: AtomicU64::new(0),
         interrupt_sent: AtomicBool::new(false),
         close_sent: AtomicBool::new(false),
         control: WriteQueue::default(),
@@ -1799,6 +1812,9 @@ fn enqueue(shared: &Shared, queue: &mpsc::Sender<VendorMessage>, message: Vec<u8
     let cause = match BoundedBytes::try_from_message_within(message, shared.message_bytes) {
         Ok(bounded) => {
             let sent = StagingPermit::reserve(&shared.staging, length).is_some_and(|permit| {
+                // Counted before it can be dequeued; a failed send fails
+                // the connection.
+                shared.received.fetch_add(1, Ordering::AcqRel);
                 queue
                     .try_send(VendorMessage::staged(bounded, permit))
                     .is_ok()
@@ -1837,6 +1853,7 @@ fn enqueue_skipped(
     }
     let sent = StagingPermit::reserve(&shared.staging, charge).is_some_and(|permit| {
         let line = crate::SkippedLine { length, head };
+        shared.received.fetch_add(1, Ordering::AcqRel);
         queue
             .try_send(VendorMessage::skipped_line(
                 BoundedBytes(tail),

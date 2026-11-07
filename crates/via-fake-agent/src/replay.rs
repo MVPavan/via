@@ -22,6 +22,8 @@
 //!   that second line, so a driver that waits for it orders everything it
 //!   does next after the step (see [`signals`]). A signal that arrived after the run deadline
 //!   fails;
+//! - `resume_input` lets the stdin reader go on after the pause the
+//!   fixture's `stdin.pause_after_line` set (below);
 //! - `await_eof` waits for stdin to end and completes at the EOF's arrival;
 //!   an input line instead fails, and so does an EOF that arrived before the
 //!   previous step completed. A cached EOF satisfies a later `await_eof`;
@@ -85,6 +87,13 @@
 //! launch past the last lifetime fails. The ordinal is the line's position,
 //! read back after the single append, so concurrent launches each get their
 //! own.
+//!
+//! A fixture's optional `stdin` shapes the input pipe: `pipe_bytes` sets
+//! its capacity (Linux `F_SETPIPE_SZ`, at least a page) before the reader
+//! starts, and `pause_after_line` makes the reader stop reading once it
+//! published that many lines, until a `resume_input` step: what the
+//! adapter writes meanwhile stays in the pipe, and a write that does not
+//! fit waits, so a test can hold the adapter's writer at a known point.
 //!
 //! Lines, the fixture, the captures and the whole run are bounded. Any
 //! failure exits [`FAILED`], naming the 1-based step where one was running.
@@ -158,7 +167,19 @@ struct Fixture {
     #[serde(default)]
     version: Option<String>,
     deadline_ms: u64,
+    #[serde(default)]
+    stdin: StdinPlan,
     steps: Vec<Step>,
+}
+
+/// The input pipe's shape (module docs).
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StdinPlan {
+    #[serde(default)]
+    pipe_bytes: Option<usize>,
+    #[serde(default)]
+    pause_after_line: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -203,6 +224,8 @@ enum Step {
         signal: SignalName,
     },
     AwaitEof {},
+    /// Lets the stdin reader go on after its pause.
+    ResumeInput {},
     /// Leaves a child in the fake's group that exits by itself after `ms`.
     SpawnSurvivor {
         ms: u64,
@@ -410,6 +433,7 @@ fn replay(
             | Step::Emit { .. }
             | Step::Delay { .. }
             | Step::AwaitEof {}
+            | Step::ResumeInput {}
             | Step::SpawnSurvivor { .. }
             | Step::Exit { .. } => None,
         })
@@ -424,7 +448,11 @@ fn replay(
     // Taken before the reader starts, so no input can arrive before it.
     let mut previous = Instant::now();
     let mut emitted = Emitted::new();
-    let mut input = Input::start(deadline, progress.clone())?;
+    if let Some(bytes) = fixture.stdin.pipe_bytes {
+        rustix::pipe::fcntl_setpipe_size(io::stdin(), bytes)
+            .map_err(|error| format!("cannot size the stdin pipe: {error}"))?;
+    }
+    let mut input = Input::start(deadline, progress.clone(), fixture.stdin.pause_after_line)?;
     for (index, current) in fixture.steps.into_iter().enumerate() {
         let number = index + 1;
         step.store(number, Ordering::SeqCst);
@@ -554,6 +582,14 @@ fn check(fixture: Fixture) -> Result<Fixture, String> {
                 if *ms > fixture.deadline_ms {
                     return Err(format!(
                         "step {}: a survivor must end within deadline_ms",
+                        index + 1
+                    ));
+                }
+            }
+            Step::ResumeInput {} => {
+                if fixture.stdin.pause_after_line.is_none() {
+                    return Err(format!(
+                        "step {}: resume_input without stdin.pause_after_line",
                         index + 1
                     ));
                 }
@@ -750,6 +786,10 @@ fn run_step(
             Ok(completed)
         }
         Step::AwaitEof {} => input.await_eof(at.previous, at.number),
+        Step::ResumeInput {} => {
+            input.resume();
+            Ok(Instant::now())
+        }
         Step::SpawnSurvivor { ms } => {
             spawn_survivor(ms, at.deadline)?;
             Ok(Instant::now())

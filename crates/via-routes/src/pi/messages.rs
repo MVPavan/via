@@ -568,6 +568,17 @@ pub fn steer_line_len(text: &str) -> usize {
     crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD)
 }
 
+/// The longest dialog cancellation ([`ui_cancel`]): an ID of at most
+/// [`SHORT_MAX`] bytes, each escaped to at most six, and the rest of its
+/// line.
+pub(super) const DECLINE_LINE_MAX: usize = 6 * SHORT_MAX + 64;
+
+/// The longest steer line VIA writes (packet §2.3): Wire's 64 KiB control
+/// budget less a dialog cancellation's room. Route keeps at most one steer
+/// and one cancellation outstanding, so a cancellation always fits beside
+/// a steer; a longer steer is refused before anything is written.
+pub(super) const STEER_LINE_MAX: usize = crate::steer::CONTROL_BYTES - DECLINE_LINE_MAX;
+
 /// One steer (packet §2.3), `{"id":ID,"type":"steer","message":TEXT}`.
 #[must_use]
 pub(super) fn steer(id: &str, text: &str) -> Vec<u8> {
@@ -799,6 +810,18 @@ mod tests {
         assert!(bytes.len() <= steer_line_len(text), "{}", bytes.len());
         let value: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value, json!({"id": id, "type": "steer", "message": text}));
+    }
+
+    /// Review r1 #4: the longest cancellation fits its room, and a steer
+    /// at [`STEER_LINE_MAX`] leaves that room in Wire's budget.
+    #[test]
+    fn a_cancellation_fits_beside_the_longest_steer() {
+        let id = "\u{1}".repeat(SHORT_MAX);
+        assert!(ui_cancel(&id).len() <= DECLINE_LINE_MAX);
+        assert_eq!(
+            STEER_LINE_MAX + DECLINE_LINE_MAX,
+            crate::steer::CONTROL_BYTES
+        );
     }
 
     /// The prompt line is one JSON object whatever the prompt holds.

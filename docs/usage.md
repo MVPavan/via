@@ -372,17 +372,30 @@ The reply comes once the agent took the input into the running turn, and a
 `steer.delivered` event records it; `delivery` says how the route delivers.
 A steer only reaches the turn that is running: with none it is
 `no_active_turn`, and it never starts a turn or waits for the next one.
-`steer_failed` with `data.reason: not_delivered` (`data.delivery:
-uncertain`) means the turn ended before the agent took the input; whether
-it was applied is unknown. `--op-key K` makes the call safe to retry: a
-repeat with the same key and text returns the stored outcome and sends
-nothing.
+The refusals:
+
+- `steer_failed` with `data.reason: not_steerable` (`data.delivery: none`):
+  the agent, or VIA on its behalf, refused the input; nothing was applied.
+- `admission_refused` with `data.reason: control_lane_full`: the input
+  was not sent.
+- `steer_failed` with `data.reason: not_delivered` (`data.delivery:
+  uncertain`): VIA sent the input, or began to, but has no proof that the
+  agent took it into this turn. Examples are the turn ending first, a
+  cancel, or the agent changing the text. Whether it was applied is
+  unknown.
+
+`--op-key K` makes the call safe to retry: a repeat with the same key and
+text returns the stored outcome and sends nothing.
 
 - Pi (`queued_after_current_tool`): a running tool call finishes first; the
   input then reaches the model at its next call, in the same turn. A second
-  steer waits until the first was taken. Pi expands steer text that starts
-  with `/skill:`; such a steer is reported `not_delivered`. After a cancel,
-  a steer Pi had queued may stay in the session's history.
+  steer waits until the first was taken. Pi would expand steer text that
+  starts with `/skill:` into a skill's instructions. VIA refuses such a
+  steer with `not_steerable` and sends nothing, so start the text with
+  something else. A steer whose JSON line would pass 59,328 bytes (about
+  58 KiB of plain text) is `control_lane_full`, and nothing is sent. A
+  steer Pi refuses is `not_steerable`. After a cancel, a steer Pi had
+  queued may stay in the session's history.
 - Claude, Codex, OpenCode: unsupported in this release; it returns
   `unsupported_verb` (exit 2).
 

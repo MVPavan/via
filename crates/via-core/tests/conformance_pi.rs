@@ -2688,7 +2688,7 @@ fn pi_progress_deltas() {
     steps.push(emit_line(&reply("ab", "abort", true, &Value::Null)));
     steps.push(eof());
     let replay = single(
-        "synthetic (review r1 #5): a stream silent past its idle deadline",
+        "synthetic (via-1ca, review r1 #5): a stream silent past its idle deadline",
         argv(Argv::default()),
         steps,
     );
@@ -3972,7 +3972,13 @@ fn finish(text: &str) -> Vec<Value> {
 /// A completed turn of `calls` canonical model calls ending in `text`,
 /// with `delivered` steer reports.
 fn completed_steered(text: &str, calls: u64, delivered: u64) -> Value {
-    let mut wanted = completed(1, text);
+    completed_steered_in(1, text, calls, delivered)
+}
+
+/// [`completed_steered`] on the launch whose identity confirmation is
+/// generation `generation`.
+fn completed_steered_in(generation: u64, text: &str, calls: u64, delivered: u64) -> Value {
+    let mut wanted = completed(generation, text);
     wanted["usage"] = canonical_turn_usage(calls);
     // Whole dollars compare as JSON integers, as the terminal states them.
     wanted["terminal"]["cost"] = if calls.is_multiple_of(2) {
@@ -4268,6 +4274,600 @@ fn pi_steer_turn_stopped() {
         wanted,
     )
     .unwrap();
+}
+
+/// `steer.delivered` of the steer of `token`.
+fn delivered_token(token: u64) -> Value {
+    json!({"kind": "steer.delivered", "delivery": STEER_SEMANTICS, "token": token})
+}
+
+/// The stdin pipe's one page: what VIA wrote while the fake does not read
+/// stays in it, and a line that does not fit waits (the fake's `stdin`).
+const PAGE: usize = 4096;
+
+/// A dialog whose `id` is `escaped` control characters, which its
+/// cancellation escapes to six bytes each (packet §6), and the expect of
+/// that cancellation. Its line is `6 * escaped + 58` bytes.
+fn wide_dialog(escaped: usize) -> (Value, Value) {
+    let id = "\u{1}".repeat(escaped);
+    (
+        emit(
+            &json!({"type": "extension_ui_request", "id": id, "method": "confirm",
+            "title": "Allow tool?", "message": "Run bash?"}),
+        ),
+        expect_line(json!({"type": "extension_ui_response", "id": id, "cancelled": true})),
+    )
+}
+
+/// `pi_steer_withdrawn_at_settlement` (review r1 #1; C2 §2 withdrawal): a
+/// steer whose write has not started when the run settles is withdrawn,
+/// and no byte of it reaches Pi after `agent_settled`. The fake reads
+/// nothing after the prompt on a one-page pipe; a dialog's cancellation
+/// fills the page but for 18 bytes, so the steer's line, written during
+/// the tool, cannot start. The run settles: the steer is withdrawn and
+/// answered `no_active_turn` (nothing written), stdin closes, and the fake,
+/// reading again, finds the cancellation and then EOF, never a steer line.
+#[test]
+fn pi_steer_withdrawn_at_settlement() {
+    let (dialog, declined) = wide_dialog(670);
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt(TOOL_PROMPT));
+    steps.extend(echo(TOOL_PROMPT));
+    steps.push(dialog);
+    steps.extend(tool_call(&canonical_usage()));
+    // The steer is admitted at the tool's start; its line waits for room.
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    let gate = steps.len();
+    steps.extend(tool_end(false));
+    steps.extend(finish("ok"));
+    // `finish` seals with EOF; the fake reads again just before it.
+    let eof = steps.pop().unwrap_or_else(eof);
+    steps.push(json!({"resume_input": {}}));
+    steps.push(declined);
+    steps.push(eof);
+    let mut replay = single(
+        "synthetic (via-1ca, review r1 #1): a steer line held across settlement",
+        argv(Argv::default()),
+        steps,
+    );
+    replay["stdin"] = json!({"pipe_bytes": PAGE, "pause_after_line": 4});
+    let mut wanted = completed_steered("ok", 2, 0);
+    wanted["observation_counts"]["vendor.request_declined"] = json!(1);
+    let mut turn = turn(TOOL_PROMPT, wanted);
+    turn["steer"] = json!([steer_attempt("tool_started", "WITHHELD", "no_active_turn")]);
+    turn["gates"] = json!([{"step": gate, "expect": {"terminal": null}}]);
+    let expect = case("pi_steer_withdrawn_at_settlement", 1, vec![turn]);
+    check_built(
+        "pi_steer_withdrawn_at_settlement",
+        &replay,
+        &expect,
+        Knobs::default(),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_cut_at_the_abort` (review r1 #2): an injection is delivery
+/// when Pi wrote it before VIA's abort, even if Route decodes it after the
+/// cancel. Route is held in a dialog's cancellation, which does not fit
+/// the fake's unread one-page pipe, while Pi's queue drop and user message
+/// arrive (evidence before the cancel); the cancel comes, the fake reads
+/// again, and Route then decodes the evidence: the steer is delivered and
+/// the aborted run ends interrupted. With the same hold, an injection Pi
+/// writes only after reading the abort (cancel before the evidence, E19)
+/// is `not_delivered`.
+#[test]
+fn pi_steer_cut_at_the_abort() {
+    let marker = assistant(
+        json!([]),
+        "error",
+        &zero_usage(),
+        Some("This operation was aborted"),
+    );
+    for (name, before) in [
+        ("pi_steer_evidence_before_cancel", true),
+        ("pi_steer_cancel_before_evidence", false),
+    ] {
+        // Its cancellation is past the page: Route waits in it.
+        let (dialog, declined) = wide_dialog(1_000);
+        let mut steps = handshake(&State::default());
+        steps.extend(prompt(TOOL_PROMPT));
+        steps.extend(echo(TOOL_PROMPT));
+        steps.extend(tool_call(&canonical_usage()));
+        steps.push(expect_steer("CUT", "s1"));
+        steps.extend(queued("CUT", "s1"));
+        steps.extend(tool_end(false));
+        steps.push(dialog);
+        if before {
+            steps.extend(injected("CUT"));
+        }
+        // The cancel at 1.5 s comes while Route waits.
+        steps.push(json!({"delay": {"ms": 2_500}}));
+        steps.push(json!({"resume_input": {}}));
+        steps.push(declined);
+        steps.push(expect_id(json!({"type": "abort"}), "ab"));
+        if !before {
+            steps.extend(injected("CUT"));
+        }
+        steps.push(message_end(&marker));
+        steps.extend(settle(&marker));
+        steps.push(abort_reply());
+        steps.push(eof());
+        let mut replay = single(
+            "synthetic (via-1ca, review r1 #2): an injection before and after the abort",
+            argv(Argv::default()),
+            steps,
+        );
+        // The fifth line, the steer, is the last read before the hold.
+        replay["stdin"] = json!({"pipe_bytes": PAGE, "pause_after_line": 5});
+        let mut wanted = interrupted(true, "error");
+        let result = if before {
+            wanted["observation_counts"]["steer.delivered"] = json!(1);
+            STEER_SEMANTICS
+        } else {
+            wanted["observations_exclude"] = json!(["final_text", "steer.delivered"]);
+            "not_delivered"
+        };
+        let mut turn = turn(TOOL_PROMPT, wanted);
+        turn["steer"] = json!([steer_attempt("tool_started", "CUT", result)]);
+        turn["stop"] = json!({"kind": "interrupt", "at_ms": 1_500});
+        turn["deadlines"] = json!({"wall_ms": 60_000, "idle_ms": 60_000});
+        let expect = case(name, 1, vec![turn]);
+        check_built(name, &replay, &expect, Knobs::default()).unwrap();
+    }
+}
+
+/// `pi_steer_overlapping_same_text` (review r1 #6): three steers of one
+/// text are outstanding at once, each with its own token. Route writes
+/// one at a time, each under its token's request ID, the next only once
+/// Pi injected the one before; each injection is gated, and at each gate
+/// exactly the steers injected so far have their `steer.delivered`, by
+/// token. The run settles with the third queued: its caller learns
+/// `not_delivered`. With all three outstanding when the run settles
+/// before any injection, the first (written) is `not_delivered` and the
+/// two never written are `no_active_turn`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one packet §8 row: overlapping steers and the settling case side by side"
+)]
+fn pi_steer_overlapping_same_text() {
+    let streamed = |text: &str| {
+        let done = assistant(
+            json!([{"type": "text", "text": text}]),
+            "stop",
+            &canonical_usage(),
+            None,
+        );
+        let mut steps = answer(text, "stop", &canonical_usage());
+        steps.push(emit(
+            &json!({"type": "turn_end", "message": done, "toolResults": []}),
+        ));
+        steps.push(emit(&json!({"type": "turn_start"})));
+        steps
+    };
+    let steer_of = |token: u64| {
+        let mut step = expect_steer("SAME", &format!("s{token}"));
+        step["expect"]["line"]["id"] = json!(format!("via-1-steer-{token}"));
+        step
+    };
+    let overlapping = |results: [&str; 3]| {
+        let attempts: Vec<Value> = results
+            .iter()
+            .enumerate()
+            .map(|(index, result)| {
+                let mut attempt = steer_attempt("tool_started", "SAME", result);
+                attempt["overlap"] = json!(index > 0);
+                attempt
+            })
+            .collect();
+        Value::Array(attempts)
+    };
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt("SAME"));
+    steps.extend(echo("SAME"));
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(steer_of(1));
+    steps.extend(queued("SAME", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("SAME"));
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    let first = steps.len();
+    steps.push(steer_of(2));
+    steps.extend(queued("SAME", "s2"));
+    steps.extend(streamed("one"));
+    steps.extend(injected("SAME"));
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    let second = steps.len();
+    steps.push(steer_of(3));
+    steps.extend(queued("SAME", "s3"));
+    steps.extend(finish("two"));
+    let replay = single(
+        "synthetic (via-1ca, review r1 #6): overlapping steers of one text",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut wanted = completed_steered("two", 3, 2);
+    wanted["observations_order"] = json!([
+        "session.vendor_identity_confirmed",
+        "turn.accepted",
+        delivered_token(1),
+        delivered_token(2),
+        "final_text",
+    ]);
+    let mut overlapped = turn("SAME", wanted);
+    overlapped["steer"] = overlapping([STEER_SEMANTICS, STEER_SEMANTICS, "not_delivered"]);
+    overlapped["gates"] = json!([
+        {"step": first, "expect": {"terminal": null,
+            "observations_include": [delivered_token(1)],
+            "observations_exclude": [delivered_token(2), delivered_token(3)]}},
+        {"step": second, "expect": {"terminal": null,
+            "observations_include": [delivered_token(1), delivered_token(2)],
+            "observations_exclude": [delivered_token(3)]}},
+    ]);
+    let expect = case("pi_steer_overlapping_same_text", 1, vec![overlapped]);
+    check_built(
+        "pi_steer_overlapping_same_text",
+        &replay,
+        &expect,
+        Knobs::default(),
+    )
+    .unwrap();
+
+    // All three wait when the run settles.
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt(TOOL_PROMPT));
+    steps.extend(echo(TOOL_PROMPT));
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(steer_of(1));
+    steps.extend(queued("SAME", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(finish("ok"));
+    let replay = single(
+        "synthetic (via-1ca, review r1 #6): the run settles with three steers waiting",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut settling = turn(TOOL_PROMPT, completed_steered("ok", 2, 0));
+    settling["steer"] = overlapping(["not_delivered", "no_active_turn", "no_active_turn"]);
+    let expect = case("pi_steer_settles_with_callers_waiting", 1, vec![settling]);
+    check_built(
+        "pi_steer_settles_with_callers_waiting",
+        &replay,
+        &expect,
+        Knobs::default(),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_refusals` (review r1 #3, #5): nothing applied, nothing left
+/// open. A steer Pi would expand (`/skill:`, Pi's RPC docs) is
+/// `not_steerable` with nothing written. A steer Pi lists as other text
+/// (it changed the input) is `not_delivered` once Pi took it out of the
+/// queue, and the next steer goes on. A steer Pi refuses (`success:
+/// false`, so it never queued it) is `not_steerable`. After each, an
+/// ordinary steer is delivered.
+#[test]
+fn pi_steer_refusals() {
+    let first = assistant(
+        json!([{"type": "text", "text": "first"}]),
+        "stop",
+        &canonical_usage(),
+        None,
+    );
+    let next_turn = |steps: &mut Vec<Value>| {
+        steps.extend(answer("first", "stop", &canonical_usage()));
+        steps.push(emit(
+            &json!({"type": "turn_end", "message": first, "toolResults": []}),
+        ));
+        steps.push(emit(&json!({"type": "turn_start"})));
+    };
+    // Expanded: refused before anything is written.
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("PLAIN", "s2"));
+    steps.extend(queued("PLAIN", "s2"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("PLAIN"));
+    steps.extend(finish("ok"));
+    steer_case(
+        "pi_steer_expanded_refused",
+        (TOOL_PROMPT, steps),
+        vec![
+            steer_attempt("tool_started", "/skill:review the docs", "not_steerable"),
+            steer_attempt("tool_started", "PLAIN", STEER_SEMANTICS),
+        ],
+        |_| {},
+        completed_steered("ok", 2, 1),
+    )
+    .unwrap();
+
+    // Changed by Pi: undelivered once dequeued, and the lane goes on.
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("ONE", "s1"));
+    steps.push(queue(&["ONE, as Pi rewrote it"]));
+    steps.push(emit_line(&reply(
+        "s1",
+        "steer",
+        true,
+        &json!({"disposition": "queued"}),
+    )));
+    steps.extend(tool_end(false));
+    let mut changed = injected("ONE, as Pi rewrote it");
+    let dequeued = changed.remove(0);
+    steps.push(dequeued);
+    // `steer_case` puts the handshake and the prompt first.
+    let dropped = handshake(&State::default()).len() + prompt(TOOL_PROMPT).len() + steps.len();
+    steps.extend(changed);
+    let mut second = expect_steer("TWO", "s2");
+    second["expect"]["after_emit"] = json!(dropped);
+    steps.push(second);
+    steps.extend(queued("TWO", "s2"));
+    next_turn(&mut steps);
+    steps.extend(injected("TWO"));
+    steps.extend(finish("ok"));
+    steer_case(
+        "pi_steer_changed_by_pi",
+        (TOOL_PROMPT, steps),
+        vec![
+            steer_attempt("tool_started", "ONE", "not_delivered"),
+            steer_attempt("tool_started", "TWO", STEER_SEMANTICS),
+        ],
+        |_| {},
+        completed_steered("ok", 3, 1),
+    )
+    .unwrap();
+
+    // Refused by Pi: never queued, nothing applied.
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("NOPE", "s1"));
+    steps.push(emit_line(&reply(
+        "s1",
+        "steer",
+        false,
+        &json!("Agent is not processing"),
+    )));
+    steps.push(expect_steer("YES", "s2"));
+    steps.extend(queued("YES", "s2"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("YES"));
+    steps.extend(finish("ok"));
+    steer_case(
+        "pi_steer_refused_by_pi",
+        (TOOL_PROMPT, steps),
+        vec![
+            steer_attempt("tool_started", "NOPE", "not_steerable"),
+            steer_attempt("tool_started", "YES", STEER_SEMANTICS),
+        ],
+        |_| {},
+        completed_steered("ok", 2, 1),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_lifecycle` (review r1 #7): a steer Pi holds in its queue when
+/// the turn ends some other way is answered with the turn. The daemon
+/// force stops the group (`not_delivered`: Pi had it). Pi exits on its
+/// own (`not_delivered`). Core's consumer stalls past the bound while the
+/// steer is queued: the stall's abort is VIA's, so Pi's dequeue after it
+/// is not delivery (`not_delivered`); an injection before the session
+/// channel filled is delivered with its report; one Route decoded once
+/// the channel was full, before the stall, is delivered but its report
+/// never reaches Core (`not_recorded`).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one packet §8 row: force, exit and stall variants side by side"
+)]
+fn pi_steer_lifecycle() {
+    // The daemon force.
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("HELD", "s1"));
+    steps.extend(queued("HELD", "s1"));
+    steps.push(json!({"await_signal": {"signal": "SIGTERM"}}));
+    steps.push(json!({"exit": {"code": 143, "stderr": ""}}));
+    let mut wanted = completed(1, "");
+    wanted["terminal"] = Value::Null;
+    wanted["final_text"] = Value::Null;
+    wanted["error"] = json!("force_stop");
+    wanted["exit"] = json!({"code": 143, "signal": null});
+    wanted["observations_exclude"] = json!(["steer.delivered"]);
+    unset(&mut wanted, "usage");
+    let mut all = handshake(&State::default());
+    all.extend(prompt(TOOL_PROMPT));
+    all.extend(steps);
+    // The `await_signal` step, 1-based.
+    let gate = all.len() - 1;
+    let replay = single(
+        "synthetic (via-1ca, review r1 #7): the daemon force with a steer queued",
+        argv(Argv::default()),
+        all,
+    );
+    let mut turn_forced = turn(TOOL_PROMPT, wanted);
+    turn_forced["steer"] = json!([steer_attempt("tool_started", "HELD", "not_delivered")]);
+    let expect = case("pi_steer_forced", 1, vec![turn_forced]);
+    let knobs = Knobs {
+        force_on: Some(Box::leak(format!("at {gate} launch 1").into_boxed_str())),
+        ..Knobs::default()
+    };
+    check_built("pi_steer_forced", &replay, &expect, knobs).unwrap();
+
+    // Pi exits on its own.
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("HELD", "s1"));
+    steps.extend(queued("HELD", "s1"));
+    steps.push(json!({"exit": {"code": 1, "stderr": ""}}));
+    let mut wanted = completed(1, "");
+    wanted["terminal"] = Value::Null;
+    wanted["final_text"] = Value::Null;
+    wanted["error"] = json!("process_exit");
+    wanted["exit"] = json!({"code": 1, "signal": null});
+    wanted["observations_exclude"] = json!(["steer.delivered"]);
+    unset(&mut wanted, "usage");
+    steer_case(
+        "pi_steer_process_exit",
+        (TOOL_PROMPT, steps),
+        vec![steer_attempt("tool_started", "HELD", "not_delivered")],
+        |_| {},
+        wanted,
+    )
+    .unwrap();
+
+    // The observation stall: the injection after the stall's abort; before
+    // the session channel filled (its report is on it); and after the
+    // channel filled, before the stall (its report never is).
+    for (name, injection, result) in [
+        (
+            "pi_steer_stall_after",
+            Injection::AfterAbort,
+            "not_delivered",
+        ),
+        (
+            "pi_steer_stall_recorded",
+            Injection::BeforeFull,
+            STEER_SEMANTICS,
+        ),
+        (
+            "pi_steer_stall_unrecorded",
+            Injection::WhenFull,
+            "not_recorded",
+        ),
+    ] {
+        let mut steps = handshake(&State::default());
+        steps.extend(prompt(TOOL_PROMPT));
+        steps.extend(echo(TOOL_PROMPT));
+        steps.extend(tool_call(&canonical_usage()));
+        // Core takes nothing: the steer goes in at this gate's progress.
+        steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+        let gate = steps.len();
+        steps.push(expect_steer("HELD", "s1"));
+        steps.extend(queued("HELD", "s1"));
+        steps.extend(tool_end(false));
+        if injection == Injection::BeforeFull {
+            steps.extend(injected("HELD"));
+        }
+        let pending = assistant(json!([]), "pending", &zero_usage(), None);
+        steps.push(emit(&json!({"type": "message_start", "message": pending})));
+        steps.push(update(json!({"type": "text_start", "contentIndex": 0})));
+        for _ in 0..SATURATING {
+            steps.push(update(
+                json!({"type": "text_delta", "contentIndex": 0, "delta": "."}),
+            ));
+        }
+        if injection == Injection::WhenFull {
+            // The streamed answer ends and the steer opens the next turn
+            // (E21); Route decodes it while the channel is full.
+            let done = assistant(
+                json!([{"type": "text", "text": "."}]),
+                "stop",
+                &canonical_usage(),
+                None,
+            );
+            steps.push(message_end(&done));
+            steps.push(emit(
+                &json!({"type": "turn_end", "message": done, "toolResults": []}),
+            ));
+            steps.push(emit(&json!({"type": "turn_start"})));
+            steps.extend(injected("HELD"));
+        }
+        steps.push(expect_id(json!({"type": "abort"}), "ab"));
+        if injection == Injection::AfterAbort {
+            steps.extend(injected("HELD"));
+        }
+        steps.extend(terminated());
+        let replay = single(
+            "synthetic (via-1ca, review r1 #7): the observation stall with a steer queued",
+            argv(Argv::default()),
+            steps,
+        );
+        let mut wanted = completed(1, "");
+        wanted["terminal"] = Value::Null;
+        wanted["usage"] = null_usage();
+        wanted["error"] = json!("overflow");
+        wanted["final_text"] = Value::Null;
+        wanted["exit"] = json!({"code": 143, "signal": null});
+        if injection == Injection::BeforeFull {
+            wanted["observation_counts"]["steer.delivered"] = json!(1);
+        } else {
+            wanted["observations_exclude"] = json!(["steer.delivered"]);
+        }
+        let mut stalled = turn(TOOL_PROMPT, wanted);
+        stalled["deadlines"] = json!({"wall_ms": 60_000, "idle_ms": 60_000});
+        stalled["steer"] = json!([steer_attempt(
+            &format!("progress:at {gate} launch 1"),
+            "HELD",
+            result
+        )]);
+        stalled["gates"] = json!([{"step": gate, "expect": {"terminal": null}}]);
+        let mut expect = case(name, 1, vec![stalled]);
+        expect["sessions"]["main"]["health"] =
+            json!({"state": "failed", "first_cause": "overflow"});
+        let knobs = Knobs {
+            hold_for: Some(std::time::Duration::from_secs(12)),
+            ..Knobs::default()
+        };
+        check_built(name, &replay, &expect, knobs).unwrap();
+    }
+}
+
+/// Where a stalled run's injection of the queued steer falls.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Injection {
+    /// After the stall's abort (E19).
+    AfterAbort,
+    /// Before the session channel filled.
+    BeforeFull,
+    /// After the channel filled, before the stall.
+    WhenFull,
+}
+
+/// `pi_steer_resumed` (review r1 #7): a resumed session's next turn runs
+/// on a new Pi process, and its steer is that turn's: one naming the
+/// first turn's vendor turn is `turn_mismatch`, nothing written, and one
+/// naming its own is written under the turn's request ID and delivered.
+#[test]
+fn pi_steer_resumed() {
+    let first = lifetime(
+        argv(Argv::default()),
+        completed_steps(&State::default(), "One.", "READY"),
+    );
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt(TOOL_PROMPT));
+    steps.extend(echo(TOOL_PROMPT));
+    steps.extend(tool_call(&canonical_usage()));
+    let mut steer = expect_steer("NEXT", "s1");
+    steer["expect"]["line"]["id"] = json!("via-2-steer-2");
+    steps.push(steer);
+    steps.extend(queued("NEXT", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("NEXT"));
+    steps.extend(finish("ok"));
+    let second = lifetime(
+        argv(Argv {
+            resume: true,
+            ..Argv::default()
+        }),
+        steps,
+    );
+    let replay = lifetimes(
+        "synthetic (via-1ca, review r1 #7): a steer in a resumed session's turn",
+        vec![first, second],
+    );
+    let mut stale = steer_attempt("tool_started", "STALE", "turn_mismatch");
+    stale["expected_vendor_turn"] = json!("via-1-prompt");
+    let mut own = steer_attempt("tool_started", "NEXT", STEER_SEMANTICS);
+    own["expected_vendor_turn"] = json!("via-2-prompt");
+    let mut resumed = turn(TOOL_PROMPT, completed_steered_in(2, "ok", 2, 1));
+    resumed["steer"] = json!([stale, own]);
+    let expect = case(
+        "pi_steer_resumed",
+        2,
+        vec![turn("One.", completed(1, "READY")), resumed],
+    );
+    check_built("pi_steer_resumed", &replay, &expect, Knobs::default()).unwrap();
 }
 
 // ---------------------------------------------------------------------

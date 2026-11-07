@@ -41,7 +41,10 @@
 //!   absent), `tool_grace_ms`, `stop` (`{kind, after}`; kind `wall` sends
 //!   no order: the turn's own `deadlines.wall_ms` stops it, and `after`
 //!   must be seen before it), `steer`
-//!   (`[{after, text, expected_vendor_turn?, result}]`), `gates` (below) and
+//!   (`[{after, text, expected_vendor_turn?, overlap?, result}]`: `after`
+//!   may be `progress:<line>` of the fake's progress log; `overlap` makes
+//!   the attempt without waiting for the previous one's answer), `gates`
+//!   (below) and
 //!   `expect`.
 //!
 //! Recovery vocabulary is left to the adapter slices: their named recovery
@@ -89,7 +92,8 @@
 //! - `action.denied`: `denial_kind` (C1 `file_write`, `command`, `network`,
 //!   `other`), `target`, `reason`;
 //! - `vendor.request_declined`: `vendor_method`, `summary`, `blocking`;
-//! - `steer.delivered`: `delivery` (`injected`, or the partial semantics);
+//! - `steer.delivered`: `delivery` (`injected`, or the partial semantics),
+//!   `token` (the `n`th steer attempt's is `n`);
 //! - `warning`: `code`;
 //! - `session.vendor_closed`: `reason`;
 //! - `resume.mismatch`: `requested`, `returned`;
@@ -453,7 +457,9 @@ const FORCE_CLOSE: &[&str] = &["after_ms", "deadline_ms"];
 const STOP_KIND: &[&str] = &["interrupt", "wall", "close"];
 /// The turn events a stop, steer or later turn can wait for.
 const EVENTS: &[&str] = &["accepted", "tool_started", "handshake"];
-const STEER: &[&str] = &["after", "text", "expected_vendor_turn", "result"];
+/// A steer attempt's events: a turn event, or a fake's progress line.
+const STEER_EVENTS: &[&str] = &["accepted", "tool_started", "handshake", "progress:"];
+const STEER: &[&str] = &["after", "text", "expected_vendor_turn", "overlap", "result"];
 const GATE: &[&str] = &["step", "lifetime", "advance_ms", "expect"];
 const UNASSERTED: &[&str] = &["field", "why"];
 const TERMINAL: &[&str] = &[
@@ -561,7 +567,7 @@ const OBSERVATION_FIELDS: &[(&str, &[&str])] = &[
         "vendor.request_declined",
         &["vendor_method", "summary", "blocking"],
     ),
-    ("steer.delivered", &["delivery"]),
+    ("steer.delivered", &["delivery", "token"]),
     ("warning", &["code"]),
 ];
 
@@ -927,6 +933,22 @@ fn validate_case(
     Ok(())
 }
 
+/// Checks one steer attempt.
+fn validate_steer(attempt: &Value, at: &str) -> Result<(), String> {
+    known(attempt, STEER, at)?;
+    let attempt = object(attempt, at)?;
+    required(attempt, "after", Ty::Str, false, at)?;
+    if !named(&attempt["after"], STEER_EVENTS) {
+        return Err(format!(
+            "{at}.after: not a turn event nor `progress:<line>`"
+        ));
+    }
+    required(attempt, "text", Ty::Str, false, at)?;
+    typed(attempt, "expected_vendor_turn", Ty::Str, true, at)?;
+    typed(attempt, "overlap", Ty::Bool, false, at)?;
+    required(attempt, "result", Ty::Str, false, at)
+}
+
 /// Checks a turn's input fields.
 fn validate_inputs(
     turn: &Value,
@@ -1001,13 +1023,7 @@ fn validate_inputs(
         .iter()
         .enumerate()
     {
-        let at = format!("{at}.steer[{number}]");
-        known(attempt, STEER, &at)?;
-        let attempt = object(attempt, &at)?;
-        required(attempt, "after", Ty::Name(EVENTS), false, &at)?;
-        required(attempt, "text", Ty::Str, false, &at)?;
-        typed(attempt, "expected_vendor_turn", Ty::Str, true, &at)?;
-        required(attempt, "result", Ty::Str, false, &at)?;
+        validate_steer(attempt, &format!("{at}.steer[{number}]"))?;
     }
     for (number, gate) in entries(map.get("gates"), &format!("{at}.gates"))?
         .iter()
@@ -1102,7 +1118,7 @@ fn observation_types(fields: &Map<String, Value>, at: &str) -> Result<(), String
 /// The type of an observation payload field, and whether it may be null.
 fn observation_field_type(field: &str) -> (Ty, bool) {
     match field {
-        "generation" | "correlation" => (Ty::Positive, false),
+        "generation" | "correlation" | "token" => (Ty::Positive, false),
         "model" | "blocking" => (Ty::Bool, false),
         "tools_started" => (Ty::Pairs, false),
         "tools_ended" => (Ty::Strings, false),

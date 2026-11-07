@@ -364,7 +364,7 @@ impl PiLane {
             && serving.interrupt == Interrupt::NotSent
             && serving.stall.is_none();
         let expected = request.expected_vendor_turn.as_deref();
-        if let Some(refused) = refusal(steerable, expected, &prompt_id(turn)) {
+        if let Some(refused) = refusal(steerable, expected, &prompt_id(turn), &request.text) {
             // The steer caller went away: nobody waits for the answer.
             let _ = request.reply.send(Err(refused));
             return;
@@ -376,7 +376,10 @@ impl PiLane {
             OutboundMessage::Control(steer(&id, &request.text)),
             WriteBounds::CutAt(serving.deadline),
         );
-        serving.lane.steering.sent(request, id, write);
+        serving
+            .lane
+            .steering
+            .sent(request, id, (write, serving.sender.clone()));
     }
 
     /// A fresh request ID for `kind`, awaiting its reply.
@@ -637,6 +640,7 @@ async fn read_replies(
             }
             Err(error) => return Err(wire_cause::<PiLane>(turn, &error).into()),
         };
+        serving.lane.steering.record();
         let record = match PiLane::decode(message.bytes(), turn) {
             Ok(record) => record,
             Err(cause) => {
@@ -771,11 +775,9 @@ impl PrivateProtocol for PiLane {
         record: Record,
     ) -> Result<Option<PiItem>, Failed> {
         let turn = serving.turn;
-        // The run no longer takes input: an injection now is not delivery.
-        let closed = serving.terminated
-            || serving.interrupt != Interrupt::NotSent
-            || serving.stall.is_some();
+        let terminated = serving.terminated;
         let lane = &mut serving.lane;
+        lane.steering.record();
         let item = match record {
             Record::Response(reply) => lane.reply(turn, &reply)?,
             Record::UiRequest(request) => return Self::decline(serving, request).await,
@@ -830,7 +832,7 @@ impl PrivateProtocol for PiLane {
                 PiItem::Record(Record::MessageEnd(MessageEnd::Assistant(message)))
             }
             Record::MessageEnd(MessageEnd::User(text)) => {
-                match lane.steering.user_message(&text, closed) {
+                match lane.steering.user_message(&text, terminated) {
                     Some(token) => PiItem::SteerDelivered { token },
                     None => PiItem::Record(Record::Activity),
                 }
@@ -866,7 +868,10 @@ impl PrivateProtocol for PiLane {
     /// A marker whose abort is unanswered waits for read-ahead room only
     /// within the current cutoff (picrit round 2, B): it is never
     /// retained, so the natural terminal's wait to the wall does not apply.
+    /// No steer is injected after it: the open one is answered, an
+    /// unstarted write withdrawn (packet §2.3).
     fn retain(serving: &mut Serving<'_, Self>, _terminal: &Settled) {
+        serving.lane.steering.settled();
         if serving.lane.unanswered_marker(serving.interrupt) {
             serving.answer = Answer::Awaited;
         }
@@ -922,9 +927,12 @@ impl PrivateProtocol for PiLane {
         }
     }
 
-    /// Packet §7.1: the abort under an ID Route allocates.
+    /// Packet §7.1: the abort under an ID Route allocates. An unstarted
+    /// steer write is withdrawn first, and Wire's message count now is the
+    /// cut for a later injection (packet §2.3).
     fn interrupt(serving: &mut Serving<'_, Self>) -> OutboundMessage {
         let turn = serving.turn;
+        serving.lane.steering.stopping(serving.sender.received());
         let id = serving.lane.request(turn, "abort");
         OutboundMessage::Interrupt(command(&id, "abort"))
     }
@@ -997,6 +1005,11 @@ impl PrivateProtocol for PiLane {
 
     fn keeps_server(_serving: &Serving<'_, Self>, _cause: &RouteError) -> Option<Infallible> {
         None
+    }
+
+    /// Packet §2.3: an unstarted steer write is withdrawn.
+    fn abandon(serving: &mut Serving<'_, Self>) {
+        serving.lane.steering.abandon();
     }
 
     #[expect(
