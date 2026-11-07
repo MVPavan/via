@@ -600,6 +600,78 @@ fn oc11_the_variant_is_judged_per_location_in_run_turn() {
     run(case.all_gone());
 }
 
+/// OC11 (§5, 2.2.x): a location catalog that answers 503 because its
+/// plugins have not activated within the vendor's 5 s refuses the turn
+/// before anything is created or sent, `submit_failed` with the vendor's
+/// tag and no vendor text; the caller's retried turn is admitted. A first
+/// session without an effort keeps the one server live between them.
+#[test]
+fn oc11_a_catalog_503_refuses_the_turn_before_anything_is_sent() {
+    let case = Case::new(&json!({}));
+    let (keeper, cwd) = (case.cwd("k"), case.cwd("a"));
+    let mut fixture = with_session(server(&keeper, None), "ses_via0002", &cwd, None);
+    fixture = with_route(
+        fixture,
+        route(
+            "GET",
+            &location_target(&cwd),
+            json!([
+                {"status": 503, "json": {"_tag": "ServiceUnavailableError",
+                    "message": "Location plugins did not finish activating", "service": "plugin"}},
+                {"status": 200, "json": {"data": [catalog_entry(&["high"])]}}
+            ]),
+        ),
+    );
+    fixture = with_route(
+        fixture,
+        route(
+            "POST",
+            "/api/session",
+            json!([
+                {"status": 200, "json": session_info(&keeper, "default", &rules(false))},
+                {"status": 200, "json": session_info_for("ses_via0002", &cwd, "default", &rules(false))},
+            ]),
+        ),
+    );
+    fixture = with_route(
+        fixture,
+        route(
+            "GET",
+            "/api/session/ses_via0002",
+            json!([{"status": 200, "json": session_info_for("ses_via0002", &cwd, "high", &rules(false))}]),
+        ),
+    );
+    case.fixture(&fixture);
+    run(async {
+        let daemon = case.daemon();
+        let (first, _) = daemon.spawn(&keeper, &json!({})).await;
+        setup_succeeded(&daemon.wait(&first, 1).await);
+        let (session, _) = daemon.spawn(&cwd, &json!({"effort": "high"})).await;
+        let envelope = daemon.wait(&session, 1).await;
+        assert_eq!(class(&envelope), "submit_failed", "{envelope}");
+        assert_eq!(
+            envelope["failure"]["vendor_code"],
+            json!("ServiceUnavailableError"),
+            "{envelope}"
+        );
+        assert!(
+            !envelope.to_string().contains("did not finish activating"),
+            "no vendor text: {envelope}"
+        );
+        assert_eq!(case.creates().len(), 1, "nothing created for it");
+        prompt_count(&case, 1);
+        daemon
+            .try_resume(&session, &json!({"effort": "high"}))
+            .await
+            .expect("the retry is accepted");
+        setup_succeeded(&daemon.wait(&session, 2).await);
+        assert_eq!(case.requests_to("GET", &location_target(&cwd)).len(), 2);
+        prompt_count(&case, 2);
+        daemon.stop().await;
+    });
+    run(case.all_gone());
+}
+
 /// OC11 (C2 §5): `effort: "default"` is omitting it: no catalog fetch, no
 /// switch of a variant already clear, even where the location's catalog
 /// lists no `default`.

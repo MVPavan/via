@@ -389,6 +389,7 @@ impl<'a> Run<'a> {
                 cwd,
                 vendor: optional(&session["vendor_options"])?.unwrap_or_default(),
                 inherit: InheritPlan {
+                    managed: plan.inherit.managed,
                     requested: plan.inherit.requested,
                     effective: plan.inherit.effective,
                 },

@@ -1585,6 +1585,7 @@ fn codex_steer_declaration_matches_the_driver() {
         cwd: PathBuf::from("/work/project"),
         vendor: via_adapters::VendorOptions::new(),
         inherit: via_adapters::InheritPlan {
+            managed: plan.inherit.managed,
             requested: plan.inherit.requested,
             effective: plan.inherit.effective,
         },

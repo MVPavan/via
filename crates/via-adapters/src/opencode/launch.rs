@@ -17,11 +17,13 @@ use crate::{EnvAllowList, PrivateProcessSpec, ProcessOwner, StderrCapture};
 /// The first release's one namespace (§3.1, §4.1).
 pub(crate) const NAMESPACE: (&str, u64) = ("opencode-free-anonymous-v1", 1);
 
-/// §4.2, byte for byte.
+/// §4.2, byte for byte. `experimental` turns 2.2.x schedules and
+/// artifacts off; it outranks every project and user document.
 pub(crate) const CONFIG_CONTENT: &str = concat!(
     r#"{"$schema":"https://opencode.ai/config.json","autoupdate":false,"share":"disabled","#,
     r#""default_agent":"via","#,
     r#""tool_output":{"max_bytes":51200,"max_lines":2000},"#,
+    r#""experimental":{"schedules":false,"artifacts":false},"#,
     r#""permission":{"*":"allow","question":"deny"},"#,
     r#""agent":{"via":{"mode":"primary","description":"VIA","#,
     r#""permission":{"*":"allow","question":"deny"}}}}"#,

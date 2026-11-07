@@ -217,6 +217,8 @@ class BarrierTests(unittest.TestCase):
                 return {"interrupted": False}
             if kind == "lifecycle_capabilities":
                 return {"source_schema_proven": True, "points": {"publication": True}}
+            if kind == "pty_daemons":
+                return {"complete": True, "registrations": 0}
             if kind == "lifecycle_successor":
                 predecessor = Identity(**target["predecessor"])
                 self.assertTrue(fixture.proc.gone(predecessor))

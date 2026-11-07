@@ -77,11 +77,11 @@ pub(crate) fn capabilities() -> Capabilities {
         params: ParamSupport {
             instructions: Support::Native,
             output_schema: Support::Unsupported {
-                reason: "No structured-output field on opencode-serve 2.0.22".to_owned(),
+                reason: "No structured-output field on opencode-serve".to_owned(),
             },
             effort: Support::Native,
             max_steps: Support::Unsupported {
-                reason: "No per-turn step limit on opencode-serve 2.0.22".to_owned(),
+                reason: "No per-turn step limit on opencode-serve".to_owned(),
             },
         },
         bounds: vec![BoundMode::Full],
@@ -132,6 +132,52 @@ pub(crate) fn version_status(version: Option<&str>) -> VersionStatus {
         Some(_) => VersionStatus::Refused,
         None => VersionStatus::Untested,
     }
+}
+
+/// §4.5: where 2.2.x reads host-managed settings, which load after VIA's
+/// configuration (upstream `packages/core/src/config/discovery.ts`): the
+/// platform system directory and, on macOS, the MDM preference plist,
+/// global or under a user's directory.
+pub(crate) struct ManagedSources<'a> {
+    pub(crate) system: &'a str,
+    pub(crate) preferences: Option<&'a str>,
+}
+
+/// The managed preference plist's name.
+const MANAGED_PLIST: &str = "ai.opencode.managed.plist";
+
+impl ManagedSources<'static> {
+    #[cfg(not(target_os = "macos"))]
+    const HOST: Self = Self {
+        system: "/etc/opencode",
+        preferences: None,
+    };
+    #[cfg(target_os = "macos")]
+    const HOST: Self = Self {
+        system: "/Library/Application Support/opencode",
+        preferences: Some("/Library/Managed Preferences"),
+    };
+}
+
+/// Whether a managed source exists as 2.2.x tests it: the system
+/// directory is a directory, a plist a file (symlinks followed).
+pub(crate) fn managed_present(sources: &ManagedSources<'_>) -> bool {
+    std::path::Path::new(sources.system).is_dir()
+        || sources.preferences.is_some_and(|root| {
+            let root = std::path::Path::new(root);
+            root.join(MANAGED_PLIST).is_file()
+                || std::fs::read_dir(root).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join(MANAGED_PLIST).is_file())
+                })
+        })
+}
+
+/// 2.0.x has no managed settings; any other version, or none seen yet,
+/// may read them.
+pub(crate) fn loads_managed(version: Option<&str>) -> bool {
+    version.and_then(via_routes::opencode::series) != Some("2.0")
 }
 
 /// The route this adapter serves, as refusals name it.
@@ -204,7 +250,11 @@ impl OpenCodeAdapter {
                 .iter()
                 .any(|refusal| refusal.kind == RefusalKind::BoundUnsupported)
         });
-        let (inherit, switch_warning) = effective_inherit(&categories(), requested);
+        let (mut inherit, mut switch_warning) = effective_inherit(&categories(), requested);
+        if loads_managed(vendor_version.as_deref()) && managed_present(&ManagedSources::HOST) {
+            inherit.managed = true;
+            switch_warning = inherit.warning();
+        }
         Ok(RoutePlan {
             harness: harness.name(),
             model: ModelChoice {

@@ -564,8 +564,82 @@ class CasesTests(unittest.TestCase):
             "daemon_sigcont": {"identity_verified": True},
             "lifecycle_successor": {"admitted": True, "parallel_servers": 0,
                                     "password_changed": True},
+            "pty_daemons": {"complete": True, "registrations": 0},
             "limitation": None,
         })
+
+    def test_l14_a_registered_persistent_pty_daemon_fails(self):
+        driver = self.anchor_driver()
+        driver.replies["pty_daemons"]["registrations"] = 1
+        result = cases.run_case(driver, "anchor", cases.case_anchor)
+        self.assertEqual(result["result"], "fail")
+        self.assertEqual(result["reason"], "no persistent-PTY daemon registered")
+
+    def config_driver(self, version):
+        import opencode_pins as pins
+        categories = ("agents", "hooks", "instruction_files", "mcp_servers", "plugins", "skills")
+        driver = FakeDriver()
+        def states(_args):
+            requested = [args["settings"] for name, args in driver.calls if name == "set_inherit"][-1]
+            off = requested.get("skills") == "off"
+            effective = {name: "off" if name == "skills" and off else "unknown" for name in categories}
+            listed = [{"category": name} for name in categories if not (off and name == "skills")]
+            return {"categories": [{"category": name, "effective": value}
+                                   for name, value in effective.items()],
+                    "warnings": [{"code": "config_switch_unverified",
+                                  "data": {"categories": listed}}]}
+        driver.replies.update({
+            "set_inherit": None, "fixture": lambda args: args["name"],
+            "turn": {"session_id": "s1", "turn": "s1/1", "model": "oclive-mock/fixture-free",
+                     "mode": "mock", "owned_terminal": True,
+                     "envelope": {"state": "completed", "vendor_version": pins.PINS[version].version,
+                                  "turn": 1, "vendor_session_id": "ses_owned", "final_text": "CONFIG",
+                                  "cost": {"usd": 0}}},
+            "configuration_states": states, "owned_server_identity": {"pid": 7},
+            "experimental_features": {"complete": True, "project_enables": True,
+                                      "effective_schedules": False, "effective_artifacts": False,
+                                      "schedule_create_disabled": True, "artifacts_disabled": True,
+                                      "tools_offered": 9, "scheduling_or_artifact_tools": []}})
+        return driver
+
+    def run_config(self, version, edit=None):
+        import opencode_pins as pins
+        previous = pins.ACTIVE.version
+        try:
+            pins.select(version)
+            driver = self.config_driver(version)
+            if edit is not None:
+                edit(driver.replies["experimental_features"])
+            return driver, cases.run_case(driver, "config", cases.case_config)
+        finally:
+            pins.select(previous)
+
+    def test_config_proves_2_2_schedules_and_artifacts_stay_off(self):
+        driver, result = self.run_config("2.2.5")
+        self.assertEqual(result["result"], "pass", result)
+        fixtures = [args for name, args in driver.calls if name == "fixture"]
+        self.assertEqual([row["config"]["experimental"] for row in fixtures],
+                         [{"schedules": True, "artifacts": True}] * 2)
+        self.assertEqual(sum(name == "experimental_features" for name, _ in driver.calls), 2)
+
+    def test_config_fails_when_any_2_2_feature_stays_reachable(self):
+        for key, value, reason in (
+                ("project_enables", False, "project enables schedules and artifacts"),
+                ("effective_schedules", True, "effective_schedules false"),
+                ("effective_artifacts", None, "effective_artifacts false"),
+                ("schedule_create_disabled", False, "schedule creation disabled"),
+                ("artifacts_disabled", False, "artifacts disabled"),
+                ("tools_offered", 0, "tools offered"),
+                ("scheduling_or_artifact_tools", ["opencode_schedule_create"],
+                 "no schedule or artifact tool offered")):
+            _, result = self.run_config("2.2.5", lambda row: row.__setitem__(key, value))
+            self.assertEqual((result["result"], result["reason"]), ("fail", reason), key)
+
+    def test_config_on_2_0_records_that_there_is_nothing_to_turn_off(self):
+        driver, result = self.run_config("2.0.22")
+        self.assertEqual(result["result"], "pass", result)
+        self.assertFalse(any(name == "experimental_features" for name, _ in driver.calls))
+        self.assertIn("2.0.x has no schedules or artifacts to turn off.", result["limitations"])
 
     def test_l14_positive_all_life_points_and_finally_resume(self):
         driver = self.anchor_driver()
@@ -773,6 +847,15 @@ class ProviderTests(unittest.TestCase):
             return response.status, body
         finally:
             conn.close()
+
+    def test_offered_tool_names_are_recorded_bounded(self):
+        with cases.LoopbackProvider() as provider:
+            tools = [{"type": "function", "function": {"name": name, "parameters": {}}}
+                     for name in ("read", "shell", "x" * 129)] + [{"function": 7}, "bad"]
+            status, _ = self.request(provider, tools=tools)
+            self.assertEqual(status, 200)
+            self.request(provider)
+        self.assertEqual(provider.offered_tools, {"read", "shell"})
 
     def test_usage_exchange_retains_shapes_and_served_cache_without_content(self):
         tools=[{'type':'function','function':{'name':'shell','parameters':{
@@ -1253,6 +1336,24 @@ class ConfiguredLspDriverTests(unittest.TestCase):
         self.assertTrue(all(value is False for value in proof["points"].values()))
         self.assertFalse(proof["optional_offered"]["reload"])
         self.assertIn("not offered", proof["notes"]["disposal"])
+
+    def test_lifecycle_capabilities_bind_the_selected_pins_schema(self):
+        import opencode_pins as pins
+        driver = transport.Driver.__new__(transport.Driver)
+        driver.ensure_vendor = mock.Mock()
+        driver._served_schema = mock.Mock(return_value={"paths": {}, "components": {}})
+        driver._lsp_probe = mock.Mock(return_value={"spawned": False, "pin_owned": True,
+                                                   "mock_received": True})
+        driver.helper_ledger = {}
+        previous = pins.ACTIVE.version
+        try:
+            for version in sorted(pins.PINS):
+                pins.select(version)
+                proof = driver._lifecycle_capabilities()
+                self.assertEqual(proof["schema_sha256"], pins.PINS[version].openapi_sha256)
+                self.assertIn("pinned " + version, proof["notes"]["disposal"])
+        finally:
+            pins.select(previous)
 
 
 def self_test():

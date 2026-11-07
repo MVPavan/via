@@ -125,6 +125,12 @@ works:
 VIA does not start its OpenCode server if a login is stored in its private
 OpenCode directory (`unexpected_credential_state`).
 
+VIA turns off OpenCode 2.2's scheduled tasks and artifacts, even when a
+project's configuration turns them on. Machine-wide managed settings
+(`/etc/opencode` on Linux) override VIA's own configuration, and VIA cannot
+switch them off. When they exist, the session's `config_switch_unverified`
+warning lists `managed_settings`.
+
 ## Concepts
 
 - **Session**: one conversation with one vendor session, on one route for its

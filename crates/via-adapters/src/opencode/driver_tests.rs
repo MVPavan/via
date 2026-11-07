@@ -123,6 +123,7 @@ impl Lane {
             vendor: VendorOptions::default(),
             vendor_args: VendorArgs::default(),
             inherit: InheritPlan {
+                managed: false,
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },

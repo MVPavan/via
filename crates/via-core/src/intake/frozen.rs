@@ -387,6 +387,16 @@ mod tests {
                 {"category":"agents","requested":"on","effective":"off"},
             ]}))
         );
+        // `vendors/opencode.md` §4.5: managed settings frozen at spawn stay
+        // in the warning of every later receipt, envelope and status.
+        let mut managed = params.clone();
+        managed["inherit"]["managed"] = json!(true);
+        let frozen = Frozen::decode(&route(&managed)).unwrap();
+        assert_eq!(
+            serde_json::to_value(frozen.config_warning().unwrap()).unwrap()["data"]["categories"]
+                [2],
+            json!({"category":"managed_settings","requested":"off","effective":"on"})
+        );
         let mut absent = params.clone();
         absent.as_object_mut().unwrap().remove("inherit");
         let mut effective_only = params.clone();

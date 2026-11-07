@@ -336,6 +336,17 @@ fn step(error: &LaunchError) -> Option<&'static str> {
         .map(|launch| launch.step)
 }
 
+/// §4.2: the generated configuration turns 2.2.x schedules and artifacts
+/// off; as `OPENCODE_CONFIG_CONTENT` it outranks every project document.
+#[test]
+fn oc02_generated_configuration_turns_schedules_and_artifacts_off() {
+    let config: Value = serde_json::from_str(CONFIG_CONTENT).unwrap();
+    assert_eq!(
+        config["experimental"],
+        json!({"schedules": false, "artifacts": false})
+    );
+}
+
 /// OC02: the exact argv, cwd, environment and generated configuration;
 /// the version check in the probe root; a fresh namespace makes no
 /// integration call; only the handshake's endpoints are requested, all

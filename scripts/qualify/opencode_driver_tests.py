@@ -18,6 +18,72 @@ from opencode_safety_tests import fake_cli_generation
 
 
 class DriverTests(unittest.TestCase):
+    def experimental_driver(self, folder, replies, offered=("read",)):
+        d=Driver('release','fp','pin',Path(folder)/'evidence',initialize=False)
+        d.project=Path(folder)/'config-a'
+        d.fixtures={'config-a':{'path':d.project,'config':{}}}
+        d.mock_providers={'config-a':types.SimpleNamespace(_lock=threading.Lock(),
+                                                           offered_tools=set(offered))}
+        d._vendor_sid=lambda session:'ses_owned'
+        calls=[]
+        def vendor(method,path,body=None):
+            calls.append((method,path.split('?')[0],body))
+            return replies[(method,path.split('?')[0])]
+        d.vendor=vendor
+        return d,calls
+
+    def experimental_replies(self, documents=None):
+        documents=[{'experimental':{'schedules':True,'artifacts':True}},{'model':'x'},
+                   {'experimental':{'schedules':False,'artifacts':False}}] if documents is None else documents
+        forbidden=lambda message:{'status':403,'body':{'_tag':'ForbiddenError','message':message}}
+        return {('GET','/api/config'):{'status':200,'body':[{'type':'document','info':info}
+                                                               for info in documents]+[{'type':'directory'}]},
+                ('POST','/api/experimental/schedule'):forbidden(Driver.SCHEDULES_DISABLED),
+                ('GET','/api/experimental/artifacts'):forbidden(Driver.ARTIFACTS_DISABLED)}
+
+    def test_experimental_features_read_the_vendor_rule_and_both_refusals(self):
+        with tempfile.TemporaryDirectory(prefix='via-oc-exp-') as folder:
+            d,calls=self.experimental_driver(folder,self.experimental_replies(),
+                                             offered=('read','opencode_artifact_create'))
+            observed=d.observe('experimental_features',{'session':'s1'})
+        self.assertEqual(observed,{'complete':True,'project_enables':True,'effective_schedules':False,
+                                   'effective_artifacts':False,'schedule_create_disabled':True,
+                                   'artifacts_disabled':True,'tools_offered':2,
+                                   'scheduling_or_artifact_tools':['opencode_artifact_create']})
+        self.assertEqual(calls[1],('POST','/api/experimental/schedule',
+                                   {'sessionID':'ses_owned','when':{'in':'24 hours'},'prompt':'VIA schedule probe'}))
+
+    def test_experimental_features_never_take_another_refusal_or_a_project_win_as_off(self):
+        cases=[]
+        replies=self.experimental_replies([{'experimental':{'schedules':False,'artifacts':False}},
+                                           {'experimental':{'schedules':True,'artifacts':True}}])
+        cases.append((replies,{'effective_schedules':True,'effective_artifacts':True}))
+        replies=self.experimental_replies()
+        replies[('POST','/api/experimental/schedule')]={'status':403,'body':{'_tag':'ForbiddenError',
+                                                                            'message':'denied by a rule'}}
+        replies[('GET','/api/experimental/artifacts')]={'status':200,'body':{'data':[]}}
+        cases.append((replies,{'schedule_create_disabled':False,'artifacts_disabled':False}))
+        cases.append((self.experimental_replies([{'model':'x'}]),
+                      {'project_enables':False,'effective_schedules':None}))
+        for replies,expected in cases:
+            with tempfile.TemporaryDirectory(prefix='via-oc-exp-') as folder:
+                d,_=self.experimental_driver(folder,replies)
+                observed=d.observe('experimental_features',{'session':'s1'})
+            self.assertEqual({key:observed[key] for key in expected},expected)
+
+    def test_pty_daemon_registrations_are_counted_under_every_state(self):
+        with tempfile.TemporaryDirectory(prefix='via-oc-pty-') as folder:
+            d=Driver('release','fp','pin',Path(folder)/'evidence',initialize=False)
+            d.state=Path(folder)/'state'
+            other=Path(folder)/'other'
+            d.ownership=types.SimpleNamespace(ordered=lambda:[types.SimpleNamespace(path=other,state=True)])
+            self.assertEqual(d.observe('pty_daemons'),{'complete':True,'registrations':0})
+            for root in (d.state,other):
+                folder_=root/'vendor'/'opencode'/'0123456789abcdef'/'state'/'opencode'/'pty'/'id'
+                folder_.mkdir(parents=True)
+                (folder_/'service.json').write_text('{}')
+            self.assertEqual(d.observe('pty_daemons')['registrations'],2)
+
     def test_release_thread_failure_cannot_be_overwritten_by_protocol_eof(self):
         import opencode_safety as safety
         with tempfile.TemporaryDirectory(prefix='via-oc-helper-') as folder:

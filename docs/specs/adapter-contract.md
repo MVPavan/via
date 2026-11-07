@@ -954,10 +954,10 @@ OpenCode's launch key, namespace, environment and credential check are in
 auth or inject a provider key; VIA configures no login-backed profile or
 paid fallback, but a project's own provider configuration applies, and VIA
 never keeps its secrets (owner, 2026-10-06; `vendors/opencode.md` §4.3). For
-pinned OpenCode 2.0.22, describe declares `params.max_steps` unsupported
-with reason `No per-turn step limit on opencode-serve 2.0.22`; Core refuses
-any non-null value before server acquisition or vendor I/O. Output schema is
-unsupported.
+the checked OpenCode versions (2.0.22, 2.2.5), describe declares
+`params.max_steps` unsupported with reason `No per-turn step limit on
+opencode-serve`; Core refuses any non-null value before server acquisition
+or vendor I/O. Output schema is unsupported.
 
 Claude's exact per-turn launch recipe, frozen instructions/effort/schema and
 never-ask handling are in [the Claude vendor packet](vendors/claude-code.md)

@@ -68,6 +68,8 @@ EMBEDDED_SEARCH_SEED = 256
 EMBEDDED_SEARCH_CANDIDATES = 1024
 EMBEDDED_SEARCH_SECONDS = 30
 PROC_BYTES = 256 * 1024
+# net/tcp lists every socket in the host namespace, not one process (~150 B each).
+NET_TCP_BYTES = 16 * 1024 * 1024
 HTTP_BYTES = 16 * 1024 * 1024
 # Qualification §13 OC01: bound route normalization work and ambiguity.
 API_PATH_BYTES = 8 * 1024
@@ -269,7 +271,12 @@ class ProcReader:
         with self.opened(identity) as fd:
             try:
                 with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as file:
-                    raw = file.read(limit + 1)
+                    try:
+                        raw = file.read(limit + 1)
+                    except OSError as error:
+                        # Name the file as an open error does: an fdinfo whose
+                        # descriptor closed after the open reads ENOENT.
+                        raise OSError(error.errno, error.strerror, name) from error
             except OSError as error:
                 raise Blocked("owned process observation unreadable") from error
             if len(raw) > limit:
@@ -340,7 +347,7 @@ class ProcReader:
                     os.close(socket_fd)
             except OSError as error:
                 raise Blocked("owned listener descriptor evidence unavailable") from error
-        raw = self.read(identity, "net/tcp")
+        raw = self.read(identity, "net/tcp", limit=NET_TCP_BYTES)
         candidates = set()
         for line in raw.decode("ascii", "strict").splitlines()[1:]:
             fields = line.split()

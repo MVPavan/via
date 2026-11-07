@@ -119,10 +119,10 @@ async fn opencode_plan_declares_the_packet_capabilities() {
             "params": {
                 "instructions": {"support": "native"},
                 "output_schema": {"support": "unsupported",
-                    "reason": "No structured-output field on opencode-serve 2.0.22"},
+                    "reason": "No structured-output field on opencode-serve"},
                 "effort": {"support": "native"},
                 "max_steps": {"support": "unsupported",
-                    "reason": "No per-turn step limit on opencode-serve 2.0.22"},
+                    "reason": "No per-turn step limit on opencode-serve"},
             },
             "bounds": ["full"],
             "network_control": false,
@@ -393,4 +393,88 @@ fn opencode_version_status_follows_the_checked_series() {
     for refused in ["2.1.0", "3.0.0", "1.0.22", "2.0.26-beta"] {
         assert_eq!(status(Some(refused)), json!("refused"), "{refused}");
     }
+}
+
+/// §4.5: a 2.2.x managed source is detected as the vendor tests it: the
+/// system path as a directory, a preference plist as a file, global or one
+/// level under the preferences root.
+#[test]
+fn opencode_managed_sources_are_detected_as_the_vendor_reads_them() {
+    use super::plan::{ManagedSources, managed_present};
+    let root = tempfile::tempdir().unwrap();
+    let path = |name: &str| root.path().join(name).to_str().unwrap().to_owned();
+    let (system, preferences) = (path("system"), path("preferences"));
+    let sources = |preferences: Option<&str>| {
+        managed_present(&ManagedSources {
+            system: &system,
+            preferences,
+        })
+    };
+    assert!(!sources(None), "absent");
+    std::fs::write(&system, b"{}").unwrap();
+    assert!(!sources(None), "a file is not the system directory");
+    std::fs::remove_file(&system).unwrap();
+    std::fs::create_dir(&system).unwrap();
+    assert!(sources(None), "the system directory, even empty");
+    std::fs::remove_dir(&system).unwrap();
+    std::fs::create_dir_all(root.path().join("preferences").join("user")).unwrap();
+    assert!(!sources(Some(&preferences)), "no plist");
+    let per_user = root
+        .path()
+        .join("preferences")
+        .join("user")
+        .join("ai.opencode.managed.plist");
+    std::fs::write(&per_user, b"").unwrap();
+    assert!(sources(Some(&preferences)), "a user's plist");
+    std::fs::remove_file(&per_user).unwrap();
+    std::fs::write(
+        root.path()
+            .join("preferences")
+            .join("ai.opencode.managed.plist"),
+        b"",
+    )
+    .unwrap();
+    assert!(sources(Some(&preferences)), "the global plist");
+}
+
+/// §4.5: 2.0.x has no managed settings; 2.2.x, or a version not seen yet,
+/// may read them.
+#[test]
+fn opencode_only_2_0_never_loads_managed_settings() {
+    use super::plan::loads_managed;
+    assert!(!loads_managed(Some("2.0.22")));
+    assert!(!loads_managed(Some("2.0.26")));
+    for version in [Some("2.2.5"), Some("2.2.6"), None] {
+        assert!(loads_managed(version), "{version:?}");
+    }
+}
+
+/// §4.5: managed settings join the one `config_switch_unverified`
+/// warning as `managed_settings` (requested off, effective on), are frozen
+/// with the session's `inherit`, and are absent from it when false.
+#[test]
+fn opencode_managed_settings_join_the_switch_warning() {
+    let mut inherit = crate::plan::InheritPlan {
+        requested: Inherit::OD2_DEFAULT,
+        effective: Inherit::OD2_DEFAULT,
+        managed: false,
+    };
+    assert!(inherit.unverified().is_empty());
+    assert!(inherit.warning().is_none());
+    let plain = serde_json::to_value(inherit).unwrap();
+    assert!(plain.get("managed").is_none(), "{plain}");
+    inherit.managed = true;
+    let warning = inherit.warning().expect("a warning");
+    assert_eq!(warning.code, "config_switch_unverified");
+    assert_eq!(
+        warning.data.unwrap()["categories"],
+        json!([{"category": "managed_settings", "requested": "off", "effective": "on"}])
+    );
+    let frozen = serde_json::to_value(inherit).unwrap();
+    assert_eq!(frozen["managed"], json!(true));
+    let back: crate::plan::InheritPlan = serde_json::from_value(frozen).unwrap();
+    assert_eq!(back, inherit);
+    // A row frozen before the field existed reads as false.
+    let old: crate::plan::InheritPlan = serde_json::from_value(plain).unwrap();
+    assert!(!old.managed);
 }
