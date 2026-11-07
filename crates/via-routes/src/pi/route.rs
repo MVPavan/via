@@ -371,15 +371,17 @@ impl PiLane {
         }
         let id = Steering::id(turn, request.token);
         serving.lane.pending.push((id.clone(), "steer"));
-        request.progress.mark_write_started();
         let write = serving.sender.write(
             OutboundMessage::Control(steer(&id, &request.text)),
             WriteBounds::CutAt(serving.deadline),
         );
-        serving
-            .lane
-            .steering
-            .sent(request, id, (write, serving.sender.clone()));
+        let sender = serving.sender.clone();
+        // Marked started by the fence, as it registers the write.
+        serving.lane.steering.sent(
+            request,
+            id,
+            (write, Arc::new(move |ticket| sender.withdraw(ticket))),
+        );
     }
 
     /// A fresh request ID for `kind`, awaiting its reply.

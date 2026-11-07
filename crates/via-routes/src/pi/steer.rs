@@ -22,7 +22,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
-use via_wire::{PendingWrite, WireError, WireSender, WriteState, WriteTicket};
+use via_wire::{PendingWrite, WireError, WriteState, WriteTicket};
 
 use super::messages::{STEER_LINE_MAX, steer_line_len};
 use crate::SendOutcome;
@@ -64,14 +64,35 @@ struct Flight {
     /// Pi injected it into the run (its report is on the hop); it is
     /// answered once its write is confirmed too.
     injected: bool,
+    /// Its answer, decided while its write was still pending: given once
+    /// the write answered, so its share of Wire's control budget is back
+    /// before the next steer is written (review r3 #4).
+    answer: Option<Result<(), SteerRefused>>,
 }
 
-/// A steer write not yet answered, and what withdraws it: the connection's
-/// clonable sender, so the lane can withdraw it even when dropped.
+/// What withdraws a steer write before its first byte: the connection's
+/// sender (`WireSender::withdraw`), returning the write's state after.
+pub(crate) type Withdraw = Arc<dyn Fn(WriteTicket) -> WriteState + Send + Sync>;
+
+/// A steer write not yet answered, and what withdraws it, so the lane can
+/// withdraw it even when dropped.
 struct Write {
     pending: PendingWrite,
     ticket: WriteTicket,
-    sender: WireSender,
+    withdraw: Withdraw,
+}
+
+/// Whether a write in `state` is answered with nothing of it written.
+fn unwritten(state: WriteState) -> bool {
+    match state {
+        WriteState::Withdrawn | WriteState::Expired | WriteState::Done(SendOutcome::NotWritten) => {
+            true
+        }
+        WriteState::Queued
+        | WriteState::Claimed
+        | WriteState::Started
+        | WriteState::Done(SendOutcome::Written | SendOutcome::Indeterminate) => false,
+    }
 }
 
 /// The turn's steer fence (C2 §2: an unstarted write never outlives its
@@ -89,7 +110,7 @@ struct Fenced {
     closed: bool,
     /// The last steer write registered, with its request's progress;
     /// withdrawing one already answered leaves it as it is.
-    write: Option<(WireSender, WriteTicket, Arc<SteerProgress>)>,
+    write: Option<(Withdraw, WriteTicket, Arc<SteerProgress>)>,
 }
 
 /// The `run_turn` side of a [`SteerFence`]: dropped, it closes the fence.
@@ -103,11 +124,13 @@ impl Drop for SteerFenceOwner {
             fenced.write.take()
         };
         // Withdrawal is decided under Wire's queue lock: once it returns
-        // `Withdrawn`, the writer never starts the write, and its caller,
-        // answered when the turn's steer callers are, learns nothing was
-        // written (`no_active_turn`).
-        if let Some((sender, ticket, progress)) = write
-            && sender.withdraw(ticket) == WriteState::Withdrawn
+        // `Withdrawn`, the writer never starts the write. That, or a write
+        // already answered with nothing written (expired, or refused at
+        // the writer's end) before Route took its answer, tells its caller,
+        // answered when the turn's steer callers are, that nothing was
+        // written (`no_active_turn`; review r3 B).
+        if let Some((withdraw, ticket, progress)) = write
+            && unwritten(withdraw(ticket))
         {
             progress.mark_unwritten();
         }
@@ -127,12 +150,13 @@ impl SteerFence {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Registers the write of `ticket` on `sender` for the request of
-    /// `progress`; false once the fence closed, when the caller withdraws
-    /// it.
+    /// Registers the write of `ticket` for the request of `progress` and
+    /// marks its write started, both under the fence's lock (review r3 A):
+    /// false once the fence closed, the request then left unmarked and the
+    /// caller withdrawing the write, which was never queued.
     fn hold(
         &self,
-        sender: &WireSender,
+        withdraw: &Withdraw,
         ticket: &WriteTicket,
         progress: &Arc<SteerProgress>,
     ) -> bool {
@@ -140,7 +164,8 @@ impl SteerFence {
         if fenced.closed {
             return false;
         }
-        fenced.write = Some((sender.clone(), ticket.clone(), Arc::clone(progress)));
+        progress.mark_write_started();
+        fenced.write = Some((Arc::clone(withdraw), ticket.clone(), Arc::clone(progress)));
         true
     }
 }
@@ -256,25 +281,25 @@ impl Steering {
         format!("via-{}-steer-{token}", turn.get())
     }
 
-    /// `request`, admitted, whose write `pending` on `sender` was made
-    /// under `id` and is not yet polled, so not yet queued. Registered
-    /// with the fence; once the fence closed, it is withdrawn at once
-    /// (`NotActive`), never queued.
+    /// `request`, admitted, whose write `pending` was made under `id` and
+    /// is not yet polled, so not yet queued; `withdraw` takes it back.
+    /// Registered with the fence, which marks its write started; once the
+    /// fence closed, it is withdrawn at once (`NotActive`), never queued.
     pub(crate) fn sent(
         &mut self,
         request: SteerRequest,
         id: String,
-        (pending, sender): (PendingWrite, WireSender),
+        (pending, withdraw): (PendingWrite, Withdraw),
     ) {
         let ticket = pending.ticket();
-        let held = self.fence.hold(&sender, &ticket, &request.progress);
+        let held = self.fence.hold(&withdraw, &ticket, &request.progress);
         self.open(
             request,
             id,
             Some(Write {
                 pending,
                 ticket,
-                sender,
+                withdraw,
             }),
         );
         if !held {
@@ -301,6 +326,7 @@ impl Steering {
             stage: Stage::Sent,
             write,
             injected: false,
+            answer: None,
         });
     }
 
@@ -325,7 +351,7 @@ impl Steering {
         if self.withdraw() {
             return;
         }
-        match self.flight.as_ref().map(|flight| flight.injected) {
+        match self.open_flight().map(|flight| flight.injected) {
             Some(true) => self.resolve(Ok(())),
             Some(false) => self.resolve(Err(SteerRefused::NotWritten)),
             None => {}
@@ -342,29 +368,41 @@ impl Steering {
     /// its first byte, which answers it `NotActive`. A started or answered
     /// write is left as it is.
     fn withdraw(&mut self) -> bool {
-        let withdrawn = self
-            .flight
+        let Some(flight) = self.flight.as_mut() else {
+            return false;
+        };
+        let withdrawn = flight
+            .write
             .as_ref()
-            .and_then(|flight| flight.write.as_ref())
-            .is_some_and(|write| {
-                write.sender.withdraw(write.ticket.clone()) == WriteState::Withdrawn
-            });
+            .is_some_and(|write| (write.withdraw)(write.ticket.clone()) == WriteState::Withdrawn);
         if withdrawn {
+            // Its share of the budget is back at once: answered now.
+            flight.write = None;
             self.resolve(Err(SteerRefused::NotActive));
         }
         withdrawn
     }
 
-    /// The open steer's write answered. Nothing written is a definite
-    /// outcome, and the turn is ending: the write was withdrawn, its first
-    /// byte's deadline passed, or the writer closed, stopped or refused
-    /// its queue at its end (`NotActive`). Wire's control budget never
-    /// refuses it: Route keeps one steer of at most [`STEER_LINE_MAX`]
-    /// outstanding beside at most one dialog cancellation, which together
-    /// fit the budget (packet §2.3), so capacity is refused only before
-    /// the write, at admission or by size (`OverCapacity`). A write that
-    /// may have reached Pi in part is undelivered; one written whole waits
-    /// for its injection, or is delivered now if Pi already injected it.
+    /// The open steer, unless its answer is already decided.
+    fn open_flight(&mut self) -> Option<&mut Flight> {
+        self.flight
+            .as_mut()
+            .filter(|flight| flight.answer.is_none())
+    }
+
+    /// The open steer's write answered. An answer decided meanwhile is
+    /// given now. Nothing written is a definite outcome, and the turn is
+    /// ending: the write was withdrawn, its first byte's deadline passed,
+    /// or the writer closed, stopped or refused its queue at its end
+    /// (`NotActive`). Wire's control budget never refuses it (review r3
+    /// #4): Route writes the next steer only once the last one's write
+    /// answered, and Wire returns a write's share before its answer, so at
+    /// most one steer of at most [`STEER_LINE_MAX`] is in Wire beside at
+    /// most one dialog cancellation, which together fit the budget (packet
+    /// §2.3); capacity is refused before the write, at admission or by
+    /// size (`OverCapacity`). A write that may have reached Pi in part is
+    /// undelivered; one written whole waits for its injection, or is
+    /// delivered now if Pi already injected it.
     pub(crate) fn written(&mut self, outcome: &Result<SendOutcome, WireError>) {
         let Some(flight) = self.flight.as_mut() else {
             return;
@@ -372,7 +410,11 @@ impl Steering {
         if flight.write.take().is_none() {
             return;
         }
-        if let Some(answer) = write_answer(outcome, flight.injected) {
+        let answer = match flight.answer.take() {
+            Some(answer) => Some(answer),
+            None => write_answer(outcome, flight.injected),
+        };
+        if let Some(answer) = answer {
             self.resolve(answer);
         }
     }
@@ -384,8 +426,7 @@ impl Steering {
     /// reply after the injection changes nothing.
     pub(crate) fn replied(&mut self, id: &str, queued: bool) {
         let Some(stage) = self
-            .flight
-            .as_ref()
+            .open_flight()
             .filter(|flight| flight.id == id && !flight.injected)
             .map(|flight| flight.stage)
         else {
@@ -404,7 +445,7 @@ impl Steering {
     /// answered undelivered once Pi took it out of the queue, so the lane
     /// goes on: what Pi injected is not the caller's text.
     pub(crate) fn queue(&mut self, steering: &[String]) {
-        let Some(flight) = self.flight.as_mut() else {
+        let Some(flight) = self.open_flight() else {
             return;
         };
         let listed = steering.contains(&flight.text);
@@ -430,8 +471,7 @@ impl Steering {
     pub(crate) fn user_message(&mut self, text: &[String], terminated: bool) -> Option<u64> {
         let after_cut = self.cut.is_some_and(|cut| self.seen > cut);
         let flight = self
-            .flight
-            .as_mut()
+            .open_flight()
             .filter(|flight| flight.stage == Stage::Dequeued && !flight.injected)?;
         if terminated || after_cut || text != std::slice::from_ref(&flight.text) {
             self.resolve(Err(SteerRefused::NotWritten));
@@ -447,8 +487,16 @@ impl Steering {
         Some(token)
     }
 
-    /// Answers the open steer and returns its control budget.
+    /// Answers the open steer and returns its control budget; while its
+    /// write is pending, the first answer decided is kept for its end
+    /// ([`Self::written`]), and the lane takes no next request.
     fn resolve(&mut self, answer: Result<(), SteerRefused>) {
+        if let Some(flight) = self.flight.as_mut()
+            && flight.write.is_some()
+        {
+            flight.answer.get_or_insert(answer);
+            return;
+        }
         if let Some(flight) = self.flight.take() {
             // The steer caller went away: nobody waits for the answer.
             let _ = flight.reply.send(answer);
@@ -698,5 +746,165 @@ mod tests {
         drop(lane);
         assert!(answer.reply.try_recv().is_err());
         assert!(!answer.acknowledged());
+    }
+
+    /// Review r3 #4, A, B over real Wire writes (Wire's test pipes): the
+    /// fence's and the held answer's edges.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    mod wire {
+        use std::time::Duration;
+
+        use tokio::io::DuplexStream;
+        use via_wire::testing::{TestInput, pipes};
+        use via_wire::{Deadline, OutboundMessage, WireMessages};
+
+        use super::super::super::messages::steer;
+        use super::*;
+        use crate::codex::testing::Scratch;
+
+        /// A connection whose stdin holds `stdin_buffer` bytes the vendor
+        /// never reads, with the vendor's ends kept open.
+        struct Pipes {
+            input: Arc<TestInput>,
+            _messages: WireMessages,
+            _ends: (DuplexStream, DuplexStream),
+            _scratch: Scratch,
+        }
+
+        fn open(stdin_buffer: usize) -> Pipes {
+            let (vendor_out, stdout) = tokio::io::duplex(1 << 16);
+            let (stdin, vendor_in) = tokio::io::duplex(stdin_buffer);
+            let scratch = Scratch::new();
+            let pipes = pipes(stdout, stdin, scratch.path().to_path_buf());
+            Pipes {
+                input: Arc::new(pipes.input),
+                _messages: pipes.messages,
+                _ends: (vendor_out, vendor_in),
+                _scratch: scratch,
+            }
+        }
+
+        /// Steer request `token`'s write on `pipes`, by `deadline`, with
+        /// its withdrawal.
+        fn write(pipes: &Pipes, token: u64, deadline: Deadline) -> (PendingWrite, Withdraw) {
+            let line = steer(&format!("via-1-steer-{token}"), "S");
+            let pending = pipes.input.write(OutboundMessage::Control(line), deadline);
+            let input = Arc::clone(&pipes.input);
+            (pending, Arc::new(move |ticket| input.withdraw(ticket)))
+        }
+
+        fn far() -> Deadline {
+            Deadline::at(tokio::time::Instant::now() + Duration::from_secs(60))
+        }
+
+        /// A steer of `token` admitted on a lane fenced by `fence`.
+        fn admitted_on(fence: SteerFence, token: u64) -> (SteerRequest, SteerAnswer, Steering) {
+            let (sender, mut receiver) = steer_lane(str::len);
+            let answer = sender.send("S".to_owned(), None, token).unwrap();
+            let request = receiver.try_recv().unwrap();
+            (request, answer, Steering::new(receiver, fence))
+        }
+
+        /// The lane's pending write answers; Route does not process it.
+        async fn answered(lane: &mut Steering) -> Result<SendOutcome, WireError> {
+            let event = tokio::time::timeout(Duration::from_secs(5), lane.event())
+                .await
+                .expect("the write answers");
+            match event {
+                SteerEvent::Written(outcome) => outcome,
+                SteerEvent::Request(_) => panic!("a request, not the write"),
+            }
+        }
+
+        /// Review r3 A: the parent's drop before the write is registered.
+        /// The request is never marked written, the write is never queued,
+        /// and the caller learns nothing was written. Registered first,
+        /// the drop withdraws it and clears the mark.
+        #[tokio::test]
+        async fn a_drop_before_registration_leaves_nothing_written() {
+            let pipes = open(1 << 16);
+            let (owner, fence) = steer_fence();
+            let (request, mut answer, mut lane) = admitted_on(fence, 1);
+            drop(owner);
+            let (pending, withdraw) = write(&pipes, 1, far());
+            let ticket = pending.ticket();
+            lane.sent(request, "via-1-steer-1".to_owned(), (pending, withdraw));
+            assert!(!answer.write_started());
+            assert_eq!(ticket.state(), WriteState::Withdrawn);
+            assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotActive)));
+
+            let (owner, fence) = steer_fence();
+            let (request, answer, mut lane) = admitted_on(fence, 2);
+            let (pending, withdraw) = write(&pipes, 2, far());
+            let ticket = pending.ticket();
+            lane.sent(request, "via-1-steer-2".to_owned(), (pending, withdraw));
+            assert!(answer.write_started());
+            drop(owner);
+            assert_eq!(ticket.state(), WriteState::Withdrawn);
+            assert!(!answer.write_started());
+        }
+
+        /// Review r3 B: a write answered with nothing written (its first
+        /// byte's deadline passed, or the writer ended) whose answer Route
+        /// has not taken when the parent drops: the caller learns nothing
+        /// was written.
+        #[tokio::test]
+        async fn a_drop_after_an_unwritten_answer_clears_the_mark() {
+            // Expired: its deadline passed before the writer claimed it.
+            let pipes = open(1 << 16);
+            let (owner, fence) = steer_fence();
+            let (request, answer, mut lane) = admitted_on(fence, 1);
+            let past = Deadline::at(tokio::time::Instant::now());
+            let (pending, withdraw) = write(&pipes, 1, past);
+            let ticket = pending.ticket();
+            lane.sent(request, "via-1-steer-1".to_owned(), (pending, withdraw));
+            let outcome = answered(&mut lane).await;
+            assert!(
+                matches!(outcome, Ok(SendOutcome::NotWritten)),
+                "{outcome:?}"
+            );
+            assert_eq!(ticket.state(), WriteState::Expired);
+            assert!(answer.write_started());
+            drop(owner);
+            assert!(!answer.write_started());
+
+            // The writer ended: its input was closed first.
+            let pipes = open(1 << 16);
+            pipes.input.close_input(far()).await.unwrap();
+            let (owner, fence) = steer_fence();
+            let (request, answer, mut lane) = admitted_on(fence, 2);
+            let (pending, withdraw) = write(&pipes, 2, far());
+            let ticket = pending.ticket();
+            lane.sent(request, "via-1-steer-2".to_owned(), (pending, withdraw));
+            let outcome = answered(&mut lane).await;
+            assert!(
+                matches!(outcome, Ok(SendOutcome::NotWritten)),
+                "{outcome:?}"
+            );
+            assert_eq!(ticket.state(), WriteState::Done(SendOutcome::NotWritten));
+            assert!(answer.write_started());
+            drop(owner);
+            assert!(!answer.write_started());
+        }
+
+        /// Review r3 #4: a steer refused while its write is pending keeps
+        /// its flight, so the lane takes no next request, until the write
+        /// answered: only then is it answered, its share of Wire's budget
+        /// back first.
+        #[tokio::test]
+        async fn a_refused_steer_is_answered_once_its_write_answered() {
+            let pipes = open(1 << 16);
+            let (_owner, fence) = steer_fence();
+            let (request, mut answer, mut lane) = admitted_on(fence, 1);
+            let (pending, withdraw) = write(&pipes, 1, far());
+            lane.sent(request, "via-1-steer-1".to_owned(), (pending, withdraw));
+            lane.replied("via-1-steer-1", false);
+            assert!(answer.reply.try_recv().is_err(), "held for the write");
+            assert!(lane.has_event(), "the write, not a next request");
+            let outcome = answered(&mut lane).await;
+            assert!(matches!(outcome, Ok(SendOutcome::Written)), "{outcome:?}");
+            lane.written(&outcome);
+            assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotSteerable)));
+        }
     }
 }

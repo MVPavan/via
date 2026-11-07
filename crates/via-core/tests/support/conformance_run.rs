@@ -833,6 +833,8 @@ impl<'a> Run<'a> {
             let mut released = None;
             let mut idle = Idle::new(now, idle_budget(turn), &activity);
             let mut dropped = None;
+            // [`Abandon::steer`]: made at the first tool start, held.
+            let mut held = None;
             let end = {
                 let running = session.driver.run_turn(spec, cx);
                 tokio::pin!(running);
@@ -846,6 +848,21 @@ impl<'a> Run<'a> {
                             idle.note(&admitted.item);
                             tools.borrow_mut().track(&admitted.item);
                             self.observe(&admitted.item, (session, index), seen, &observed);
+                            if let Some(abandon) = self.knobs.abandon_at
+                                && held.is_none()
+                                && matches!(&admitted.item.observation,
+                                    Observation::Progress(marks) if !marks.tools_started.is_empty())
+                            {
+                                let mut steer = Box::pin(session.driver.steer(SteerInput {
+                                    turn: number,
+                                    token: SteerToken::new(1),
+                                    text: abandon.steer.to_owned(),
+                                    expected_vendor_turn: None,
+                                }));
+                                // Admitted at its first poll.
+                                let early = poll_now(steer.as_mut());
+                                held = Some((steer, early));
+                            }
                             if self.knobs.abandon_on_accept.map(usize::try_from) == Some(Ok(index))
                                 && matches!(admitted.item.observation, Observation::Accepted(_))
                             {
@@ -875,9 +892,18 @@ impl<'a> Run<'a> {
                     }
                 }
             };
-            // `running` is dropped: the fake reads on before Route runs.
+            // `running` is dropped: the held steer answers, and the fake
+            // reads on, before Route runs.
+            let at_drop =
+                held.ok_or("the held steer was never made")
+                    .and_then(|(mut steer, early)| {
+                        early
+                            .or_else(|| poll_now(steer.as_mut()))
+                            .map(|answer| steer_answer_name(&answer))
+                            .ok_or("the held steer had no answer at the drop")
+                    });
             let fenced = match dropped {
-                Some(abandon) => self.after_drop(abandon).await,
+                Some(abandon) => self.after_drop(abandon, at_drop).await,
                 None => Ok(()),
             };
             let released = if let Some(result) = released {
@@ -935,10 +961,22 @@ impl<'a> Run<'a> {
     }
 
     /// After [`Knobs::abandon_at`]'s drop: signals the fake at once (no
-    /// await before it), waits for `until`, and fails if `never` was
-    /// logged.
-    async fn after_drop(&self, abandon: &Abandon) -> Result<(), String> {
+    /// await before it), checks the held steer's answer `at_drop` (none
+    /// made, or not ready, is a failure), waits for `until`, and fails if
+    /// `never` was logged.
+    async fn after_drop(
+        &self,
+        abandon: &Abandon,
+        at_drop: Result<String, &str>,
+    ) -> Result<(), String> {
         self.signal(1)?;
+        let answer = at_drop?;
+        if answer != abandon.answer {
+            return Err(format!(
+                "the held steer answered {answer:?} at the drop, not {:?}",
+                abandon.answer
+            ));
+        }
         self.until_progress(abandon.until).await?;
         let log = fs::read_to_string(self.pure.case_file("progress")).unwrap_or_default();
         if log.lines().any(|line| line == abandon.never) {
@@ -1902,6 +1940,31 @@ pub(crate) struct Abandon {
     pub(crate) until: &'static str,
     /// A line the fake must not have logged by then.
     pub(crate) never: &'static str,
+    /// A steer of this text is made, and polled once, as Core takes the
+    /// turn's first tool start; polled again once `run_turn` was dropped,
+    /// before anything yields, it must answer [`Abandon::answer`] (review
+    /// r3 #7: the drop itself decides it, not Route's task after).
+    pub(crate) steer: &'static str,
+    /// The held steer's answer at the drop, a C2 name.
+    pub(crate) answer: &'static str,
+}
+
+/// Polls `future` once, with a waker that wakes nothing: its output if it
+/// is ready now, without yielding to any other task.
+fn poll_now<F: Future + ?Sized>(future: Pin<&mut F>) -> Option<F::Output> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.poll(&mut context) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// The C2 name of a steer's answer.
+fn steer_answer_name(answer: &Result<SteerDelivery, SteerError>) -> String {
+    match answer {
+        Ok(delivery) => delivery_name(delivery),
+        Err(error) => steer_error_name(error).to_owned(),
+    }
 }
 
 /// An abandoned turn's outcome ([`Knobs::abandon_on_accept`]): what was

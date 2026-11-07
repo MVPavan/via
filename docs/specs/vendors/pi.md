@@ -228,8 +228,12 @@ fake-provider and live evidence (E19–E23, E55).
   cancellation outstanding, so a cancellation always fits beside a steer.
   A longer steer is `control_lane_full`, nothing written. Capacity is
   refused only there and at the driver's admission (C2 §2 lanes), never
-  by Wire: one steer of at most 59,328 bytes beside one cancellation of at
-  most 6,208 fits Wire's budget. A write Wire answers with nothing written
+  by Wire. Route writes the next steer only once the last steer's write
+  has answered, even when the last steer was answered early (refused by
+  Pi, or changed). Wire returns a write's share of its budget before it
+  answers. So Wire holds at most one steer of at most 59,328 bytes, beside
+  at most one cancellation of at most 6,208 bytes, and that fits its
+  budget. A write Wire answers with nothing written
   (withdrawn, its first byte's deadline passed, or the writer closed,
   stopped or refused its queue at its end) means the turn is ending:
   `no_active_turn`, a definite outcome.
@@ -252,7 +256,13 @@ fake-provider and live evidence (E19–E23, E55).
   adapter's `run_turn` is dropped, its steer fence withdraws the write
   synchronously, in the drop itself. Route registers each steer write
   with the fence, under the fence's lock. Route's own task, which runs
-  later, is not needed for the withdrawal.
+  later, is not needed for the withdrawal. Registering also marks the
+  steer as written, under the same lock. Its caller, answered in the
+  same drop, gets `no_active_turn` in each of these cases:
+  - the drop came before the registration;
+  - the drop withdrew the write;
+  - the write had already answered with nothing written (expired, or
+    refused at the writer's end).
 - **Delivered** means Pi injected it into the run: a `queue_update` lists
   its text, a later one drops it, and the next user `message_end` carries
   exactly that text (E20, E55). Route then hands `steer.delivered` on, and

@@ -4843,10 +4843,12 @@ enum Injection {
 /// after the prompt on a one-page pipe; a dialog's cancellation fills the
 /// page but for 18 bytes, the steer, written during the tool, waits
 /// before its first byte, and a second dialog's cancellation queues
-/// behind it, holding Route. `run_turn` is dropped there and the fake
-/// reads on at once: it reads the two cancellations, then the stall's
-/// abort, never the steer. The steer's caller learns nothing was written
-/// (`no_active_turn`).
+/// behind it, holding Route. `run_turn` is dropped there. The steer's
+/// future, held by the harness, is polled at once, before anything yields
+/// (review r3 #7): the drop itself withdrew the write, so it answers
+/// `no_active_turn` (without the owner's withdrawal it would answer
+/// `not_delivered`, Route not having run). The fake then reads on: the two
+/// cancellations, then the stall's abort, never the steer.
 #[test]
 fn pi_steer_dropped_turn() {
     let (dialog, declined) = wide_dialog(670);
@@ -4887,8 +4889,7 @@ fn pi_steer_dropped_turn() {
     // The dropped turn's process is still being closed.
     unset(&mut wanted, "group_absent");
     wanted["observations_exclude"] = json!(["final_text", "steer.delivered"]);
-    let mut turn = turn(TOOL_PROMPT, wanted);
-    turn["steer"] = json!([steer_attempt("tool_started", "DROPPED", "no_active_turn")]);
+    let turn = turn(TOOL_PROMPT, wanted);
     let mut expect = case("pi_steer_dropped_turn", 1, vec![turn]);
     expect["sessions"]["main"]["health"] =
         json!({"state": "failed", "first_cause": "turn_abandoned"});
@@ -4899,6 +4900,8 @@ fn pi_steer_dropped_turn() {
             until: leak(format!("at {term} launch 1")),
             // Lines 5 to 7 are the two cancellations and the abort.
             never: "read 8 launch 1",
+            steer: "DROPPED",
+            answer: "no_active_turn",
         }))),
         ..Knobs::default()
     };
