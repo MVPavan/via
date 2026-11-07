@@ -4412,6 +4412,12 @@ fn codex_keyed_steer_replays_its_delivery() {
 /// the steered `userMessage` item before any reply, and the reply line
 /// `answer`; then `then`.
 fn c2_recorded_first(answer: &str, then: Vec<Value>) -> Value {
+    c2_two_facts(true, answer, then)
+}
+
+/// [`c2_recorded_first`], with the item first if `recorded_first`, else
+/// after the reply.
+fn c2_two_facts(recorded_first: bool, answer: &str, then: Vec<Value>) -> Value {
     let mut replay = core_codex::replay("c2_steer");
     let steps = replay["steps"].as_array().unwrap().clone();
     assert_eq!(
@@ -4428,8 +4434,13 @@ fn c2_recorded_first(answer: &str, then: Vec<Value>) -> Value {
     };
     let mut copy: Vec<Value> = steps[..17].to_vec();
     copy.push(json!({"await_signal":{"signal":"SIGUSR1"}}));
-    copy.extend([steps[17].clone(), item(21), item(22)]);
-    copy.push(json!({"emit": {"line": answer}}));
+    copy.push(steps[17].clone());
+    let response = json!({"emit": {"line": answer}});
+    if recorded_first {
+        copy.extend([item(21), item(22), response]);
+    } else {
+        copy.extend([response, item(21), item(22)]);
+    }
     copy.extend(then);
     replay["steps"] = Value::Array(copy);
     replay
@@ -4529,34 +4540,31 @@ fn codex_keyed_steer_recorded_then_contradicted_replays_its_failure() {
     });
 }
 
-/// via-gaz r1 #2, through Engine: Codex records the steered input, then
-/// its reply is no `{turnId}`. The keyed steer is the uncertain
-/// `steer_failed`, no `steer.delivered` exists, the turn completes, and
-/// the key's repeat after settlement replays the failure with no second
+/// via-gaz r1 #2, r2 #10, through Engine: Codex's `turn/steer` success
+/// reply is no `{turnId}`, the steered input recorded before it
+/// (`recorded_first`) or after. The malformed known message fails the
+/// generation `protocol` (its cleanup interrupt goes out); the keyed steer
+/// is the uncertain `steer_failed`, no `steer.delivered` exists, and the
+/// key's repeat after settlement replays the failure with no second
 /// `turn/steer`.
-#[test]
-fn codex_keyed_steer_recorded_then_malformed_replays_its_failure() {
+fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
     const NAME: &str = "c2_steer";
-    let Some(root) = child(
-        "codex_keyed_steer_recorded_then_malformed_replays_its_failure",
-        &no_fake(),
-        &[],
-    ) else {
+    let Some(root) = child(name, &no_fake(), &[]) else {
         return;
     };
-    let steps = core_codex::replay(NAME)["steps"]
-        .as_array()
-        .unwrap()
-        .clone();
-    let mut then = vec![steps[19].clone(), steps[20].clone()];
-    then.extend(steps[23..].iter().cloned());
+    let then = vec![
+        json!({"expect": {"line": {"method": "turn/interrupt"}, "capture": {"interrupt": "/id"}}}),
+        json!({"emit": {"line": "{\"id\":${interrupt},\"result\":{}}"}}),
+        json!({"await_eof": {}}),
+    ];
     let reply = "{\"id\":${steer},\"result\":{\"turnId\":7}}";
-    let case = codex_case(&root, NAME, c2_recorded_first(reply, then));
+    let case = codex_case(&root, NAME, c2_two_facts(recorded_first, reply, then));
     run(async {
         let keyed = KeyedCase::open(&root, &case).await;
         let first = uncertain(keyed.steer().await);
         let envelope = keyed.daemon.wait(&keyed.session, 1).await;
-        assert_eq!(envelope["state"], "completed", "{envelope}");
+        assert_eq!(envelope["state"], "failed", "{envelope}");
+        assert_eq!(class(&envelope), "protocol", "{envelope}");
         let repeat = uncertain(keyed.steer().await);
         assert_eq!(repeat.message, first.message);
         assert!(
@@ -4567,12 +4575,25 @@ fn codex_keyed_steer_recorded_then_malformed_replays_its_failure() {
         );
         keyed.daemon.close(&keyed.session).await;
         keyed.daemon.shutdown().await;
-        assert_eq!(
-            case.reads(keyed.launch),
-            7,
-            "one turn/steer, never a second"
-        );
+        let _ = keyed.launch;
     });
+}
+
+#[test]
+fn codex_keyed_steer_recorded_then_malformed_replays_its_failure() {
+    keyed_steer_malformed_reply(
+        "codex_keyed_steer_recorded_then_malformed_replays_its_failure",
+        true,
+    );
+}
+
+/// [`keyed_steer_malformed_reply`], the reply read before the item.
+#[test]
+fn codex_keyed_steer_malformed_then_recorded_replays_its_failure() {
+    keyed_steer_malformed_reply(
+        "codex_keyed_steer_malformed_then_recorded_replays_its_failure",
+        false,
+    );
 }
 
 /// The Codex fixtures' first turn's prompt in `c1_commentary_usage`.

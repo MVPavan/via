@@ -2021,7 +2021,7 @@ impl Normalizing {
             tokio::select! {
                 biased;
                 () = delivery.sealed.cancelled() => {
-                    steers.emitted(token, false);
+                    steers.emitted(client, token, false);
                     return;
                 }
                 () = &mut changed => replied = steers.replied(client),
@@ -2029,7 +2029,7 @@ impl Normalizing {
             }
         }
         if replied != Replied::Valid {
-            steers.emitted(token, false);
+            steers.emitted(client, token, false);
             delivery.complete(self.tools_open());
             return;
         }
@@ -2045,11 +2045,11 @@ impl Normalizing {
         let last = Some(self.tools_open());
         let sent = self
             .output_then(delivery, &accepted, observation, (last, at), || {
-                steers.emitted(token, true);
+                steers.emitted(client, token, true);
             })
             .await;
         if !sent {
-            steers.emitted(token, false);
+            steers.emitted(client, token, false);
         }
     }
 

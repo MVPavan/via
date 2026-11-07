@@ -23,8 +23,8 @@ use std::task::Poll;
 
 use tokio::sync::{Notify, mpsc, oneshot};
 use via_routes::codex::{
-    Connection, Response, SteerAck, SteerFlight, TurnSteerResult, TurnWrites, WriteBounds, result,
-    steer_refusal,
+    Connection, Response, SteerAck, SteerFlight, TurnSteerResult, TurnWrites, WriteBounds,
+    WriteCanceller, result, steer_refusal,
 };
 use via_routes::{SendOutcome, SteerRefused, SteerRequest};
 
@@ -50,6 +50,10 @@ struct Booked {
     /// The reply: `None` until read, then whether it validly queued the
     /// input into the running turn.
     reply: Option<bool>,
+    /// The driver answered the input delivered.
+    settled: bool,
+    /// The consumer said whether its `steer.delivered` went out.
+    emitted: bool,
 }
 
 /// What the consumer read of a recorded input's reply (via-gaz two-fact
@@ -78,12 +82,15 @@ impl Replied {
 impl Steers {
     /// The steers of a turn whose callers wait on `emissions`.
     pub(crate) fn new(emissions: Arc<SteerEmissions>) -> Arc<Self> {
-        Arc::new(Self {
+        let steers = Arc::new(Self {
             emissions,
             book: Mutex::new(HashMap::new()),
             recorded: Notify::new(),
             changed: Notify::new(),
-        })
+        });
+        #[cfg(test)]
+        LATEST.with(|latest| *latest.borrow_mut() = Arc::downgrade(&steers));
+        steers
     }
 
     /// Never held across an await; a poisoned book is still consistent.
@@ -123,11 +130,25 @@ impl Steers {
         self.changed.notified()
     }
 
-    /// The consumer: whether the `steer.delivered` of `token` is on the
-    /// session channel. Called in the turn's seal section, so the turn's
-    /// end answers the caller only after it.
-    pub(crate) fn emitted(&self, token: u64, emitted: bool) {
+    /// The consumer: whether the `steer.delivered` of input `client`
+    /// (`token`) is on the session channel. Called in the turn's seal
+    /// section, so the turn's end answers the caller only after it.
+    pub(crate) fn emitted(&self, client: &str, token: u64, emitted: bool) {
+        self.retire(client, |booked| booked.emitted = true);
         self.emissions.answer(token, emitted);
+    }
+
+    /// Marks one half of input `client`'s end with `half`; once both the
+    /// driver's answer and the consumer's emission are done, its booking
+    /// is retired (via-gaz r2 #9), so a turn keeps only its open steers.
+    fn retire(&self, client: &str, half: impl FnOnce(&mut Booked)) {
+        let mut book = self.lock();
+        if let Some(booked) = book.get_mut(client) {
+            half(booked);
+            if booked.settled && booked.emitted {
+                book.remove(client);
+            }
+        }
     }
 
     fn book(&self, client: &str, token: u64, ack: SteerAck) {
@@ -138,6 +159,8 @@ impl Steers {
                 ack,
                 recorded: false,
                 reply: None,
+                settled: false,
+                emitted: false,
             },
         );
     }
@@ -175,6 +198,28 @@ impl Steers {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test builds: the steers of the turn last activated on this thread.
+    static LATEST: std::cell::RefCell<std::sync::Weak<Steers>> =
+        const { std::cell::RefCell::new(std::sync::Weak::new()) };
+}
+
+/// Test builds: how many inputs the turn last activated on this thread
+/// (a current-thread test runtime's) still books, if it still runs.
+#[cfg(test)]
+pub(super) fn latest_booked() -> Option<usize> {
+    LATEST.with(|latest| latest.borrow().upgrade().map(|steers| steers.lock().len()))
+}
+
+/// The generation's `protocol` failure a `turn/steer` reply naming
+/// another turn than the accepted one is (packet §3 Steer).
+pub(super) const STEER_CONTRADICTED: &str = "the turn/steer reply names another turn";
+
+/// The generation's `protocol` failure a `turn/steer` success reply that
+/// is no `{turnId}` is (C2 §1 rule 6: a malformed known message).
+pub(super) const STEER_MALFORMED: &str = "the turn/steer reply is malformed";
+
 /// One written input and what its wait has read of it.
 struct Flight {
     steer: SteerFlight,
@@ -210,6 +255,8 @@ pub(super) struct Steering {
     pub(super) steers: Arc<Steers>,
     receiver: Option<mpsc::Receiver<SteerRequest>>,
     flights: Vec<Flight>,
+    /// The turn's write canceller, from its first written input.
+    canceller: Option<WriteCanceller>,
 }
 
 impl Steering {
@@ -219,6 +266,7 @@ impl Steering {
             steers,
             receiver: Some(receiver),
             flights: Vec::new(),
+            canceller: None,
         }
     }
 
@@ -233,6 +281,9 @@ impl Steering {
         (client, bounds, writes): (String, WriteBounds, &mut TurnWrites),
     ) {
         let token = request.token;
+        if self.canceller.is_none() {
+            self.canceller = Some(writes.canceller());
+        }
         let steers = Arc::clone(&self.steers);
         let written = connection.turn_steer(
             request,
@@ -314,25 +365,23 @@ impl Steering {
 
     /// Flight `index`'s reply, the turn `accepted`: a reply naming the
     /// turn queued the input, which is delivered once recorded too. A
-    /// reply naming another turn is the generation's `protocol` failure
-    /// (`contradicted`), and a malformed one proves nothing: either way the
-    /// input is uncertain. A vendor refusal answers it as mapped, unless
+    /// reply naming another turn, or a success reply that is no
+    /// `{turnId}`, is the generation's `protocol` failure, and the input is
+    /// uncertain either way. A vendor refusal answers it as mapped, unless
     /// the vendor recorded it (then it is uncertain); a reply lost with the
-    /// connection leaves it uncertain. Whether the reply contradicted the
-    /// precondition.
+    /// connection leaves it uncertain. The generation's `protocol` failure
+    /// detail, if the reply is one.
     #[must_use]
     pub(super) fn replied(
         &mut self,
         index: usize,
         reply: Result<Response, oneshot::error::RecvError>,
         accepted: &str,
-    ) -> bool {
-        let Some(flight) = self.flights.get_mut(index) else {
-            return false;
-        };
+    ) -> Option<&'static str> {
+        let flight = self.flights.get_mut(index)?;
         let Ok(response) = reply else {
             self.resolve(index, Err(SteerRefused::NotWritten));
-            return false;
+            return None;
         };
         let client = flight.steer.client.clone();
         match response.outcome {
@@ -342,17 +391,16 @@ impl Steering {
                     if self.steers.judge(&client, true) {
                         self.resolve(index, Ok(()));
                     }
-                    false
+                    None
                 }
-                Ok(_) => {
+                invalid => {
                     self.steers.judge(&client, false);
                     self.resolve(index, Err(SteerRefused::NotWritten));
-                    true
-                }
-                Err(_) => {
-                    self.steers.judge(&client, false);
-                    self.resolve(index, Err(SteerRefused::NotWritten));
-                    false
+                    Some(if invalid.is_ok() {
+                        STEER_CONTRADICTED
+                    } else {
+                        STEER_MALFORMED
+                    })
                 }
             },
             Err(error) => {
@@ -362,7 +410,7 @@ impl Steering {
                     steer_refusal(&error)
                 };
                 self.resolve(index, Err(refused));
-                false
+                None
             }
         }
     }
@@ -379,7 +427,7 @@ impl Steering {
 
     /// Answers flight `index` and drops it. A refused one is forgotten
     /// first, so a later record of it delivers nothing; a delivered one
-    /// stays booked with its valid reply, so its consumer still emits.
+    /// stays booked with its valid reply until its consumer emitted too.
     fn resolve(&mut self, index: usize, answer: Result<(), SteerRefused>) {
         if index >= self.flights.len() {
             return;
@@ -387,19 +435,31 @@ impl Steering {
         let mut flight = self.flights.swap_remove(index);
         if answer.is_err() {
             self.steers.forget(&flight.steer.client);
+        } else {
+            self.steers
+                .retire(&flight.steer.client, |booked| booked.settled = true);
         }
         flight.steer.answer(answer);
     }
 }
 
 impl Drop for Steering {
-    /// The turn's wait ended: each input still unanswered is forgotten
-    /// before its caller's answer drops, so the caller reads the input's
-    /// marks as they stand (acknowledged with both facts in, or not).
+    /// The turn's wait ended, or its future was dropped: the turn's writes
+    /// are cancelled first (C2 §2), so what never reached Wire's first
+    /// byte never will. Each input still unanswered is then forgotten; one
+    /// none of whose bytes was or can be written is answered `NotActive`
+    /// (via-gaz r2 #11: nothing reached the vendor, and its turn ended),
+    /// and any other's answer drops, so its caller reads its marks as they
+    /// stand (acknowledged with both facts in, or uncertain).
     fn drop(&mut self) {
-        for flight in self.flights.drain(..) {
+        if let Some(canceller) = &self.canceller {
+            canceller.cancel();
+        }
+        for mut flight in self.flights.drain(..) {
             self.steers.forget(&flight.steer.client);
-            drop(flight);
+            if flight.steer.handed.never_written() {
+                flight.steer.answer(Err(SteerRefused::NotActive));
+            }
         }
     }
 }

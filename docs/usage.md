@@ -252,7 +252,7 @@ between stdin/stdout and the daemon socket.
 `steer` per route ([`steer`](#steer-input-into-the-running-turn)):
 
 - Claude: unsupported in this release; `via steer` is refused with `unsupported_verb`.
-- Codex: partial, `queued_after_current_tool`: the input joins the running turn at its next step, after the current tool or model call.
+- Codex: partial, `queued_after_current_tool`: the input joins the running turn at its next step boundary, at the latest after the current tool or model call (often earlier: mid-command or mid-answer, see [`steer`](#steer-input-into-the-running-turn)).
 - OpenCode: unsupported in this release; `via steer` is refused with `unsupported_verb`.
 - Pi: unsupported in this release; `via steer` is refused with `unsupported_verb`.
 
@@ -380,32 +380,40 @@ exits 4 (`daemon_unreachable`) while the input stays with the turn, so pass
 
 Errors (exit 2): `unsupported_verb` where the route has no steer (see
 [Capabilities per route](#capabilities-per-route)); `no_active_turn` (no
-turn running, or it ended first; usually nothing was sent, but it can also
-answer a request already written when the turn ended or the vendor found no
-turn to take it); `turn_mismatch` (the steer named another turn than the
-running one; nothing sent); `admission_refused` with
-`data.reason: control_lane_full` (too many steers wait at once; nothing
-sent); `steer_failed` with `data.reason: not_steerable` (the vendor refused
-steer in the turn's current phase; nothing applied), `not_delivered` with
-`data.delivery: uncertain` (the input was sent but its delivery is unknown,
-so the agent may still act on it), or `not_recorded` (the vendor took the
+turn running, or it ended first; nothing applied, though the request may
+have been written and found no turn to take it); `turn_mismatch` (the steer
+named another turn than the running one; nothing applied);
+`admission_refused` with `data.reason: control_lane_full` (too many steers
+wait at once; nothing sent); `steer_failed` with `data.reason:
+not_steerable` (the vendor refused steer in the turn's current phase;
+nothing applied), `not_delivered` with `data.delivery: uncertain` (the input
+may have been written, in part or whole, and whether the agent took it is
+unknown, so it may still act on it), or `not_recorded` (the vendor took the
 input, but VIA could not record its `steer.delivered` event).
 
 Per route:
 
-- Codex: `delivery` is `queued_after_current_tool`. Codex takes the input
-  after the running tool or model call ends, so a steer during a long command
-  is answered only when the command ends; raise `--timeout-ms` to wait it
-  out, or repeat the keyed call. A steer counts as delivered only once Codex
-  both accepted it for the running turn and recorded it in that turn; any
-  other reply is `not_delivered` (uncertain). A steer sent while the agent
-  writes its final answer may be reported delivered without changing that
-  answer, fail `no_active_turn`, or be `not_delivered` (uncertain). A steer
-  still queued when its turn ends or is cancelled is never sent. If the
-  Codex app server exits around delivery, the steer is `not_delivered`
-  (uncertain) even if Codex applied it. At most three steers wait at once
-  per turn; the next is `admission_refused`, and a cancel always gets
-  through.
+- Codex: `delivery` is `queued_after_current_tool`, an upper bound: Codex
+  takes pending input at its next step boundary, at the latest once the
+  running tool or model call ends. On Codex 0.166.0 that came earlier in
+  practice: during a long shell command, at the command's first output
+  yield (about 9 s in), and during a streamed answer, mid-generation, with
+  the input applied to that same answer. Until then `via steer` waits; raise
+  `--timeout-ms` to wait out a long step, or repeat the keyed call. A steer
+  counts as delivered only once Codex both accepted it for the running turn
+  and recorded it in that turn. A reply naming another turn, a malformed
+  reply, an unrecognised error, or a refusal after Codex recorded the input
+  is `not_delivered` (uncertain); Codex's named refusals before any record
+  keep their own errors (`no_active_turn`, `turn_mismatch`,
+  `not_steerable`). A steer sent as the agent finishes its final answer may
+  be applied to it, reported delivered without changing it, fail
+  `no_active_turn`, or be `not_delivered` (uncertain). A steer still queued,
+  no byte written, when its turn ends or is cancelled is never sent and
+  fails `no_active_turn`; one whose write had begun is `not_delivered`
+  (uncertain). If the Codex app server exits around delivery, the steer is
+  `not_delivered` (uncertain) even if Codex applied it. At most three steers
+  wait at once per turn; the next is `admission_refused`, and a cancel
+  always gets through.
 
 ### `cancel`: stop the running or a queued turn
 

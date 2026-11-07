@@ -159,6 +159,23 @@ fn delivered(observations: &mut tokio::sync::mpsc::Receiver<Admitted>) -> Vec<u6
     tokens
 }
 
+/// The detail of the generation's `protocol` failure that ended the turn.
+fn protocol_detail(end: &TurnEnd) -> &'static str {
+    let Err(AdapterError::Route(failure)) = &end.outcome else {
+        panic!("not the generation's failure: {:?}", end.outcome);
+    };
+    let RouteError::Protocol { detail, .. } = failure.cause else {
+        panic!("not a protocol failure: {:?}", failure.cause);
+    };
+    detail
+}
+
+/// The detail of a reply naming another turn.
+const CONTRADICTED: &str = "the turn/steer reply names another turn";
+
+/// The detail of a malformed success reply (bounded: no vendor bytes).
+const MALFORMED: &str = "the turn/steer reply is malformed";
+
 /// Mid-turn: the reply queues the input and answers nothing; the
 /// `userMessage` item with the steer's client ID delivers it. Its
 /// `steer.delivered`, carrying the token, is on the channel before `Ok`;
@@ -370,14 +387,27 @@ async fn steer_reply_naming_another_turn_fails_the_generation() {
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     turn.vendor.emit(&user_message(&client)).await;
     let end = ended(turn.running).await;
-    match end.outcome {
-        Err(AdapterError::Route(failure)) => assert!(
-            matches!(failure.cause, RouteError::Protocol { .. }),
-            "{:?}",
-            failure.cause
-        ),
-        other => panic!("not the generation's protocol failure: {other:?}"),
-    }
+    assert_eq!(protocol_detail(&end), CONTRADICTED);
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r2 #10 (C2 §1 rule 6): a success reply that is no `{turnId}`
+/// is a malformed known message: the generation fails `protocol` with a
+/// bounded detail, the steer is `NotDelivered` (uncertain), and its later
+/// record delivers nothing.
+#[tokio::test]
+async fn steer_malformed_reply_fails_the_generation() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor
+        .emit(&json!({"id": line["id"], "result": {"turnId": 7}}))
+        .await;
+    assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
+    turn.vendor.emit(&user_message(&client)).await;
+    let end = ended(turn.running).await;
+    assert_eq!(protocol_detail(&end), MALFORMED);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
@@ -502,18 +532,14 @@ async fn steer_recorded_then_a_reply_naming_another_turn_is_not_delivered() {
         .await;
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     let end = ended(turn.running).await;
-    assert!(
-        matches!(&end.outcome, Err(AdapterError::Route(failure))
-            if matches!(failure.cause, RouteError::Protocol { .. })),
-        "{:?}",
-        end.outcome
-    );
+    assert_eq!(protocol_detail(&end), CONTRADICTED);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
-/// via-gaz r1 #2: the vendor records the input, then its reply is no
-/// `{turnId}`: nothing proves it queued, so `NotDelivered`, no
-/// `steer.delivered`.
+/// via-gaz r1 #2, r2 #10: the vendor records the input, then its reply is
+/// no `{turnId}`: nothing proves it queued, so `NotDelivered`, no
+/// `steer.delivered`; the malformed reply fails the generation
+/// `protocol`.
 #[tokio::test]
 async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
     let rig = Rig::new();
@@ -525,9 +551,8 @@ async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
         .emit(&json!({"id": line["id"], "result": {"turnId": 7}}))
         .await;
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
-    turn.vendor.emit(&tool_completed(EXEC)).await;
-    turn.vendor.emit(&terminal("completed")).await;
-    let _end = ended(turn.running).await;
+    let end = ended(turn.running).await;
+    assert_eq!(protocol_detail(&end), MALFORMED);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
@@ -693,18 +718,13 @@ async fn no_steer_after_the_started_one(vendor: &mut VendorEnds) -> Vec<Value> {
     lines
 }
 
-/// Both held steers end unanswered by the vendor, never delivered.
+/// Both held steers end unanswered by the vendor, never delivered
+/// (via-gaz r2 #11): the started one may have reached the vendor
+/// (`NotDelivered`, uncertain); the queued one never had a byte written,
+/// and its turn ended (`NoActiveTurn`).
 async fn neither_delivered(held: Held) {
-    for steered in [held.first, held.second] {
-        let answer = answered(steered).await;
-        assert!(
-            matches!(
-                answer,
-                Err(SteerError::NotDelivered | SteerError::NoActiveTurn)
-            ),
-            "{answer:?}"
-        );
-    }
+    assert_eq!(answered(held.first).await, Err(SteerError::NotDelivered));
+    assert_eq!(answered(held.second).await, Err(SteerError::NoActiveTurn));
 }
 
 /// via-gaz r1 #1 (C2 §2 withdrawal): the turn completes while a steer is
@@ -872,4 +892,76 @@ async fn a_cancel_goes_out_while_steers_fill_their_share() {
     for steered in waiting {
         assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     }
+}
+
+/// via-gaz r2 #9: a turn's delivered steers retire their bookings once
+/// both the driver answered them and the consumer emitted them, so many
+/// sequential successes keep the turn's bookkeeping to its open steers.
+#[tokio::test]
+async fn sequential_delivered_steers_keep_their_bookings_bounded() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    for token in 1..=20 {
+        let steered = steer(&turn.driver, token, None);
+        let (line, client) = steer_written(&mut turn.vendor).await;
+        turn.vendor.emit(&steer_reply(&line)).await;
+        turn.vendor.emit(&user_message(&client)).await;
+        assert_eq!(answered(steered).await, Ok(queued()));
+    }
+    assert_eq!(
+        delivered(&mut turn.observations),
+        (1..=20).collect::<Vec<_>>()
+    );
+    assert_eq!(super::super::steer::latest_booked(), Some(0));
+    turn.vendor.emit(&tool_completed(EXEC)).await;
+    turn.vendor.emit(&terminal("completed")).await;
+    assert!(ended(turn.running).await.outcome.is_ok());
+}
+
+/// via-gaz r1 #5, r2 #5 (observation overflow): the session's observation
+/// channel is full when a steer's two facts are in. Its `steer.delivered`
+/// cannot be admitted within the stall bound, so the turn fails
+/// `overflow` and the steer, which the vendor took, is `NotRecorded` with
+/// the delivery a success would give; no `steer.delivered` goes out.
+#[tokio::test(start_paused = true)]
+async fn steer_delivered_into_a_full_observation_channel_is_not_recorded() {
+    let rig = Rig::new();
+    let mut turn = steering(&rig, Duration::from_secs(600)).await;
+    while turn.observations.try_recv().is_ok() {}
+    let steered = steer(&turn.driver, 1, None);
+    let (line, client) = steer_written(&mut turn.vendor).await;
+    turn.vendor.emit(&steer_reply(&line)).await;
+    // Fill the channel, one observation per delta, unread.
+    let mut n = 0;
+    while turn.observations.capacity() > 0 {
+        let queued = turn.observations.len();
+        turn.vendor.emit_raw(&stream_delta(THREAD, TURN_A, n)).await;
+        n += 1;
+        let by = Instant::now() + Duration::from_secs(1);
+        while turn.observations.len() == queued {
+            assert!(Instant::now() < by, "delta {n} made no observation");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+    turn.vendor.emit(&user_message(&client)).await;
+    // Past the 10 s stall bound (paused time).
+    let answer = tokio::time::timeout(Duration::from_secs(60), steered)
+        .await
+        .expect("the steer is answered")
+        .unwrap();
+    assert_eq!(answer, Err(SteerError::NotRecorded { delivery: queued() }));
+    let end = tokio::time::timeout(Duration::from_secs(60), turn.running.task)
+        .await
+        .expect("the turn ended")
+        .unwrap()
+        .0;
+    match &end.outcome {
+        Err(AdapterError::Route(failure)) => assert!(
+            matches!(failure.cause, RouteError::Overflow { .. }),
+            "{:?}",
+            failure.cause
+        ),
+        other => panic!("not the turn's overflow: {other:?}"),
+    }
+    assert!(delivered(&mut turn.observations).is_empty());
 }

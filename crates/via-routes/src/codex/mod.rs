@@ -19,7 +19,7 @@ mod threads;
 
 pub use connection::{
     Connection, ConnectionEnd, ConnectionFailure, Counts, DECLINE_DEADLINE, FINISH_BY, Fenced,
-    LOSS_EVIDENCE, LaneLease, Purpose, ROUTE_QUANTUM, RequestError, Requested, Reservation,
+    Handed, LOSS_EVIDENCE, LaneLease, Purpose, ROUTE_QUANTUM, RequestError, Requested, Reservation,
     Subscription, TurnWrites, WriteCanceller,
 };
 pub use crash::{CrashOnPanic, RegistryGuard, crash_on_panic, lock};

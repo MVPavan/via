@@ -2866,10 +2866,6 @@ pub(super) const STEER_SHARE: (usize, usize) = (
         - via_routes::codex::THREAD_UNSUBSCRIBE_MAX,
 );
 
-/// The reply of a `turn/steer` naming another turn than the running one
-/// (packet §3: conflicting returned turn IDs are protocol failure).
-const STEER_CONTRADICTED: &str = "the turn/steer reply names another turn";
-
 /// One steer event of the accepted turn's wait (via-gaz, packet §3
 /// Steer). An admitted input naming another vendor turn is
 /// `TurnMismatch`; once a stop order stands (`stopping`) or the turn's
@@ -2909,10 +2905,10 @@ fn serve_steer(
         }
         SteerEvent::Read(index, Read::Written(outcome)) => steering.written(index, outcome.ok()),
         SteerEvent::Read(index, Read::Replied(reply)) => {
-            if steering.replied(index, reply, &accepted.id) {
+            if let Some(detail) = steering.replied(index, reply, &accepted.id) {
                 let cause = DriverFailure::Route(RouteError::Protocol {
                     turn: facts.number,
-                    detail: STEER_CONTRADICTED,
+                    detail,
                 });
                 let loss = LossRecord {
                     losses: Arc::clone(&facts.session.losses),

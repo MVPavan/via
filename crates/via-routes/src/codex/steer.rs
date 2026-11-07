@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::oneshot;
 use via_wire::{SendOutcome, WriteBounds};
 
-use super::{Connection, Purpose, Response, RpcError, TurnWrites, turn_steer};
+use super::{Connection, Handed, Purpose, Response, RpcError, TurnWrites, turn_steer};
 use crate::OutboundMessage;
 use crate::steer::{ControlPermit, SteerProgress, SteerRefused, SteerRequest};
 
@@ -34,6 +34,9 @@ pub struct SteerFlight {
     /// The paired reply; closed when the connection ends first, or the
     /// write was never made.
     pub reply: oneshot::Receiver<Response>,
+    /// Its write as handed to Wire: once the turn's writes are cancelled,
+    /// whether it can never have reached the vendor.
+    pub handed: Handed,
     answer: Option<oneshot::Sender<Result<(), SteerRefused>>>,
     /// The input's share of the control budget, returned with the flight.
     _permit: ControlPermit,
@@ -130,6 +133,7 @@ impl Connection {
             client,
             written: requested.written,
             reply: requested.reply,
+            handed: requested.handed,
             answer: Some(reply),
             _permit: permit,
         })

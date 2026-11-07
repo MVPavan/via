@@ -20,7 +20,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{Notify, oneshot, watch};
@@ -28,7 +28,7 @@ use tokio::time::Instant;
 use via_wire::{
     Admitted, CloseMode, CloseRequest, CommitOutcome, Deadline, OutboundMessage, SendOutcome,
     ServerId, SessionId, TurnNumber, VendorMessage, WireCleanup, WireCloseReport, WireError,
-    WireFailure, WireMessages, WireSender, WriteBounds,
+    WireFailure, WireMessages, WireSender, WriteBounds, WriteState, WriteTicket,
 };
 
 use super::feeder::{Answer, Done, Feeder, Item, PumpEnd, Queue, StartMarker, WriteCancel};
@@ -160,6 +160,38 @@ pub struct Requested {
     /// The paired reply; closed when the connection ends first, or the
     /// write was never made.
     pub reply: oneshot::Receiver<Response>,
+    /// Its write as handed to Wire.
+    pub handed: Handed,
+}
+
+/// A request's write as the feeder handed it to Wire (via-gaz): its Wire
+/// ticket, published under its turn's write token's lock as it is handed.
+/// Read once that token was cancelled, it tells definitely whether any
+/// byte of the write was or can still be written.
+#[derive(Clone, Default)]
+pub struct Handed(Arc<OnceLock<WriteTicket>>);
+
+impl Handed {
+    pub(super) fn publish(&self, ticket: WriteTicket) {
+        // Handed once: a second ticket cannot exist.
+        let _ = self.0.set(ticket);
+    }
+
+    /// Whether no byte of the write was or can be written: never handed
+    /// (its turn's writes cancelled, it never will be), or withdrawn,
+    /// expired or answered unwritten before its first byte. Meaningful
+    /// only once its turn's writes were cancelled.
+    #[must_use]
+    pub fn never_written(&self) -> bool {
+        self.0.get().is_none_or(|ticket| {
+            matches!(
+                ticket.state(),
+                WriteState::Withdrawn
+                    | WriteState::Expired
+                    | WriteState::Done(SendOutcome::NotWritten)
+            )
+        })
+    }
 }
 
 /// How a record's reply is paired.
@@ -668,6 +700,10 @@ impl Connection {
     /// under `bounds`: data with the turn's input (in `writes`), a control
     /// otherwise. The record exists before the first byte, so a fast reply
     /// always pairs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one request's record and hand-off, in order"
+    )]
     pub fn request(
         &self,
         encode: impl FnOnce(ClientId) -> Result<OutboundMessage, EncodeError>,
@@ -763,6 +799,7 @@ impl Connection {
             OutboundMessage::Control(_) | OutboundMessage::Interrupt(_) => Queue::Control,
         };
         let (answer, written) = oneshot::channel();
+        let handed = Handed::default();
         let queued = self.feeder.push(
             queue,
             Item {
@@ -773,13 +810,19 @@ impl Connection {
                 deadline: None,
                 cancel: writes.map(|writes| Arc::clone(&writes.cancel)),
                 start,
+                handed: Some(handed.clone()),
             },
         );
         if !queued {
             // Refused by a closed feeder: no reply can come.
             self.forget(id.get());
         }
-        Ok(Requested { id, written, reply })
+        Ok(Requested {
+            id,
+            written,
+            reply,
+            handed,
+        })
     }
 
     /// Queues one notification (no reply) on the control path.
@@ -802,6 +845,7 @@ impl Connection {
                 deadline: None,
                 cancel: None,
                 start: None,
+                handed: None,
             },
         );
         Ok(written)
@@ -1287,6 +1331,7 @@ impl Connection {
                 deadline: Some(deadline),
                 cancel: None,
                 start: None,
+                handed: None,
             },
         );
         if !queued {
