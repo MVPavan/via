@@ -588,7 +588,8 @@ impl PrivateProtocol for ClaudeLane {
     /// normalizer never takes as content. Before the result, each
     /// `tool_use` and `tool_result` is tracked for steer admission. The
     /// first result answers every steer still waiting; when one lost the
-    /// race, nothing after the result is handed on.
+    /// race, the stop is armed as the result is read and nothing after it
+    /// is handed on.
     async fn admit(
         serving: &mut Serving<'_, Self>,
         message: Message,
@@ -644,6 +645,13 @@ impl PrivateProtocol for ClaudeLane {
             Message::Result(result) => {
                 serving.lane.result = Some(Box::new((*result).clone()));
                 serving.lane.result_read();
+                // Review r3 R3-A: the lost race's stop is armed here, as
+                // the result is read, so no wait for read-ahead room or the
+                // hop delays it: the wait for room ends at this deadline
+                // and the turn takes the late path with its result.
+                if serving.lane.lost {
+                    serving.deadline = Deadline::at(tokio::time::Instant::now());
+                }
                 Ok(Some(ClaudeItem::Message(Message::Result(result))))
             }
             message @ (Message::Init(_)

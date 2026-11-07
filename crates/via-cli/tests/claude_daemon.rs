@@ -3951,6 +3951,84 @@ fn claude_steer_loses_to_result_through_daemon() -> TestResult {
     })
 }
 
+/// Review r3 R3-A: the lost race's stop is armed as the result is read,
+/// not once the result found read-ahead room, so observation backpressure
+/// cannot delay it. The Adapter's delivery is held once the session
+/// channel took the first observation after the steer was written (the
+/// first model message's), so the next message waits on the hop and
+/// Route holds the rest: large lines fill its 4 MiB read-ahead, and the
+/// result, padded to 64 KiB, is read but finds no room. With the steer
+/// unreplayed, the process is stopped at once: the fake would pass its
+/// gate 1.5 s after the result, and 2 s after the result it has not, far
+/// inside the 10 s observation-stall bound. Released, the turn ends with
+/// the process stopped (as observed, `completed` with its own result once
+/// the late path delivered it, which this test does not require); the
+/// steer is `not_delivered` and never `delivered`.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn claude_steer_lost_under_backpressure_stops_at_once_through_daemon() -> TestResult {
+    scenario("claude_steer_lost_under_backpressure", |d, evidence| {
+        const BIG: usize = 5;
+        const PAD: usize = 64 * 1024;
+        let id = sid(Launch::New);
+        // Route holds the large lines only: 32 KiB short of 4 MiB.
+        let big_len = (4 * 1024 * 1024 - PAD / 2) / BIG;
+        let big = emit(&json!({"type": "x", "pad": "o".repeat(big_len - 21)}));
+        let mut steps = vec![
+            prompt(&ask("ONE")),
+            init(id),
+            bash_call(id, "sleep 1"),
+            steer_line(),
+            reply(id, "working"),
+            reply(id, "still working"),
+        ];
+        steps.extend(std::iter::repeat_n(big, BIG));
+        steps.push(gate());
+        // Numbered as `lifetime` numbers them: one delay after the first.
+        let filled = steps.len() + 1;
+        steps.push(emit(
+            &json!({"type": "result", "subtype": "success", "is_error": false,
+            "session_id": id, "stop_reason": "end_turn", "terminal_reason": "completed",
+            "num_turns": 1, "total_cost_usd": 0.01,
+            "usage": {"input_tokens": 10, "output_tokens": 20},
+            "permission_denials": [], "result": "ONE", "pad": "r".repeat(PAD)}),
+        ));
+        steps.push(json!({"delay": {"ms": 1500}}));
+        steps.push(gate());
+        let passed = steps.len() + 1;
+        d.replay(&[lifetime(&argv(Launch::New, false), steps)])?;
+        // The init's identity, the acceptance and the call's progress
+        // come first; the fourth is the first reply's.
+        d.failpoints.arm(ADMITTED, 4, "pause").map_err(infra)?;
+        let daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        await_tools(d, evidence, &session, &["Bash"])?;
+        let lost = steer_async(d, steer_params(&session, &json!({})));
+        d.failpoints
+            .wait_ack(ADMITTED, 4, "pause", daemon.pid(), WAIT)
+            .map_err(infra)?;
+        d.await_progress(&format!("at {filled} launch 1"))?;
+        d.release(1)?;
+        thread::sleep(Duration::from_secs(2));
+        let stopped = !gated(d, 1, passed)?;
+        d.failpoints.release(ADMITTED, 4).map_err(infra)?;
+        let lost = joined(evidence, "steer", lost)?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        check(
+            stopped
+                && not_delivered(&lost)
+                && envelope["exit"]["code"] != 0
+                && d.count(&session, "steer.delivered")? == 0,
+            || {
+                format!(
+                    "stopped {stopped}; steer {lost}; envelope {envelope}; progress {:?}",
+                    d.progress_of(1)
+                )
+            },
+        )
+    })
+}
+
 /// A steer that arrives once the result was read is never written: it is
 /// `not_steerable` while the process still finalizes (its stdin already
 /// ended).

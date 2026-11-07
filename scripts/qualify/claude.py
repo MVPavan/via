@@ -737,16 +737,46 @@ def steer_self_test():
                   commandUuid="u", content=say),
               asst("m2", "end_turn", f"DONE {mark}")]
     plain = [prompt, asst("m1", "end_turn", "essay")]
+    absorbed = rec(type="queue-operation", operation="remove", reason="absorbed_mid_turn",
+                   commandUuid="u", content=say)
+    steered = rec(type="user", message={"role": "user", "content": say})
     scan = steer_scan
     return [
         ({k: scan(merged, mark, f"DONE {mark}")[k] for k in
-          ("absorbed", "marker_records", "vendor_turns", "after_end", "incomplete",
-           "terminal_matches")},
-         {"absorbed": 1, "marker_records": 2, "vendor_turns": 1, "after_end": 0,
-          "incomplete": 0, "terminal_matches": True}),
+          ("absorbed", "absorbed_after_end", "marker_records", "baseline", "vendor_turns",
+           "after_end", "incomplete", "terminal_matches")},
+         {"absorbed": 1, "absorbed_after_end": 0, "marker_records": 2, "baseline": 1,
+          "vendor_turns": 1, "after_end": 0, "incomplete": 0, "terminal_matches": True}),
+        (steer_usable(scan(merged, mark, f"DONE {mark}")), True),
         # Another execution after the turn's end, finished or not.
         (scan([*plain, asst("m9", "tool_use", tool=True)], mark, "essay")["after_end"], 1),
-        (scan([*plain, asst("m1", "end_turn", "essay")], mark, "essay")["after_end"], 0),
+        # R3-C: an identical repeated snapshot of the ending message is no
+        # other execution and adds no text; distinct blocks still join.
+        ({k: scan([*plain, asst("m1", "end_turn", "essay")], mark, "essay")[k]
+          for k in ("after_end", "vendor_turns", "terminal_matches")},
+         {"after_end": 0, "vendor_turns": 1, "terminal_matches": True}),
+        (scan([prompt, asst("m1", None, "ab"), asst("m1", "end_turn", "cd")], mark,
+              "abcd")["terminal_matches"], True),
+        # R3-B: an absorption after the turn's end contradicts a merge into
+        # it; one with no ending message to order it against is unusable.
+        ({k: scan([*plain, absorbed], mark, "essay")[k]
+          for k in ("absorbed", "absorbed_after_end", "terminal_matches")},
+         {"absorbed": 0, "absorbed_after_end": 1, "terminal_matches": True}),
+        (steer_usable(scan([prompt, asst("m1", "tool_use", tool=True), absorbed], mark,
+                           f"DONE {mark}")), False),
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", content=say)], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", commandUuid="u",
+                           content=[say])], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="queue-operation", content=say)], mark)["incomplete"], 1),
+        # N4: s3 observes only from the steer's own record after the
+        # prompt: an empty transcript, or output with no steer record, or a
+        # steer record with no prompt before it, is no boundary.
+        (s3_boundary(scan([], mark)), False),
+        (s3_boundary(scan([*plain, asst("m3", "end_turn", "more")], mark)), False),
+        (s3_boundary(scan([steered, asst("m3", "end_turn", "x")], mark)), False),
+        (s3_boundary(scan([*plain, steered], mark)), True),
         # A queued steer dequeued as a prompt of its own, no output after it.
         ({k: scan([*plain, rec(type="user", message={"role": "user", "content": say})],
                   mark)[k] for k in ("marker_records", "after_marker", "absorbed")},
@@ -2058,26 +2088,34 @@ def steer_scan(lines, marker, final_text=None):
     """Vendor-turn evidence from one session's transcript lines, counts
     only (never text kept):
     - `absorbed`: `queue-operation` records with `operation:"remove"`,
-      `reason:"absorbed_mid_turn"` whose content holds `marker`: Claude
-      merged the steer into the running turn (2.1.319; the record's
-      `commandUuid` is VIA's steer uuid, which the runner never sees);
+      `reason:"absorbed_mid_turn"` whose content holds `marker`, before the
+      first ending message: Claude merged the steer into the running turn
+      (2.1.319; the record's `commandUuid` is VIA's steer uuid, which the
+      runner never sees);
+    - `absorbed_after_end`: such removals after the first ending message,
+      which contradicts a merge into the turn that ended;
     - `marker_records`: records holding `marker` that took the steer: that
       queue removal, a `queued_command` attachment, or a user record (the
       steer dequeued as a prompt of its own);
+    - `baseline`: prompt records (`is_prompt`) before the first marker
+      record, the turn's own input that the steer follows;
     - `vendor_turns`: distinct assistant messages that ended a turn
       (`stop_reason:"end_turn"`);
     - `after_marker`: assistant messages after the first marker record;
     - `after_end`: assistant messages, other than the ending one, after the
       first `end_turn` message: another execution, finished or not;
     - `terminal_matches`: the ending message's text equals `final_text`
-      (None when `final_text` is None);
+      (None when `final_text` is None); a record repeating a snapshot of a
+      message already seen adds no text;
     - `incomplete`: records the scan cannot interpret: an unparsable line,
-      a non-object record, a record without a string type, a user or
-      assistant record without a message object, an assistant message
-      without a string id or a content list. Any makes the evidence
-      incomplete, never a pass."""
-    found = {"absorbed": 0, "marker_records": 0, "incomplete": 0}
-    ended, after_marker, after_end, texts = [], set(), set(), {}
+      a non-object record, a record without a string type, a queue record
+      without a string operation, an `absorbed_mid_turn` removal without a
+      string `commandUuid` and `content`, a user or assistant record
+      without a message object, an assistant message without a string id
+      or a content list. Any makes the evidence incomplete, never a pass."""
+    found = {"absorbed": 0, "absorbed_after_end": 0, "marker_records": 0, "baseline": 0,
+             "incomplete": 0}
+    ended, after_marker, after_end, texts, snapshots = [], set(), set(), {}, set()
     for line in lines:
         try:
             entry = json.loads(line)
@@ -2091,10 +2129,15 @@ def steer_scan(lines, marker, final_text=None):
             continue
         kind = entry["type"]
         if kind == "queue-operation":
-            if (entry.get("operation") == "remove" and entry.get("reason") == "absorbed_mid_turn"
-                    and marker in json.dumps(entry.get("content"))):
-                found["absorbed"] += 1
-                found["marker_records"] += 1
+            if not isinstance(entry.get("operation"), str):
+                found["incomplete"] += 1
+            elif entry["operation"] == "remove" and entry.get("reason") == "absorbed_mid_turn":
+                content = entry.get("content")
+                if not (isinstance(entry.get("commandUuid"), str) and isinstance(content, str)):
+                    found["incomplete"] += 1
+                elif marker in content:
+                    found["absorbed_after_end" if ended else "absorbed"] += 1
+                    found["marker_records"] += 1
             continue
         if kind == "attachment":
             attachment = entry.get("attachment")
@@ -2111,6 +2154,8 @@ def steer_scan(lines, marker, final_text=None):
         if kind == "user":
             if marker in json.dumps(message.get("content")):
                 found["marker_records"] += 1
+            elif not found["marker_records"] and is_prompt(entry):
+                found["baseline"] += 1
             continue
         ident, content = message.get("id"), message.get("content")
         if not isinstance(ident, str) or not isinstance(content, list):
@@ -2122,6 +2167,10 @@ def steer_scan(lines, marker, final_text=None):
             after_end.add(ident)
         if message.get("stop_reason") == "end_turn" and ident not in ended:
             ended.append(ident)
+        snapshot = (ident, json.dumps(content, sort_keys=True))
+        if snapshot in snapshots:
+            continue
+        snapshots.add(snapshot)
         texts.setdefault(ident, []).extend(
             part["text"] for part in content
             if isinstance(part, dict) and part.get("type") == "text"
@@ -2133,11 +2182,24 @@ def steer_scan(lines, marker, final_text=None):
                 terminal is not None and terminal.strip() == final_text.strip())}
 
 
+def steer_usable(found):
+    """Whether a scan is evidence at all: present, every record
+    interpreted and, for a completed turn, its ending message's text the
+    envelope's final text (so an absorption is ordered against it)."""
+    return (found is not None and not found["incomplete"]
+            and found["terminal_matches"] is not False)
+
+
+def s3_boundary(found):
+    """s3's observation boundary: the steer's own record, after the turn's
+    prompt. Without it, no assistant output after the steer proves
+    nothing (an empty transcript has none)."""
+    return found["marker_records"] >= 1 and found["baseline"] >= 1
+
+
 def steer_evidence(run, case, label, envelope, marker):
     """`steer_scan` of the envelope's session, recorded as evidence, or
-    None (with a not_observable check) when it is missing or incomplete:
-    a record the scan cannot interpret, or, for a completed turn, an
-    ending message whose text is not the envelope's final text."""
+    None (with a not_observable check) when it is not `steer_usable`."""
     path = vendor_transcript(run, envelope["vendor_session_id"])
     final = envelope["final_text"] if envelope["state"] == "completed" else None
     found = None
@@ -2145,7 +2207,7 @@ def steer_evidence(run, case, label, envelope, marker):
         with open(path) as file:
             found = steer_scan(file, marker, final)
     write_json(case.dir / f"{label}-transcript.json", found)
-    if found is None or found["incomplete"] or found["terminal_matches"] is False:
+    if not steer_usable(found):
         case.not_observable(f"{label}: vendor transcript", f"missing or incomplete: {found}")
         return None
     return found
@@ -2230,7 +2292,8 @@ def case_steer(run, case):
     that `still_queued` lists at most the unreplayed steer (the runner sees
     no raw vendor output); the steer is `not_delivered`; no assistant
     output follows the steer in the transcript (no turn of its own did
-    work)."""
+    work), observed only from the steer's own record after the turn's
+    prompt (else not_observable)."""
     ws = case.dir / "ws"
     ws.mkdir()
     tag = "via-qualify-" + secrets.token_hex(4)
@@ -2265,7 +2328,8 @@ def case_steer(run, case):
     found = steer_evidence(run, case, "s1", envelope, marker)
     if found is not None:
         case.check("s1: Claude absorbed the steer mid-turn (queue removal "
-                   "`absorbed_mid_turn` holding the marker)", found["absorbed"] == 1, found)
+                   "`absorbed_mid_turn` holding the marker, before the turn's end)",
+                   found["absorbed"] == 1 and found["absorbed_after_end"] == 0, found)
         case.check("s1: one vendor turn, no execution after it",
                    found["vendor_turns"] == 1 and found["after_end"] == 0, found)
     # s2: no tool running.
@@ -2334,10 +2398,13 @@ def case_steer(run, case):
     types, delivered, _ = steer_events(run, case, "s3-events", receipt["turn"])
     case.check("s3: no steer.delivered", not delivered, types)
     found = steer_evidence(run, case, "s3", envelope, marker)
-    if found is not None:
+    if found is not None and not s3_boundary(found):
+        case.not_observable("s3: no assistant output after the steer",
+                            f"no steer record after the prompt in the transcript: {found}")
+    elif found is not None:
         case.check("s3: no assistant output after the steer (a turn of its own for it, "
                    "if begun, produced nothing)", found["after_marker"] == 0
-                   and found["absorbed"] == 0, found)
+                   and found["absorbed"] == 0 and found["absorbed_after_end"] == 0, found)
     run.snapshot(case, "after", tags=(tag,))
 
 
