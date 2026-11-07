@@ -1995,8 +1995,9 @@ def launches_gone(case, name, sampler):
 def steer_transcript(path, marker):
     """Vendor-turn evidence for one session's transcript: `vendor_turns`,
     the distinct assistant messages that ended a turn (stop_reason
-    `end_turn`); `marker_records`, the user records holding `marker` (a
-    steer Claude took, merged or as a turn of its own); and
+    `end_turn`); `marker_records`, the records holding `marker` (a steer
+    Claude took: a `queued_command` attachment when merged mid-turn, a user
+    record otherwise); and
     `after_marker`, the assistant messages recorded after the first of
     them (a turn of its own for the steer, or the merged turn going on).
     Only those counts are kept, never text. An unparsable line is counted
@@ -2010,6 +2011,15 @@ def steer_transcript(path, marker):
                 unparsable += 1
                 continue
             if not isinstance(entry, dict) or entry.get("isSidechain"):
+                continue
+            # 2.1.319 records input it merged mid-turn as a `queued_command`
+            # attachment, not as a user record.
+            attachment = entry.get("attachment")
+            if (entry.get("type") == "attachment" and isinstance(attachment, dict)
+                    and attachment.get("type") == "queued_command"
+                    and marker in json.dumps(attachment.get("prompt"))):
+                markers += 1
+                seen = True
                 continue
             message = entry.get("message")
             if not isinstance(message, dict):
