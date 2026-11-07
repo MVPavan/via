@@ -777,6 +777,10 @@ def steer_self_test():
         (s3_boundary(scan([*plain, asst("m3", "end_turn", "more")], mark)), False),
         (s3_boundary(scan([steered, asst("m3", "end_turn", "x")], mark)), False),
         (s3_boundary(scan([*plain, steered], mark)), True),
+        # A malformed prompt is no baseline: the evidence is incomplete.
+        ({k: scan([rec(type="user", message={}), steered], mark)[k]
+          for k in ("baseline", "incomplete")},
+         {"baseline": 0, "incomplete": 1}),
         # A queued steer dequeued as a prompt of its own, no output after it.
         ({k: scan([*plain, rec(type="user", message={"role": "user", "content": say})],
                   mark)[k] for k in ("marker_records", "after_marker", "absorbed")},
@@ -2097,8 +2101,9 @@ def steer_scan(lines, marker, final_text=None):
     - `marker_records`: records holding `marker` that took the steer: that
       queue removal, a `queued_command` attachment, or a user record (the
       steer dequeued as a prompt of its own);
-    - `baseline`: prompt records (`is_prompt`) before the first marker
-      record, the turn's own input that the steer follows;
+    - `baseline`: valid prompt records (`is_prompt`, no `prompt_problem`)
+      before the first marker record, the turn's own input that the steer
+      follows; a malformed one counts as `incomplete`;
     - `vendor_turns`: distinct assistant messages that ended a turn
       (`stop_reason:"end_turn"`);
     - `after_marker`: assistant messages after the first marker record;
@@ -2155,7 +2160,7 @@ def steer_scan(lines, marker, final_text=None):
             if marker in json.dumps(message.get("content")):
                 found["marker_records"] += 1
             elif not found["marker_records"] and is_prompt(entry):
-                found["baseline"] += 1
+                found["incomplete" if prompt_problem(entry) else "baseline"] += 1
             continue
         ident, content = message.get("id"), message.get("content")
         if not isinstance(ident, str) or not isinstance(content, list):
