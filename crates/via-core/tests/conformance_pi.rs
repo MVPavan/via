@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 
 use conformance_drive::Pure;
 use conformance_expect::Outcome;
-use conformance_run::Knobs;
+use conformance_run::{Abandon, Knobs};
 use serde_json::{Value, json};
 
 /// The bead whose adapter makes these cases pass.
@@ -4796,11 +4796,11 @@ fn pi_steer_lifecycle() {
         }
         let mut stalled = turn(TOOL_PROMPT, wanted);
         stalled["deadlines"] = json!({"wall_ms": 60_000, "idle_ms": 60_000});
-        stalled["steer"] = json!([steer_attempt(
-            &format!("progress:at {gate} launch 1"),
-            "HELD",
-            result
-        )]);
+        // Core holds, so the steer goes in once Route read every message
+        // before the gate: Route is then steerable, however loaded.
+        let mut held = steer_attempt(&format!("progress:at {gate} launch 1"), "HELD", result);
+        held["decoded"] = json!(emitted_before(&replay, gate));
+        stalled["steer"] = json!([held]);
         stalled["gates"] = json!([{"step": gate, "expect": {"terminal": null}}]);
         let mut expect = case(name, 1, vec![stalled]);
         expect["sessions"]["main"]["health"] =
@@ -4811,6 +4811,20 @@ fn pi_steer_lifecycle() {
         };
         check_built(name, &replay, &expect, knobs).unwrap();
     }
+}
+
+/// The run's messages `replay`'s steps before step `step` (from 1) emit:
+/// what Route's decode watermark reaches once it read them, which does
+/// not count the handshake's replies.
+fn emitted_before(replay: &Value, step: usize) -> usize {
+    let emits = |steps: &[Value]| {
+        steps
+            .iter()
+            .filter(|step| step.get("emit").is_some())
+            .count()
+    };
+    let steps = replay["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    emits(&steps[..step - 1]) - emits(&handshake(&State::default()))
 }
 
 /// Where a stalled run's injection of the queued steer falls.
@@ -4824,10 +4838,79 @@ enum Injection {
     WhenFull,
 }
 
-/// `pi_steer_resumed` (review r1 #7): a resumed session's next turn runs
-/// on a new Pi process, and its steer is that turn's: one naming the
-/// first turn's vendor turn is `turn_mismatch`, nothing written, and one
-/// naming its own is written under the turn's request ID and delivered.
+/// `pi_steer_dropped_turn` (review r2 #1, #7; C2 §2: `run_turn`'s drop
+/// withdraws an unstarted steer write at once). The fake reads nothing
+/// after the prompt on a one-page pipe; a dialog's cancellation fills the
+/// page but for 18 bytes, the steer, written during the tool, waits
+/// before its first byte, and a second dialog's cancellation queues
+/// behind it, holding Route. `run_turn` is dropped there and the fake
+/// reads on at once: it reads the two cancellations, then the stall's
+/// abort, never the steer. The steer's caller learns nothing was written
+/// (`no_active_turn`).
+#[test]
+fn pi_steer_dropped_turn() {
+    let (dialog, declined) = wide_dialog(670);
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt(TOOL_PROMPT));
+    steps.extend(echo(TOOL_PROMPT));
+    steps.push(dialog.clone());
+    steps.extend(tool_call(&canonical_usage()));
+    // Room for the steer's attempt at the tool's start, before Route waits.
+    steps.push(json!({"delay": {"ms": 500}}));
+    steps.push(dialog);
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    let gate = steps.len();
+    steps.push(json!({"resume_input": {}}));
+    steps.push(declined.clone());
+    steps.push(declined);
+    steps.push(expect_id(json!({"type": "abort"}), "ab"));
+    // The stall's force close.
+    steps.push(json!({"await_signal": {"signal": "SIGTERM"}}));
+    let term = steps.len();
+    let mut replay = single(
+        "synthetic (via-1ca, review r2 #1): run_turn dropped while a steer waits",
+        argv(Argv::default()),
+        steps,
+    );
+    replay["stdin"] = json!({"pipe_bytes": PAGE, "pause_after_line": 4});
+    let mut wanted = completed(1, "");
+    for field in [
+        "terminal",
+        "usage",
+        "final_text",
+        "cleanup",
+        "error",
+        "exit",
+    ] {
+        wanted[field] = Value::Null;
+    }
+    // The dropped turn's process is still being closed.
+    unset(&mut wanted, "group_absent");
+    wanted["observations_exclude"] = json!(["final_text", "steer.delivered"]);
+    let mut turn = turn(TOOL_PROMPT, wanted);
+    turn["steer"] = json!([steer_attempt("tool_started", "DROPPED", "no_active_turn")]);
+    let mut expect = case("pi_steer_dropped_turn", 1, vec![turn]);
+    expect["sessions"]["main"]["health"] =
+        json!({"state": "failed", "first_cause": "turn_abandoned"});
+    let leak = |line: String| -> &'static str { Box::leak(line.into_boxed_str()) };
+    let knobs = Knobs {
+        abandon_at: Some(Box::leak(Box::new(Abandon {
+            at: leak(format!("at {gate} launch 1")),
+            until: leak(format!("at {term} launch 1")),
+            // Lines 5 to 7 are the two cancellations and the abort.
+            never: "read 8 launch 1",
+        }))),
+        ..Knobs::default()
+    };
+    check_built("pi_steer_dropped_turn", &replay, &expect, knobs).unwrap();
+}
+
+/// `pi_steer_resumed` (review r1 #7, r2 #7): a resumed session's next turn
+/// runs on a new Pi process, and its steer is that turn's. A steer
+/// selected for the first turn that reaches the driver while the second
+/// runs (a queued successor) is `turn_mismatch`, and so is one naming the
+/// first turn's vendor turn: nothing of either is written. One naming its
+/// own is written under the turn's request ID and delivered.
 #[test]
 fn pi_steer_resumed() {
     let first = lifetime(
@@ -4839,7 +4922,7 @@ fn pi_steer_resumed() {
     steps.extend(echo(TOOL_PROMPT));
     steps.extend(tool_call(&canonical_usage()));
     let mut steer = expect_steer("NEXT", "s1");
-    steer["expect"]["line"]["id"] = json!("via-2-steer-2");
+    steer["expect"]["line"]["id"] = json!("via-2-steer-3");
     steps.push(steer);
     steps.extend(queued("NEXT", "s1"));
     steps.extend(tool_end(false));
@@ -4856,12 +4939,16 @@ fn pi_steer_resumed() {
         "synthetic (via-1ca, review r1 #7): a steer in a resumed session's turn",
         vec![first, second],
     );
+    // Selected for turn 1, it reaches the driver while turn 2 runs (the
+    // queued successor, C2 `SteerInput.turn`): refused, never written.
+    let mut old = steer_attempt("tool_started", "OLD", "turn_mismatch");
+    old["turn"] = json!(1);
     let mut stale = steer_attempt("tool_started", "STALE", "turn_mismatch");
     stale["expected_vendor_turn"] = json!("via-1-prompt");
     let mut own = steer_attempt("tool_started", "NEXT", STEER_SEMANTICS);
     own["expected_vendor_turn"] = json!("via-2-prompt");
     let mut resumed = turn(TOOL_PROMPT, completed_steered_in(2, "ok", 2, 1));
-    resumed["steer"] = json!([stale, own]);
+    resumed["steer"] = json!([old, stale, own]);
     let expect = case(
         "pi_steer_resumed",
         2,

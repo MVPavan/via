@@ -13,11 +13,13 @@
 //!
 //! A steer's write not yet started when the turn settles, aborts, fails or
 //! is dropped is withdrawn, so no byte of it reaches Pi (C2 §2); a started
-//! line is finished whole. An injection read after the abort was queued is
+//! line is finished whole. The turn's `run_turn` owns the [`SteerFence`]:
+//! dropped, it withdraws the write at once, under the lock the route
+//! registers the write with, before Route's own task runs again. An injection read after the abort was queued is
 //! not delivery unless Pi wrote it before: Wire's count of the messages it
 //! had read then ([`via_wire::WireSender::received`]) is the cut.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::{mpsc, oneshot};
 use via_wire::{PendingWrite, WireError, WireSender, WriteState, WriteTicket};
@@ -72,6 +74,77 @@ struct Write {
     sender: WireSender,
 }
 
+/// The turn's steer fence (C2 §2: an unstarted write never outlives its
+/// turn, `run_turn`'s drop included). Route registers each steer write
+/// with it; [`SteerFenceOwner`], held by the turn's `run_turn`, closes it
+/// when dropped, withdrawing the registered write unless its first byte
+/// was written, synchronously and whatever Route's task is doing. A write
+/// registered once the fence closed is withdrawn by Route before it is
+/// ever queued. Opened by [`steer_fence`].
+#[derive(Clone, Default)]
+pub struct SteerFence(Arc<Mutex<Fenced>>);
+
+#[derive(Default)]
+struct Fenced {
+    closed: bool,
+    /// The last steer write registered, with its request's progress;
+    /// withdrawing one already answered leaves it as it is.
+    write: Option<(WireSender, WriteTicket, Arc<SteerProgress>)>,
+}
+
+/// The `run_turn` side of a [`SteerFence`]: dropped, it closes the fence.
+pub struct SteerFenceOwner(SteerFence);
+
+impl Drop for SteerFenceOwner {
+    fn drop(&mut self) {
+        let write = {
+            let mut fenced = self.0.lock();
+            fenced.closed = true;
+            fenced.write.take()
+        };
+        // Withdrawal is decided under Wire's queue lock: once it returns
+        // `Withdrawn`, the writer never starts the write, and its caller,
+        // answered when the turn's steer callers are, learns nothing was
+        // written (`no_active_turn`).
+        if let Some((sender, ticket, progress)) = write
+            && sender.withdraw(ticket) == WriteState::Withdrawn
+        {
+            progress.mark_unwritten();
+        }
+    }
+}
+
+/// A turn's steer fence: the owner for its `run_turn`, and Route's end.
+#[must_use]
+pub fn steer_fence() -> (SteerFenceOwner, SteerFence) {
+    let fence = SteerFence::default();
+    (SteerFenceOwner(fence.clone()), fence)
+}
+
+impl SteerFence {
+    /// Never held across an await; a poisoned fence is still consistent.
+    fn lock(&self) -> MutexGuard<'_, Fenced> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Registers the write of `ticket` on `sender` for the request of
+    /// `progress`; false once the fence closed, when the caller withdraws
+    /// it.
+    fn hold(
+        &self,
+        sender: &WireSender,
+        ticket: &WriteTicket,
+        progress: &Arc<SteerProgress>,
+    ) -> bool {
+        let mut fenced = self.lock();
+        if fenced.closed {
+            return false;
+        }
+        fenced.write = Some((sender.clone(), ticket.clone(), Arc::clone(progress)));
+        true
+    }
+}
+
 /// An event of the steer lane.
 pub(crate) enum SteerEvent {
     /// A steer request, or `None` once the driver's lane closed.
@@ -86,12 +159,29 @@ pub(crate) enum SteerEvent {
 /// driver tells one Pi may have from one never written (C2 `SteerError`).
 pub(crate) struct Steering {
     requests: Option<mpsc::Receiver<SteerRequest>>,
+    /// The turn's fence, which `run_turn` closes when it ends.
+    fence: SteerFence,
     flight: Option<Flight>,
     /// The vendor messages Route decoded this turn, in Wire's order.
     seen: u64,
     /// The abort's cut: Wire's count when VIA queued the abort. A message
     /// past it may follow Pi's taking the abort.
     cut: Option<u64>,
+}
+
+/// The open steer's answer once its write answered `outcome`, `injected`
+/// if Pi already injected it; `None` while it waits for its injection
+/// ([`Steering::written`]).
+fn write_answer(
+    outcome: &Result<SendOutcome, WireError>,
+    injected: bool,
+) -> Option<Result<(), SteerRefused>> {
+    match outcome {
+        Ok(SendOutcome::Written) if injected => Some(Ok(())),
+        Ok(SendOutcome::Written) => None,
+        Ok(SendOutcome::NotWritten) => Some(Err(SteerRefused::NotActive)),
+        Ok(SendOutcome::Indeterminate) | Err(_) => Some(Err(SteerRefused::NotWritten)),
+    }
 }
 
 /// Why a steer request is refused before anything is written: `NotActive`
@@ -120,10 +210,11 @@ pub(crate) fn refusal(
 }
 
 impl Steering {
-    /// The lane over the driver's `requests`.
-    pub(crate) fn new(requests: mpsc::Receiver<SteerRequest>) -> Self {
+    /// The lane over the driver's `requests`, fenced by `fence`.
+    pub(crate) fn new(requests: mpsc::Receiver<SteerRequest>, fence: SteerFence) -> Self {
         Self {
             requests: Some(requests),
+            fence,
             flight: None,
             seen: 0,
             cut: None,
@@ -165,8 +256,10 @@ impl Steering {
         format!("via-{}-steer-{token}", turn.get())
     }
 
-    /// `request`, admitted, whose write `pending` on `sender` started
-    /// under `id`.
+    /// `request`, admitted, whose write `pending` on `sender` was made
+    /// under `id` and is not yet polled, so not yet queued. Registered
+    /// with the fence; once the fence closed, it is withdrawn at once
+    /// (`NotActive`), never queued.
     pub(crate) fn sent(
         &mut self,
         request: SteerRequest,
@@ -174,6 +267,7 @@ impl Steering {
         (pending, sender): (PendingWrite, WireSender),
     ) {
         let ticket = pending.ticket();
+        let held = self.fence.hold(&sender, &ticket, &request.progress);
         self.open(
             request,
             id,
@@ -183,6 +277,9 @@ impl Steering {
                 sender,
             }),
         );
+        if !held {
+            self.withdraw();
+        }
     }
 
     fn open(&mut self, request: SteerRequest, id: String, write: Option<Write>) {
@@ -259,31 +356,23 @@ impl Steering {
     }
 
     /// The open steer's write answered. Nothing written is a definite
-    /// outcome: withdrawn or past its first byte's deadline, the turn
-    /// takes no more input (`NotActive`); refused by Wire's control budget,
-    /// `OverCapacity`. A write that may have reached Pi in part is
-    /// undelivered; one written whole waits for its injection, or is
-    /// delivered now if Pi already injected it.
+    /// outcome, and the turn is ending: the write was withdrawn, its first
+    /// byte's deadline passed, or the writer closed, stopped or refused
+    /// its queue at its end (`NotActive`). Wire's control budget never
+    /// refuses it: Route keeps one steer of at most [`STEER_LINE_MAX`]
+    /// outstanding beside at most one dialog cancellation, which together
+    /// fit the budget (packet §2.3), so capacity is refused only before
+    /// the write, at admission or by size (`OverCapacity`). A write that
+    /// may have reached Pi in part is undelivered; one written whole waits
+    /// for its injection, or is delivered now if Pi already injected it.
     pub(crate) fn written(&mut self, outcome: &Result<SendOutcome, WireError>) {
         let Some(flight) = self.flight.as_mut() else {
             return;
         };
-        let Some(write) = flight.write.take() else {
+        if flight.write.take().is_none() {
             return;
-        };
-        let answer = match outcome {
-            Ok(SendOutcome::Written) if flight.injected => Some(Ok(())),
-            Ok(SendOutcome::Written) => None,
-            Ok(SendOutcome::NotWritten) => Some(Err(match write.ticket.state() {
-                WriteState::Withdrawn | WriteState::Expired => SteerRefused::NotActive,
-                WriteState::Queued
-                | WriteState::Claimed
-                | WriteState::Started
-                | WriteState::Done(_) => SteerRefused::OverCapacity,
-            })),
-            Ok(SendOutcome::Indeterminate) | Err(_) => Some(Err(SteerRefused::NotWritten)),
-        };
-        if let Some(answer) = answer {
+        }
+        if let Some(answer) = write_answer(outcome, flight.injected) {
             self.resolve(answer);
         }
     }
@@ -393,7 +482,11 @@ mod tests {
         let (sender, mut receiver) = steer_lane(str::len);
         let answer = sender.send(text.to_owned(), None, token).unwrap();
         let request = receiver.try_recv().unwrap();
-        (request, answer, Steering::new(receiver))
+        (
+            request,
+            answer,
+            Steering::new(receiver, SteerFence::default()),
+        )
     }
 
     fn texts(texts: &[&str]) -> Vec<String> {
@@ -521,6 +614,41 @@ mod tests {
         lane.settled();
         assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotWritten)));
         assert!(!lane.has_event() || lane.flight.is_none());
+    }
+
+    /// Review r2 #4: a write Wire answered with nothing written means the
+    /// turn is ending (withdrawn, expired, or the writer closed or stopped):
+    /// `no_active_turn`, never capacity. Capacity is refused before any
+    /// write: by the lane's admission, or by size.
+    #[test]
+    fn nothing_written_is_the_turn_ending_and_capacity_is_refused_first() {
+        for injected in [false, true] {
+            assert_eq!(
+                write_answer(&Ok(SendOutcome::NotWritten), injected),
+                Some(Err(SteerRefused::NotActive))
+            );
+            assert_eq!(
+                write_answer(&Ok(SendOutcome::Indeterminate), injected),
+                Some(Err(SteerRefused::NotWritten))
+            );
+        }
+        assert_eq!(write_answer(&Ok(SendOutcome::Written), false), None);
+        assert_eq!(write_answer(&Ok(SendOutcome::Written), true), Some(Ok(())));
+        let long = "x".repeat(STEER_LINE_MAX);
+        assert_eq!(
+            refusal(true, None, "via-1-prompt", &long),
+            Some(SteerRefused::OverCapacity)
+        );
+        let (sender, _receiver) = crate::steer::steer_lane(str::len);
+        let commands = u64::try_from(crate::steer::CONTROL_COMMANDS).unwrap();
+        let answers: Vec<_> = (0..commands)
+            .map(|token| sender.send("x".to_owned(), None, token).unwrap())
+            .collect();
+        assert_eq!(
+            sender.send("x".to_owned(), None, 99).err(),
+            Some(SteerRefused::OverCapacity)
+        );
+        drop(answers);
     }
 
     /// C2 `SteerInput`: a request is refused unless the run is on and

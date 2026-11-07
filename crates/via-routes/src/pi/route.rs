@@ -20,7 +20,7 @@ use super::messages::{
     AssistantEnd, DecodeError, MessageEnd, Record, Response, UiRequest, command, commands_data,
     decode, models_data, prompt_start, state_data, steer, ui_cancel,
 };
-use super::steer::{SteerEvent, Steering, refusal};
+use super::steer::{SteerEvent, SteerFence, Steering, refusal};
 use crate::private::{
     self, AfterTerminal, Answer, Closed, Failed, Hop, Interrupt, Next, PrivateProtocol, Serving,
     protocol, transport, wire_cause,
@@ -230,7 +230,7 @@ impl PiRoute {
         ),
         input: (
             PiExpect,
-            mpsc::Receiver<SteerRequest>,
+            (mpsc::Receiver<SteerRequest>, SteerFence),
             oneshot::Sender<PiTurn>,
         ),
     ) -> Retirement {
@@ -679,7 +679,7 @@ async fn read_replies(
 impl PrivateProtocol for PiLane {
     type Input = (
         PiExpect,
-        mpsc::Receiver<SteerRequest>,
+        (mpsc::Receiver<SteerRequest>, SteerFence),
         oneshot::Sender<PiTurn>,
     );
     type Start = PiStart;
@@ -694,7 +694,7 @@ impl PrivateProtocol for PiLane {
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a record";
 
-    fn open((expect, requests, end): Self::Input) -> Self {
+    fn open((expect, (requests, fence), end): Self::Input) -> Self {
         Self {
             end,
             expect,
@@ -707,7 +707,7 @@ impl PrivateProtocol for PiLane {
             assistant: None,
             abort_answered: None,
             held: 0,
-            steering: Steering::new(requests),
+            steering: Steering::new(requests, fence),
         }
     }
 
@@ -1110,7 +1110,7 @@ mod tests {
                 thinking: None,
                 tools: vec!["read".to_owned()],
             },
-            requests,
+            (requests, SteerFence::default()),
             end,
         ))
     }

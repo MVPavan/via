@@ -15,6 +15,8 @@ pub use messages::{
     AssistantEnd, DecodeError, MessageEnd, Record, Response, Role, SHORT_MAX, Section, StateData,
     SystemPatch, UI_METHOD_PREFIX, UiRequest, Usage, decode, steer_line_len,
 };
+pub use steer::{SteerFence, SteerFenceOwner, steer_fence};
+
 pub use route::{
     AbortFacts, HandshakeFacts, PiExpect, PiItem, PiRoute, PiRouteResult, PiStart, PiTurn,
     is_marker,

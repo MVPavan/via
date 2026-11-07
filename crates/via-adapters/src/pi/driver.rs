@@ -348,7 +348,7 @@ async fn launched(
         signals: (wall, force.clone(), stop.clone()),
         close: opened.close_rx.clone(),
         cancel: driver.cancel.clone(),
-        input: (expect, opened.steer_rx, end),
+        input: (expect, (opened.steer_rx, opened.fence), end),
         reservation,
         state: Arc::clone(&driver.state),
         health: Arc::clone(&driver.health),
@@ -410,12 +410,19 @@ async fn launched(
 struct Opened {
     /// The steer lane Route serves (packet §2.3).
     steer_rx: mpsc::Receiver<SteerRequest>,
+    /// Route's end of the turn's steer fence.
+    fence: via_routes::pi::SteerFence,
     /// The driver's close order.
     close_rx: CloseWatch,
     /// The process's retirement, as the task reports it.
     done: watch::Sender<Retiring>,
     /// The steer callers waiting for their report's emission.
     steers: Arc<SteerEmissions>,
+    /// Held for the turn's life: dropped by any path, `run_turn`'s drop
+    /// included, it withdraws a steer write not yet started, at once
+    /// (C2 §2; packet §2.3). Declared before `_steer_turn`, so it drops
+    /// first: the withdrawn steer's caller learns nothing was written.
+    _fence: via_routes::pi::SteerFenceOwner,
     /// Held for the turn's life: dropped by any path, it answers every
     /// steer still waiting on the turn (critical r2 #1).
     _steer_turn: SteerTurn,
@@ -431,6 +438,7 @@ fn open_active(driver: &SessionDriver, turn: crate::TurnNumber) -> Opened {
     let active = Active::new(turn, steer, close);
     let steers = Arc::clone(&active.emissions);
     let steer_turn = SteerTurn(Arc::clone(&steers));
+    let (fence_owner, fence) = via_routes::pi::steer_fence();
     let mut state = driver.state();
     state.active = Some(active);
     state.retiring = Some(retiring);
@@ -439,6 +447,8 @@ fn open_active(driver: &SessionDriver, turn: crate::TurnNumber) -> Opened {
         close_rx,
         done,
         steers,
+        fence,
+        _fence: fence_owner,
         _steer_turn: steer_turn,
     }
 }
@@ -1078,7 +1088,7 @@ struct TurnTask {
     cancel: CancellationToken,
     input: (
         PiExpect,
-        mpsc::Receiver<SteerRequest>,
+        (mpsc::Receiver<SteerRequest>, via_routes::pi::SteerFence),
         oneshot::Sender<PiTurn>,
     ),
     reservation: Reservation,

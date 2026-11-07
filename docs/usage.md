@@ -392,10 +392,13 @@ text returns the stored outcome and sends nothing.
   steer waits until the first was taken. Pi would expand steer text that
   starts with `/skill:` into a skill's instructions. VIA refuses such a
   steer with `not_steerable` and sends nothing, so start the text with
-  something else. A steer whose JSON line would pass 59,328 bytes (about
-  58 KiB of plain text) is `control_lane_full`, and nothing is sent. A
-  steer Pi refuses is `not_steerable`. After a cancel, a steer Pi had
-  queued may stay in the session's history.
+  something else. Text with spaces before `/skill:` is also refused. A
+  steer whose JSON line would pass 59,328 bytes (about 58 KiB of plain
+  text) is `control_lane_full`, and nothing is sent. A steer Pi refuses
+  is `not_steerable`. After a cancel, a steer Pi had
+  queued may stay in the session's history. A steer that Pi took just
+  before a cancel or stall, but that VIA had not yet read back, is
+  `not_delivered`.
 - Claude, Codex, OpenCode: unsupported in this release; it returns
   `unsupported_verb` (exit 2).
 

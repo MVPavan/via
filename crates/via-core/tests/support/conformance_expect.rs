@@ -41,9 +41,12 @@
 //!   absent), `tool_grace_ms`, `stop` (`{kind, after}`; kind `wall` sends
 //!   no order: the turn's own `deadlines.wall_ms` stops it, and `after`
 //!   must be seen before it), `steer`
-//!   (`[{after, text, expected_vendor_turn?, overlap?, result}]`: `after`
-//!   may be `progress:<line>` of the fake's progress log; `overlap` makes
-//!   the attempt without waiting for the previous one's answer), `gates`
+//!   (`[{after, text, expected_vendor_turn?, overlap?, turn?, result}]`:
+//!   `after` may be `progress:<line>` of the fake's progress log;
+//!   `overlap` makes the attempt without waiting for the previous one's
+//!   answer; `turn` selects it for that turn number, not the running
+//!   one; `decoded` makes it wait until Route read that many messages),
+//!   `gates`
 //!   (below) and
 //!   `expect`.
 //!
@@ -459,7 +462,15 @@ const STOP_KIND: &[&str] = &["interrupt", "wall", "close"];
 const EVENTS: &[&str] = &["accepted", "tool_started", "handshake"];
 /// A steer attempt's events: a turn event, or a fake's progress line.
 const STEER_EVENTS: &[&str] = &["accepted", "tool_started", "handshake", "progress:"];
-const STEER: &[&str] = &["after", "text", "expected_vendor_turn", "overlap", "result"];
+const STEER: &[&str] = &[
+    "after",
+    "text",
+    "expected_vendor_turn",
+    "overlap",
+    "turn",
+    "decoded",
+    "result",
+];
 const GATE: &[&str] = &["step", "lifetime", "advance_ms", "expect"];
 const UNASSERTED: &[&str] = &["field", "why"];
 const TERMINAL: &[&str] = &[
@@ -946,6 +957,8 @@ fn validate_steer(attempt: &Value, at: &str) -> Result<(), String> {
     required(attempt, "text", Ty::Str, false, at)?;
     typed(attempt, "expected_vendor_turn", Ty::Str, true, at)?;
     typed(attempt, "overlap", Ty::Bool, false, at)?;
+    typed(attempt, "turn", Ty::Positive, false, at)?;
+    typed(attempt, "decoded", Ty::Positive, false, at)?;
     required(attempt, "result", Ty::Str, false, at)
 }
 
