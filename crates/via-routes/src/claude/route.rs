@@ -176,15 +176,51 @@ pub(crate) struct ClaudeLane {
     /// have started a turn of its own for it, so the process stops at once
     /// (packet §5).
     lost: bool,
-    /// The tool calls of this turn whose result VIA has not read yet: a
-    /// steer is taken only while one is open (packet §5). At most
-    /// [`OPEN_TOOLS_MAX`]; a call past it is not tracked, which can only
-    /// refuse a steer.
-    open_tools: HashSet<String>,
+    /// This turn's tool calls for steer admission (packet §5).
+    tools: ToolCalls,
 }
 
-/// The most open tool calls a turn tracks for steer admission.
-const OPEN_TOOLS_MAX: usize = 256;
+/// The most tool calls a turn tracks for steer admission, open and
+/// completed together; IDs are short fields (decode bound), so this bounds
+/// the memory too.
+const TOOL_CALLS_MAX: usize = 1024;
+
+/// A turn's tool calls as the normalizer counts them: a `tool_use` opens a
+/// call once, its `tool_result` completes it, and a repeated `tool_use`
+/// of an open or completed call opens nothing (critical r1 #4). A steer is
+/// taken only while one is open and the record is complete.
+#[derive(Default)]
+struct ToolCalls {
+    open: HashSet<String>,
+    completed: HashSet<String>,
+    /// A call past [`TOOL_CALLS_MAX`] went untracked: admission is refused
+    /// for the rest of the turn.
+    incomplete: bool,
+}
+
+impl ToolCalls {
+    fn started(&mut self, id: &str) {
+        if self.open.contains(id) || self.completed.contains(id) {
+            return;
+        }
+        if self.open.len() + self.completed.len() >= TOOL_CALLS_MAX {
+            self.incomplete = true;
+            return;
+        }
+        self.open.insert(id.to_owned());
+    }
+
+    fn ended(&mut self, id: &str) {
+        if let Some(id) = self.open.take(id) {
+            self.completed.insert(id);
+        }
+    }
+
+    /// Whether a tool call is known to be running.
+    fn running(&self) -> bool {
+        !self.incomplete && !self.open.is_empty()
+    }
+}
 
 /// A steer Route started writing, until it is answered.
 struct Steer {
@@ -279,28 +315,30 @@ impl ClaudeLane {
         }
     }
 
-    /// Packet §5: a `tool_use` opens a call, its `tool_result` closes it.
+    /// Packet §5: a `tool_use` opens a call, its `tool_result` completes
+    /// it. What the normalizer never counts is skipped: a synthetic
+    /// assistant message and a replayed user line.
     fn track_tools(&mut self, message: &Message) {
         match message {
-            Message::Assistant(assistant) => {
+            Message::Assistant(assistant) if !assistant.synthetic => {
                 for block in &assistant.content {
-                    if let Block::ToolUse { id, .. } = block
-                        && self.open_tools.len() < OPEN_TOOLS_MAX
-                    {
-                        self.open_tools.insert(id.clone());
+                    if let Block::ToolUse { id, .. } = block {
+                        self.tools.started(id);
                     }
                 }
             }
-            Message::User(user) => {
+            Message::User(user) if !user.replay => {
                 if let UserContent::Blocks(blocks) = &user.content {
                     for block in blocks {
                         if let Block::ToolResult { tool_use_id, .. } = block {
-                            self.open_tools.remove(tool_use_id);
+                            self.tools.ended(tool_use_id);
                         }
                     }
                 }
             }
-            Message::Init(_)
+            Message::Assistant(_)
+            | Message::User(_)
+            | Message::Init(_)
             | Message::PermissionDenied(_)
             | Message::Result(_)
             | Message::ControlRequest(_)
@@ -377,7 +415,7 @@ impl ClaudeLane {
         } else if serving.lane.result.is_some()
             || serving.interrupt != Interrupt::NotSent
             || serving.stall.is_some()
-            || serving.lane.open_tools.is_empty()
+            || !serving.lane.tools.running()
         {
             Some(SteerRefused::NotSteerable)
         } else {
@@ -476,7 +514,7 @@ impl PrivateProtocol for ClaudeLane {
             writing: None,
             steers: Vec::new(),
             lost: false,
-            open_tools: HashSet::new(),
+            tools: ToolCalls::default(),
         }
     }
 
@@ -657,8 +695,9 @@ impl PrivateProtocol for ClaudeLane {
     /// within [`EXIT_GRACE`] of the result: past it the finalization takes
     /// the late path, which force-closes the group and keeps the result.
     /// A steer that lost the race to the result leaves no grace: Claude
-    /// would start a turn of its own for it, so the late path is taken at
-    /// once and nothing more is read (packet §5).
+    /// may start a turn of its own for it, so the late path is taken at
+    /// once, and what Claude writes after the result is discarded, never
+    /// this turn's (packet §5).
     fn after_terminal<'s>(
         serving: &'s mut Serving<'_, Self>,
         _messages: &'s mut WireMessages,
@@ -720,5 +759,47 @@ impl PrivateProtocol for ClaudeLane {
             SteerEvent::Request(None) => serving.lane.requests = None,
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TOOL_CALLS_MAX, ToolCalls};
+
+    /// Review r2 N1: a repeated `tool_use` of a completed call opens
+    /// nothing; parallel calls keep admission open until the last result.
+    #[test]
+    fn tool_calls_open_once_and_close_on_the_last_result() {
+        let mut calls = ToolCalls::default();
+        assert!(!calls.running());
+        calls.started("a");
+        calls.started("b");
+        calls.ended("a");
+        assert!(calls.running(), "b still runs");
+        calls.ended("b");
+        assert!(!calls.running());
+        calls.started("a");
+        calls.started("b");
+        assert!(
+            !calls.running(),
+            "a repeated completed call reopened admission"
+        );
+        calls.ended("unknown");
+        assert!(!calls.running());
+    }
+
+    /// Past the cap the record is incomplete: admission is refused for the
+    /// rest of the turn, even while a tracked call is open.
+    #[test]
+    fn tool_calls_past_the_cap_refuse_for_the_turn() {
+        let mut calls = ToolCalls::default();
+        for n in 0..TOOL_CALLS_MAX {
+            calls.started(&format!("t{n}"));
+        }
+        assert!(calls.running());
+        calls.started("extra");
+        assert!(!calls.running());
+        calls.started("t0");
+        assert!(!calls.running());
     }
 }

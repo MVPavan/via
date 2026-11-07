@@ -4,7 +4,7 @@
 Usage:
   scripts/qualify/claude.py --via target/release/via \
       --evidence scratchpad/qualify/claude-<run> [--model haiku] \
-      [--budget-usd 0.75] [--claude PATH]
+      [--budget-usd 0.75] [--claude PATH] [--cases NAME,...]
   scripts/qualify/claude.py --self-test
 
 Adapter design item 4 (docs/workstreams/rust-foundation/adapters/design.md,
@@ -19,11 +19,13 @@ per-case directories (packet §9); `summary.json` is written on every exit
 path and holds pass, fail, blocked or not_observable per case, the vendor
 versions observed and the reported cost.
 
-The run passes, and exits 0, only when every case passes, every daemon it
-started has stopped, the reported cost stayed within the cap, and every
-envelope reports one vendor version equal to `claude --version`. A pass
-adds that version to the adapter's CHECKED set
-(crates/via-adapters/src/claude/plan.rs). Infrastructure, authentication
+The run passes, and exits 0, only when every selected case passes, every
+daemon it started has stopped, the reported cost stayed within the cap, and
+every envelope reports one vendor version equal to `claude --version`. Only
+a pass of every case (no `--cases`, or all of them) adds that version to the
+adapter's CHECKED set (crates/via-adapters/src/claude/plan.rs); a subset
+pass (`--cases steer`) qualifies only those cases on that version, and
+`summary.json` says which (`qualification`). Infrastructure, authentication
 (outside the auth case), quota, budget or runner failure is `blocked`;
 a case nobody gives evidence for is `not_observable`; neither passes.
 Missing, partial or unverifiable evidence is never a pass: an inspection
@@ -695,6 +697,7 @@ def self_test():
         (ticks_from_uptime("10000 1\n", 100), 1000000),
         (ticks_from_uptime("1e4 1\n", 100), None),
     ]
+    cases.extend(steer_self_test())
     for state in ('completed', 'failed', 'cancelled', 'unknown'):
         reply = {'state': state}
         rc = 0 if state == 'completed' else 3
@@ -707,6 +710,65 @@ def self_test():
         else:
             cases.append((False, True))
     return [{"got": got, "want": want} for got, want in cases if got != want]
+
+
+def steer_self_test():
+    """`steer_scan` on the record shapes 2.1.319 writes, and on broken ones."""
+    mark = "STEERAB12CD"
+    say = f"Also include the word {mark} in your final reply."
+
+    def rec(**fields):
+        return json.dumps(fields)
+
+    def asst(ident, stop, text=None, tool=False):
+        content = ([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"c": 1}}]
+                   if tool else [{"type": "text", "text": text}])
+        return rec(type="assistant", message={"id": ident, "stop_reason": stop,
+                                              "content": content})
+
+    prompt = rec(type="user", message={"role": "user", "content": [{"type": "text",
+                                                                    "text": "go"}]})
+    merged = [prompt, asst("m1", "tool_use", tool=True),
+              rec(type="queue-operation", operation="enqueue", content=say),
+              rec(type="user", message={"role": "user", "content": [
+                  {"type": "tool_result", "tool_use_id": "t1"}]}),
+              rec(type="attachment", attachment={"type": "queued_command", "prompt": say}),
+              rec(type="queue-operation", operation="remove", reason="absorbed_mid_turn",
+                  commandUuid="u", content=say),
+              asst("m2", "end_turn", f"DONE {mark}")]
+    plain = [prompt, asst("m1", "end_turn", "essay")]
+    scan = steer_scan
+    return [
+        ({k: scan(merged, mark, f"DONE {mark}")[k] for k in
+          ("absorbed", "marker_records", "vendor_turns", "after_end", "incomplete",
+           "terminal_matches")},
+         {"absorbed": 1, "marker_records": 2, "vendor_turns": 1, "after_end": 0,
+          "incomplete": 0, "terminal_matches": True}),
+        # Another execution after the turn's end, finished or not.
+        (scan([*plain, asst("m9", "tool_use", tool=True)], mark, "essay")["after_end"], 1),
+        (scan([*plain, asst("m1", "end_turn", "essay")], mark, "essay")["after_end"], 0),
+        # A queued steer dequeued as a prompt of its own, no output after it.
+        ({k: scan([*plain, rec(type="user", message={"role": "user", "content": say})],
+                  mark)[k] for k in ("marker_records", "after_marker", "absorbed")},
+         {"marker_records": 1, "after_marker": 0, "absorbed": 0}),
+        (scan([*plain, prompt.replace("go", say), asst("m3", "end_turn", "x")],
+              mark)["after_marker"], 1),
+        # Incomplete evidence: never a pass.
+        (scan([*plain, "not json"], mark)["incomplete"], 1),
+        (scan([*plain, "7"], mark)["incomplete"], 1),
+        (scan([*plain, rec(kind="x")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="assistant")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="user", message="x")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="assistant", message={"id": 3, "content": []})],
+              mark)["incomplete"], 1),
+        (scan(plain, mark, "another text")["terminal_matches"], False),
+        (scan([prompt], mark, "essay")["terminal_matches"], False),
+        # A removal for other input, or with another reason, is no merge.
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", content="other")], mark)["absorbed"], 0),
+        (scan([*plain, rec(type="queue-operation", operation="remove", reason="cancelled",
+                           content=say)], mark)["absorbed"], 0),
+    ]
 
 
 # --- vendor transcript ------------------------------------------------------------
@@ -1992,59 +2054,99 @@ def launches_gone(case, name, sampler):
         case.check(name, bool(states) and not any(states), {"launches": len(states)})
 
 
-def steer_transcript(path, marker):
-    """Vendor-turn evidence for one session's transcript: `vendor_turns`,
-    the distinct assistant messages that ended a turn (stop_reason
-    `end_turn`); `marker_records`, the records holding `marker` (a steer
-    Claude took: a `queued_command` attachment when merged mid-turn, a user
-    record otherwise); and
-    `after_marker`, the assistant messages recorded after the first of
-    them (a turn of its own for the steer, or the merged turn going on).
-    Only those counts are kept, never text. An unparsable line is counted
-    (`unparsable`); any makes the evidence incomplete."""
-    ended, after, markers, unparsable, seen = set(), set(), 0, 0, False
-    with open(path) as file:
-        for line in file:
-            try:
-                entry = json.loads(line)
-            except ValueError:
-                unparsable += 1
-                continue
-            if not isinstance(entry, dict) or entry.get("isSidechain"):
-                continue
-            # 2.1.319 records input it merged mid-turn as a `queued_command`
-            # attachment, not as a user record.
+def steer_scan(lines, marker, final_text=None):
+    """Vendor-turn evidence from one session's transcript lines, counts
+    only (never text kept):
+    - `absorbed`: `queue-operation` records with `operation:"remove"`,
+      `reason:"absorbed_mid_turn"` whose content holds `marker`: Claude
+      merged the steer into the running turn (2.1.319; the record's
+      `commandUuid` is VIA's steer uuid, which the runner never sees);
+    - `marker_records`: records holding `marker` that took the steer: that
+      queue removal, a `queued_command` attachment, or a user record (the
+      steer dequeued as a prompt of its own);
+    - `vendor_turns`: distinct assistant messages that ended a turn
+      (`stop_reason:"end_turn"`);
+    - `after_marker`: assistant messages after the first marker record;
+    - `after_end`: assistant messages, other than the ending one, after the
+      first `end_turn` message: another execution, finished or not;
+    - `terminal_matches`: the ending message's text equals `final_text`
+      (None when `final_text` is None);
+    - `incomplete`: records the scan cannot interpret: an unparsable line,
+      a non-object record, a record without a string type, a user or
+      assistant record without a message object, an assistant message
+      without a string id or a content list. Any makes the evidence
+      incomplete, never a pass."""
+    found = {"absorbed": 0, "marker_records": 0, "incomplete": 0}
+    ended, after_marker, after_end, texts = [], set(), set(), {}
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            found["incomplete"] += 1
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("type"), str):
+            found["incomplete"] += 1
+            continue
+        if entry.get("isSidechain"):
+            continue
+        kind = entry["type"]
+        if kind == "queue-operation":
+            if (entry.get("operation") == "remove" and entry.get("reason") == "absorbed_mid_turn"
+                    and marker in json.dumps(entry.get("content"))):
+                found["absorbed"] += 1
+                found["marker_records"] += 1
+            continue
+        if kind == "attachment":
             attachment = entry.get("attachment")
-            if (entry.get("type") == "attachment" and isinstance(attachment, dict)
-                    and attachment.get("type") == "queued_command"
+            if (isinstance(attachment, dict) and attachment.get("type") == "queued_command"
                     and marker in json.dumps(attachment.get("prompt"))):
-                markers += 1
-                seen = True
-                continue
-            message = entry.get("message")
-            if not isinstance(message, dict):
-                continue
-            if entry.get("type") == "user" and marker in json.dumps(message.get("content")):
-                markers += 1
-                seen = True
-            elif entry.get("type") == "assistant":
-                ident = message.get("id")
-                if seen:
-                    after.add(ident)
-                if message.get("stop_reason") == "end_turn":
-                    ended.add(ident)
-    return {"vendor_turns": len(ended), "marker_records": markers,
-            "after_marker": len(after), "unparsable": unparsable}
+                found["marker_records"] += 1
+            continue
+        if kind not in ("user", "assistant"):
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            found["incomplete"] += 1
+            continue
+        if kind == "user":
+            if marker in json.dumps(message.get("content")):
+                found["marker_records"] += 1
+            continue
+        ident, content = message.get("id"), message.get("content")
+        if not isinstance(ident, str) or not isinstance(content, list):
+            found["incomplete"] += 1
+            continue
+        if found["marker_records"]:
+            after_marker.add(ident)
+        if ended and ident != ended[0]:
+            after_end.add(ident)
+        if message.get("stop_reason") == "end_turn" and ident not in ended:
+            ended.append(ident)
+        texts.setdefault(ident, []).extend(
+            part["text"] for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str))
+    terminal = "".join(texts.get(ended[0], [])) if ended else None
+    return {**found, "vendor_turns": len(ended), "after_marker": len(after_marker),
+            "after_end": len(after_end),
+            "terminal_matches": None if final_text is None else (
+                terminal is not None and terminal.strip() == final_text.strip())}
 
 
 def steer_evidence(run, case, label, envelope, marker):
-    """`steer_transcript` of the envelope's session, recorded as evidence,
-    or None (with a not_observable check) when it cannot be read whole."""
+    """`steer_scan` of the envelope's session, recorded as evidence, or
+    None (with a not_observable check) when it is missing or incomplete:
+    a record the scan cannot interpret, or, for a completed turn, an
+    ending message whose text is not the envelope's final text."""
     path = vendor_transcript(run, envelope["vendor_session_id"])
-    found = None if path is None else steer_transcript(path, marker)
+    final = envelope["final_text"] if envelope["state"] == "completed" else None
+    found = None
+    if path is not None:
+        with open(path) as file:
+            found = steer_scan(file, marker, final)
     write_json(case.dir / f"{label}-transcript.json", found)
-    if found is None or found["unparsable"]:
-        case.not_observable(f"{label}: vendor transcript", f"not readable whole: {found}")
+    if found is None or found["incomplete"] or found["terminal_matches"] is False:
+        case.not_observable(f"{label}: vendor transcript", f"missing or incomplete: {found}")
         return None
     return found
 
@@ -2162,8 +2264,10 @@ def case_steer(run, case):
                and ended is not None and delivered[0] < ended, types)
     found = steer_evidence(run, case, "s1", envelope, marker)
     if found is not None:
-        case.check("s1: one vendor turn, the steer taken into it",
-                   found["vendor_turns"] == 1 and found["marker_records"] >= 1, found)
+        case.check("s1: Claude absorbed the steer mid-turn (queue removal "
+                   "`absorbed_mid_turn` holding the marker)", found["absorbed"] == 1, found)
+        case.check("s1: one vendor turn, no execution after it",
+                   found["vendor_turns"] == 1 and found["after_end"] == 0, found)
     # s2: no tool running.
     with LaunchSampler(run) as sampler:
         receipt = spawn_background(run, case, "s2", ws,
@@ -2193,8 +2297,9 @@ def case_steer(run, case):
     case.check("s2: no steer.delivered", not delivered, types)
     found = steer_evidence(run, case, "s2", envelope, marker)
     if found is not None:
-        case.check("s2: one vendor turn, the steer nowhere in the transcript",
-                   found["vendor_turns"] == 1 and found["marker_records"] == 0, found)
+        case.check("s2: one vendor turn, no execution after it, the steer nowhere",
+                   found["vendor_turns"] == 1 and found["after_end"] == 0
+                   and found["marker_records"] == 0, found)
     # s3: cancel with a queued steer.
     with LaunchSampler(run) as sampler:
         receipt = spawn_background(run, case, "s3", ws, bash.format(secs=60))
@@ -2230,8 +2335,9 @@ def case_steer(run, case):
     case.check("s3: no steer.delivered", not delivered, types)
     found = steer_evidence(run, case, "s3", envelope, marker)
     if found is not None:
-        case.check("s3: no assistant output after the steer (no turn of its own did work)",
-                   found["after_marker"] == 0, found)
+        case.check("s3: no assistant output after the steer (a turn of its own for it, "
+                   "if begun, produced nothing)", found["after_marker"] == 0
+                   and found["absorbed"] == 0, found)
     run.snapshot(case, "after", tags=(tag,))
 
 
@@ -2829,10 +2935,15 @@ def verdict(run, cases, info, evidence):
                         "rt" if run.runtime.parent == evidence else str(run.runtime)),
         "daemons": run.daemons, "daemons_stopped": stopped,
         "daemon_unverified": run.daemon_unverified, "excluded": EXCLUDED,
-        "checked_rule": "pass only when every case passes, every daemon stopped, the cost "
-                        "stayed under the cap and every envelope reports the one version "
-                        "`claude --version` gives; fail, blocked and not_observable never "
-                        "pass",
+        "checked_rule": "pass only when every selected case passes, every daemon stopped, "
+                        "the cost stayed under the cap and every envelope reports the one "
+                        "version `claude --version` gives; fail, blocked and not_observable "
+                        "never pass; only a pass of every case qualifies the version for "
+                        "CHECKED",
+        "qualification": ("full: every case; a pass qualifies the version for CHECKED"
+                          if list(info.get("cases_selected", CASES)) == list(CASES) else
+                          "subset: a pass qualifies only the selected cases on this version, "
+                          "not the version for CHECKED"),
         "result": "pass" if passed else "blocked" if blocked else "not_passed",
         "cases": [{"case": r["case"], "result": r["result"], "reason": r["reason"],
                    "evidence": r["evidence"]} for r in records],
