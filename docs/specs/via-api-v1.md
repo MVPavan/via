@@ -1013,8 +1013,10 @@ entry; nothing from it is kept except the report, and the marker never
 authorizes a signal or proves ownership or liveness. If the anchor is absent or unverified, Host does not signal.
 Cleanup is `uncertain` unless a same-boot, same-PID-namespace, non-signalling
 group query proves `ESRCH` for a persisted Host-created group with full
-identity, generation and pgid > 1 (runtime contract §5.2). `Ok`, `EPERM`,
-other errors or namespace mismatch do not prove absence. Positive group
+identity, generation and pgid > 1, or that group's recorded boot is not the
+current one: no process outlives its boot (runtime contract §5.2). `Ok`,
+`EPERM`, other errors or a namespace mismatch in the same boot do not prove
+absence. Positive group
 absence can make cleanup `quiescent`; it cannot prove vendor terminal state,
 protocol acknowledgement, forced outcome or reaping, and the restarted turn
 remains `unknown`. Group absence covers only that group; recovered turns

@@ -944,7 +944,7 @@ live anchor, Host may perform the **non-signalling** kernel existence check
 API sends no signal; it must never be replaced with numeric TERM/KILL.
 [rustix process implementation](https://docs.rs/rustix/latest/src/rustix/process/kill.rs.html).
 
-`GroupAbsent` requires all of:
+`GroupAbsent` by group query requires all of:
 
 - The stored anchor record has a validated full identity, generation and
   group ID greater than 1; the group was created by Host for that generation.
@@ -956,9 +956,36 @@ API sends no signal; it must never be replaced with numeric TERM/KILL.
   time and `group_probe_esrch`. `Ok`, `EPERM` and every other error are
   `Uncertain`, with a bounded reason; they cannot authorize a signal.
 
-This is an atomic kernel absence observation, not a racy process-list census.
-An original member still in the group keeps it present. Reuse that is already
-visible gives a present/permission result and conservatively remains uncertain;
+**Earlier boot** (bead via-joc, 2026-11-07). A record with a validated full
+identity and generation is `GroupAbsent` by the boot change, whatever its PID
+namespace, when the current boot ID reads successfully, both it and the
+recorded one are in the kernel's UUID text form
+(`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`, lowercase hex), and they differ: no
+process outlives its boot, so the group and every descendant are gone.
+Recovery sends no group query and opens no control connection; it commits the
+same evidence record (anchor ID/generation, the recorded boot/namespace, pgid,
+observation time), whose basis is that boot change, never an observed `ESRCH`
+(Host's `AbsenceBasis::EarlierBoot`). A proof already committed for an
+earlier boot's record stands for the same reason. The stored row does not
+record which kind of proof it was: its basis is derived from the row's boot ID
+against the current one (the same boot: a group query; another: the boot
+change). It proves only that the processes are gone, never anything of the
+vendor-side work, which may have had effects; a recovered turn stays
+`unknown`. No earlier-boot proof comes from the same boot in another PID
+namespace, a failed read, an empty or malformed boot ID on either side, or an
+incomplete identity: those stay `Uncertain` unless a group query proves the
+group absent.
+
+The rule assumes that VIA's state directory belongs to one host and one
+boot-ID domain. Sharing or copying a state directory that still has unresolved
+anchors across hosts, or across containers with their own boot ID (such as a
+`systemd-nspawn` container's), is unsupported: a different boot ID there does
+not mean the anchors' processes are gone.
+
+A group query is an atomic kernel absence observation, not a racy
+process-list census. An original member still in the group keeps it present.
+Reuse that is already visible gives a present/permission result and
+conservatively remains uncertain;
 a group created after an absence observation does not resurrect the former
 group. Escaped descendants remain outside the stated containment boundary:
 they are not part of cleanup, they are the agent's responsibility, and they
@@ -1738,7 +1765,7 @@ here claims those live gates have passed.
 | C1 summary, §3.8–3.9, §8.1 | Qualify “every later problem resolves the turn, never a request error”: after a receipt, a write known not committed is scoped to its turn and resolved by §7's per-site rules: usually `failed(store)` through one resolution write, but a natural terminal whose one retry commits keeps its result, and a dispatcher-owned queued cancellation whose retry commits stays `cancelled`; when the Store failure is latched (an uncertain write, a failed turn resolution write or terminal retry, or SQLite corruption), failure to persist a terminal result returns named `store_error` with `terminal_persisted:false`; this is not a terminal envelope. Define F12 error metadata in §7 above. Add `health` and `store_failure` to `daemon/status`. |
 | C1 §3.11 | Make `event_end` delivery best-effort subject to the 2 s writer deadline; add `store_error` reason; define byte/count outbox limits, scan vs delivery cursors and unsubscribe ordering. Replace literal registration “in the same Store read transaction” with the equivalent serialized cursor registration plus durable rescan protocol in §9 (no durable subscription rows). Superseded by T4-A25: follow removed. |
 | C1 §1, §3.11–3.12 | State bounded JSON depth/node limits; pages are limited by bytes as well as requested item count; named overload on oversized aggregate result. Envelope accumulation overflow is explicit; no silently truncated successful result. |
-| C1 §7.5 | Replace direct vendor marker discovery/group kill with verified live anchor identity/challenge authorizing only anchor-issued own-group cleanup. Vendor identity is distinct evidence; no environment marker scan for identity, recovery or cleanup, and no daemon-side numeric TERM/KILL. The only environment read is §5's report-only leftover scan (AR2), and the marker never authorizes a signal or proves ownership or liveness. Absent/unverified anchor means no signalling; cleanup is uncertain unless §5.2 independently proves group absence by a same-boot/namespace, non-signalling `ESRCH` probe. Submission recovery stays unknown/no resend, regardless of proven cleanup. |
+| C1 §7.5 | Replace direct vendor marker discovery/group kill with verified live anchor identity/challenge authorizing only anchor-issued own-group cleanup. Vendor identity is distinct evidence; no environment marker scan for identity, recovery or cleanup, and no daemon-side numeric TERM/KILL. The only environment read is §5's report-only leftover scan (AR2), and the marker never authorizes a signal or proves ownership or liveness. Absent/unverified anchor means no signalling; cleanup is uncertain unless §5.2 independently proves group absence by a same-boot/namespace, non-signalling `ESRCH` probe, or by an anchor recorded in an earlier boot (bead via-joc). Submission recovery stays unknown/no resend, regardless of proven cleanup. |
 | C2 §2 SessionCx/SessionDriver | Opaque resource wiring instead of Adapter-accessible raw handle; separate control/health lanes; acceptance correlation token; health failures and Host cleanup travel upward/downward through C2/C3/C4 rather than Core calling Host directly. |
 | C2 §2 Recover wording | “Core asks Host” means Adapter/Route/Wire forwards cleanup; `Dead` is process evidence only, never proof of non-submission or no action. |
 | C2 A1 and §4 | Keep 1024 items/10 s unchanged; add byte budgets, splitting rules, independent sticky health failure delivery and acceptance deduplication. |

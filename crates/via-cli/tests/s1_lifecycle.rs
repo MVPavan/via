@@ -437,7 +437,6 @@ impl Sandbox {
         Ok(())
     }
 
-    #[cfg(feature = "test-failpoints")]
     /// One value read from the Store through a read-only connection.
     fn query<T: rusqlite::types::FromSql>(&self, sql: &str) -> TestResult<T> {
         let store = rusqlite::Connection::open_with_flags(
@@ -2045,6 +2044,106 @@ fn s1_reprobe_returns_capacity() -> TestResult {
         let envelope = sandbox.wait(&format!("{next}/1"))?;
         check(envelope["state"] == "completed", || envelope.to_string())?;
         daemon.finish()
+    })
+}
+
+/// Two valid, distinct boot ids in the kernel's form: the first one that
+/// is not this machine's names the earlier boot.
+const EARLIER_BOOT: [&str; 2] = [
+    "1b4e28ba-2fa1-41d2-883f-0016d3cca427",
+    "6f9619ff-8b86-4011-b42d-00c04fc964ff",
+];
+
+/// Inserts anchors an earlier boot left (bead via-joc), copying a real
+/// anchor's identity under another valid boot id: three owned by turn 1 of
+/// `owner` (at `arm_intent`, at `identified`, and one with an absence proof
+/// that boot committed) and two server-owned ones, named `0-earlier-<n>`.
+/// Their groups are pids above any `pid_max`.
+fn insert_earlier_boot_anchors(sandbox: &Sandbox, owner: &str) -> TestResult {
+    let mut store = rusqlite::Connection::open(sandbox.state.join("store.sqlite3"))?;
+    let tx = store.transaction()?;
+    // (owner session, owner server, phase, absence time)
+    let rows = [
+        (Some(owner), None, "arm_intent", None),
+        (Some(owner), None, "identified", None),
+        (Some(owner), None, "arm_intent", Some("1")),
+        (None, Some("v_00000000000a"), "arm_intent", None),
+        (None, Some("v_00000000000b"), "identified", None),
+    ];
+    for (index, (session, server, phase, absence)) in (0_u32..).zip(rows) {
+        let changed = tx.execute(
+            "INSERT INTO anchors(anchor_id,generation,marker,socket_path,owner_session,owner_turn,owner_server,uid,boot_id,pid_namespace,phase,record_version,pid,pgid,start_ticks,absence_time)
+             SELECT ?1,'g'||?1,a.marker,'/nonexistent',?2,iif(?2 IS NULL,NULL,1),?3,a.uid,iif(a.boot_id=?7,?8,?7),a.pid_namespace,?4,1,?5,?5,1,?6
+             FROM anchors a WHERE a.pid IS NOT NULL LIMIT 1",
+            rusqlite::params![
+                format!("0-earlier-{index}"),
+                session,
+                server,
+                phase,
+                4_194_305 + index,
+                absence,
+                EARLIER_BOOT[0],
+                EARLIER_BOOT[1]
+            ],
+        )?;
+        check(changed == 1, || "no real anchor to copy".to_owned())?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Bead via-joc (observed live): anchors an earlier boot left, which no
+/// absence proof covered, each held a harness-process permit at every
+/// start, so with the pool exhausted every launch waited forever. No
+/// process survives a reboot: recovery proves them absent by the boot
+/// change, session- and server-owned alike, so a new launch gets the only
+/// slot. The proofs commit, and the next start holds nothing for them.
+#[test]
+fn s1_earlier_boot_anchors_release_their_slots() -> TestResult {
+    evidenced(|| {
+        let sandbox = Sandbox::new(&scripts(&[completes("seed", 1), completes("next", 1)]))?;
+        fs::write(
+            sandbox.state.join("daemon.json"),
+            r#"{"harness_processes":{"limit":1}}"#,
+        )?;
+        let daemon = sandbox.start()?;
+        let (seed, _) = sandbox.spawn("seed")?;
+        sandbox.wait(&format!("{seed}/1"))?;
+        daemon.shutdown()?;
+        insert_earlier_boot_anchors(&sandbox, &seed)?;
+        let free = json!({"limit":1,"in_use":0,"held_unproven":0});
+        let mut daemon = sandbox.start()?;
+        // A bounded wait: the launch waited for the slot forever.
+        let (next, _) = sandbox.spawn("next")?;
+        let envelope = sandbox.wait(&format!("{next}/1"))?;
+        check(envelope["state"] == "completed", || envelope.to_string())?;
+        let status = sandbox.status()?;
+        check(status["harness_processes"] == free, || {
+            format!("earlier-boot anchors hold the pool: {status}")
+        })?;
+        let proved: i64 = sandbox.query(
+            "SELECT count(*) FROM anchors WHERE anchor_id LIKE '0-earlier-%' AND absence_time IS NOT NULL",
+        )?;
+        check(proved == 5, || format!("{proved} of 5 proofs committed"))?;
+        let stop = |daemon: &mut Daemon<'_>| -> TestResult {
+            let stopping = sandbox.ok(&["daemon", "stop", "--json"])?;
+            check(stopping["stopping"] == true, || stopping.to_string())?;
+            let status = daemon.exit(Duration::from_secs(30))?;
+            check(status.code() == Some(0), || format!("stop exit: {status}"))
+        };
+        stop(&mut daemon)?;
+        drop(daemon);
+        let mut daemon = sandbox.start()?;
+        let status = sandbox.status()?;
+        check(status["harness_processes"] == free, || {
+            format!("committed earlier-boot proofs hold the pool: {status}")
+        })?;
+        stop(&mut daemon)?;
+        drop(daemon);
+        let store = rusqlite::Connection::open(sandbox.state.join("store.sqlite3"))?;
+        store.execute("DELETE FROM anchors WHERE anchor_id LIKE '0-earlier-%'", [])?;
+        drop(store);
+        sandbox.verify_anchors_by(sandbox.teardown.begin())
     })
 }
 

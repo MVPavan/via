@@ -1527,7 +1527,7 @@ impl Drop for Release {
 /// and one anchor of that turn that has no absence proof yet: `identified`
 /// and, when `provable`, in this boot and namespace with a group id above
 /// any `pid_max`, so a re-probe proves it absent. Otherwise its identity is
-/// of another boot, which no probe can prove.
+/// of this boot in another PID namespace, which no probe can prove.
 async fn closing_with_anchor(root: &Path, provable: bool) -> SessionId {
     closing_with_anchors(root, provable, 1).await
 }
@@ -1555,19 +1555,19 @@ async fn closing_with_anchors(root: &Path, provable: bool, count: usize) -> Sess
     };
     let store = via_store::Store::open(&root.join("state")).unwrap();
     let (_raw, journal) = store.runtime_resources().into_wire_parts();
-    let (boot_id, pid_namespace) = if provable {
-        (
-            fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .unwrap()
-                .trim()
-                .to_owned(),
-            fs::read_link("/proc/self/ns/pid")
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
+    // An earlier boot's group is proved absent by the boot change (bead
+    // via-joc): an unprovable one is of this boot, in another namespace.
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let pid_namespace = if provable {
+        fs::read_link("/proc/self/ns/pid")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     } else {
-        ("another-boot".to_owned(), "another-namespace".to_owned())
+        "another-namespace".to_owned()
     };
     let uid = fs::metadata("/proc/self").unwrap().uid();
     for n in 0..count {
@@ -1763,8 +1763,8 @@ fn a_failed_proof_before_a_page_read_failure_fails_the_restart_close() {
     });
 }
 
-/// Design §4 "Restart": a held group no probe can prove (an earlier boot's)
-/// is ordinary unproved absence, not a Store failure. The completion still
+/// Design §4 "Restart": a held group no probe can prove (of this boot, in
+/// another PID namespace) is ordinary unproved absence, not a Store failure. The completion still
 /// commits `Closed`, and its cleanup derives `uncertain` from the missing
 /// proof.
 #[test]
@@ -8690,8 +8690,8 @@ fn server_owner() -> via_store::ProcessOwner {
 
 /// Commits `owner`'s anchor `id` through `journal`, `identified`: in this
 /// boot and namespace with a group id above any `pid_max` when `provable`,
-/// so a probe proves it absent; otherwise of another boot, which no probe
-/// proves.
+/// so a probe proves it absent; otherwise of this boot in another PID
+/// namespace, which no probe proves.
 async fn identified_anchor(
     journal: &via_store::ProcessJournal,
     root: &Path,
@@ -8699,19 +8699,19 @@ async fn identified_anchor(
     provable: bool,
 ) {
     use std::os::unix::fs::MetadataExt;
-    let (boot_id, pid_namespace) = if provable {
-        (
-            fs::read_to_string("/proc/sys/kernel/random/boot_id")
-                .unwrap()
-                .trim()
-                .to_owned(),
-            fs::read_link("/proc/self/ns/pid")
-                .unwrap()
-                .to_string_lossy()
-                .into_owned(),
-        )
+    // An earlier boot's group is proved absent by the boot change (bead
+    // via-joc): an unprovable one is of this boot, in another namespace.
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .to_owned();
+    let pid_namespace = if provable {
+        fs::read_link("/proc/self/ns/pid")
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     } else {
-        ("another-boot".to_owned(), "another-namespace".to_owned())
+        "another-namespace".to_owned()
     };
     let uid = fs::metadata("/proc/self").unwrap().uid();
     let generation = format!("g-{id}");

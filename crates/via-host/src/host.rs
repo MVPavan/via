@@ -1299,8 +1299,8 @@ impl Host {
     /// Design §8: one non-signalling pass over held groups with no live
     /// control, optionally only `owner`'s. Each is probed with its durable
     /// full identity, or the in-memory one Host verified (§7.2 row 4); a
-    /// same-boot `ESRCH` commits the proof, with that identity, and releases
-    /// the token. No `Stop`, `Challenge` or other mutation is sent. A proof
+    /// same-boot `ESRCH`, or an identity from an earlier boot, commits the
+    /// proof, with that identity, and releases the token. No `Stop`, `Challenge` or other mutation is sent. A proof
     /// commit that is not committed keeps the token for the next pass and
     /// ends this one, reported in [`ReprobeReport::not_committed`]: an error
     /// later in the pass would replace the report and lose the failure. An
@@ -2069,6 +2069,8 @@ impl Host {
         {
             return Ok(CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor));
         }
+        // Bead via-joc: no process outlives its boot (runtime §5.2).
+        let earlier_boot = linux::from_earlier_boot(&identity);
         if let Some(absence) = record.absence {
             if absence.anchor_id != record.intent.anchor_id
                 || absence.generation != record.intent.generation
@@ -2076,7 +2078,15 @@ impl Host {
                 || absence.pid_namespace != identity.pid_namespace
                 || absence.pgid != identity.pgid
                 || absence.observed_at.is_empty()
-                || linux::boot_id().ok().as_deref() != Some(identity.boot_id.as_str())
+            {
+                return Ok(CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor));
+            }
+            // A committed proof from an earlier boot stands by the boot
+            // change, whatever proved it then; nothing is committed again.
+            if earlier_boot {
+                return Ok(linux::earlier_boot_absence(&identity, &absence.generation));
+            }
+            if linux::boot_id().ok().as_deref() != Some(identity.boot_id.as_str())
                 || linux::pid_namespace().ok().as_deref() != Some(identity.pid_namespace.as_str())
             {
                 return Ok(CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor));
@@ -2085,14 +2095,16 @@ impl Host {
                 anchor: identity,
                 generation: absence.generation,
                 observed_at: absence.observed_at,
+                basis: crate::AbsenceBasis::GroupQuery,
             }));
         }
         // Round-6 decision 1: only an anchor that ARM may have launched
         // (`arm_intent`) accepts `Stop`. Before ARM the anchor exits on its
         // control's EOF, so reconciliation opens no control connection and
-        // only proves absence.
+        // only proves absence. An earlier boot's anchor is gone: nothing is
+        // connected to, and the absence check commits its proof.
         let armed = match record.phase {
-            AnchorPhase::ArmIntent => true,
+            AnchorPhase::ArmIntent => !earlier_boot,
             AnchorPhase::Intent | AnchorPhase::Identified => false,
         };
         let stopped = timeout_at(deadline.instant(), async {

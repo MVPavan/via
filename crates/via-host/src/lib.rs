@@ -365,7 +365,9 @@ impl fmt::Debug for ProcessMarker {
     }
 }
 
-/// Evidence of a same-boot, same-namespace, nonsignalling ESRCH group query.
+/// Evidence that a Host-created group is gone (runtime §5.2): a same-boot,
+/// same-namespace, nonsignalling ESRCH group query, or an anchor recorded
+/// in an earlier boot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GroupAbsenceProof {
     /// Full identity used to qualify the probe.
@@ -374,9 +376,28 @@ pub struct GroupAbsenceProof {
     generation: String,
     /// Observation time recorded for evidence, not for deadlines.
     observed_at: String,
+    /// What established the absence.
+    basis: AbsenceBasis,
+}
+
+/// What established a [`GroupAbsenceProof`] (runtime §5.2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AbsenceBasis {
+    /// A same-boot, same-namespace nonsignalling group query returned ESRCH.
+    GroupQuery,
+    /// The current boot id is readable and is not the anchor's recorded
+    /// one. No process outlives its boot, so the group and every
+    /// descendant are gone; nothing of the group itself was observed, and
+    /// nothing is known of the vendor-side work.
+    EarlierBoot,
 }
 
 impl GroupAbsenceProof {
+    /// Returns what established the absence.
+    pub fn basis(&self) -> AbsenceBasis {
+        self.basis
+    }
+
     /// Returns the verified anchor identity underlying the absence proof.
     pub fn anchor(&self) -> &ProcessIdentity {
         &self.anchor
