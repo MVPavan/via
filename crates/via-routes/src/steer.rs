@@ -56,6 +56,9 @@ pub enum SteerRefused {
     TurnMismatch,
     /// The control lane's eight commands or 64 KiB are taken (C2 §2).
     OverCapacity,
+    /// The vendor refused steer in the running turn's current phase:
+    /// nothing was applied.
+    NotSteerable,
 }
 
 /// The admitting side of a turn's steer lane (C2 §2 independent lanes): at

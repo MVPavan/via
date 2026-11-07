@@ -74,6 +74,19 @@ const RESERVED: &[&str] = &[
     "threadSource",
 ];
 
+/// The steer semantics `codex-app-server` declares (C2 §5, packet §3
+/// Steer): `turn/steer` queues the input into the running turn, which
+/// takes it at its next step, after the sampling or tool call in flight.
+pub(crate) const STEER_SEMANTICS: &str = "queued_after_current_tool";
+
+/// The declared steer support (via-gaz): partial, [`STEER_SEMANTICS`].
+pub(crate) fn steer_support() -> &'static Support {
+    static STEER: std::sync::LazyLock<Support> = std::sync::LazyLock::new(|| Support::Partial {
+        semantics: STEER_SEMANTICS.to_owned(),
+    });
+    &STEER
+}
+
 /// The capabilities `codex-app-server` declares (packet §7, C1 §4.2): the
 /// limited bounds, qualified live by `via-5lr.3.4` with `network: false`
 /// only, which the route honours (`network_control`); `full` needs
@@ -86,9 +99,7 @@ pub(crate) fn capabilities() -> Capabilities {
         verbs: Verbs {
             spawn: Support::Native,
             resume: Support::Native,
-            // Owner, 2026-10-04: deferred past the first release
-            // (via-gaz); callers stop and resume instead.
-            steer: unsupported("deferred past the first release"),
+            steer: steer_support().clone(),
             cancel: Support::Native,
             close: Support::Native,
         },

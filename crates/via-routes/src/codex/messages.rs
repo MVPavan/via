@@ -453,6 +453,9 @@ pub struct Item {
     /// What a command or file-change item acts on: the command, or the
     /// first changed path; cut to [`SHORT_FIELD_MAX`] bytes.
     pub target: Option<String>,
+    /// A `userMessage` item's `clientId`: the client message ID a
+    /// `turn/steer` carried, when the item records that input (via-gaz).
+    pub client_id: Option<String>,
 }
 
 /// A thread item's `type`.
@@ -985,6 +988,7 @@ fn item_event(params: &str) -> Result<ItemEvent, DecodeError> {
     if let Some(target) = &mut item.target {
         truncate(target, SHORT_FIELD_MAX);
     }
+    let client_id = item.client_id.take().map(short).transpose()?;
     Ok(ItemEvent {
         thread_id: raw.thread_id,
         turn_id: raw.turn_id,
@@ -995,6 +999,7 @@ fn item_event(params: &str) -> Result<ItemEvent, DecodeError> {
             phase: item.phase,
             status: item.status,
             target: item.target,
+            client_id,
         },
     })
 }
@@ -1006,6 +1011,7 @@ struct ItemFields {
     phase: Option<String>,
     status: Option<String>,
     target: Option<String>,
+    client_id: Option<String>,
 }
 
 /// Decodes `kind`'s retained fields from `raw`, and nothing else.
@@ -1033,6 +1039,12 @@ fn item_fields(kind: &ItemKind, raw: &RawValue) -> Result<ItemFields, DecodeErro
     #[derive(Deserialize)]
     struct Change {
         path: String,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct User {
+        #[serde(default)]
+        client_id: Option<String>,
     }
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -1086,9 +1098,14 @@ fn item_fields(kind: &ItemKind, raw: &RawValue) -> Result<ItemFields, DecodeErro
             let _: Sleep = fields(raw, "a sleep item without its duration")?;
             ItemFields::default()
         }
-        ItemKind::UserMessage | ItemKind::Reasoning | ItemKind::WebSearch | ItemKind::Other(_) => {
-            ItemFields::default()
+        ItemKind::UserMessage => {
+            let user: User = fields(raw, "a userMessage item")?;
+            ItemFields {
+                client_id: user.client_id,
+                ..ItemFields::default()
+            }
         }
+        ItemKind::Reasoning | ItemKind::WebSearch | ItemKind::Other(_) => ItemFields::default(),
     })
 }
 

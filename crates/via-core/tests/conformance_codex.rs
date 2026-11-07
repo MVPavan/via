@@ -89,6 +89,7 @@ cases! {
     codex_bound_gate_refusals,
     c11_failed_command,
     c1_commentary_usage,
+    c2_steer,
     c3_interrupt_uncertain,
     c3_wall_interrupt,
     c4_two_sessions,
@@ -100,7 +101,6 @@ cases! {
     c8_auth,
     c9_output_schema;
     red:
-    c2_steer = "deferred past the first release (via-gaz): Codex steer is unsupported",
 }
 
 /// Green now: every expectation file has a case test and a replay fixture,
@@ -1538,11 +1538,12 @@ fn codex_discovery_feeds_models() {
     conformance_expect::check(&expect, &outcome).unwrap();
 }
 
-/// x.3.2 X4 K0 (O1; owner 2026-10-04: Codex steer is deferred past the
-/// first release, via-gaz): the declared steer capability and the driver
-/// agree. `describe` declares steer unsupported, a plan requiring it is
-/// refused `missing_capability:steer`, and a Codex session's
-/// `SessionDriver::steer` answers `Unsupported` before any vendor I/O.
+/// x.3.2 X4 K0 (O1; via-gaz): the declared steer capability and the driver
+/// agree. `describe` declares steer partial, `queued_after_current_tool`
+/// (packet §3 Steer); a plan requiring native steer is refused
+/// `missing_capability:steer` and one accepting partial steer is not; and a
+/// Codex session's `SessionDriver::steer` with no turn running answers
+/// `NoActiveTurn` before any vendor I/O, never starting a turn.
 #[test]
 fn codex_steer_declaration_matches_the_driver() {
     let name = "codex_bound_gate_refusals";
@@ -1562,16 +1563,25 @@ fn codex_steer_declaration_matches_the_driver() {
     };
     let plan = pure.set.plan(&describe).unwrap();
     let declared = serde_json::to_value(&plan.capabilities).unwrap();
-    assert_eq!(declared["verbs"]["steer"]["support"], "unsupported");
-    let requiring = via_adapters::DescribeRequest {
-        require: vec![via_adapters::VerbReq::parse("steer").unwrap()],
-        ..describe
+    assert_eq!(
+        declared["verbs"]["steer"],
+        json!({"support": "partial", "semantics": "queued_after_current_tool"})
+    );
+    let refused = |entry: &str| {
+        let requiring = via_adapters::DescribeRequest {
+            require: vec![via_adapters::VerbReq::parse(entry).unwrap()],
+            ..describe.clone()
+        };
+        match pure.set.plan(&requiring) {
+            Ok(plan) => plan.refusals.first().map(conformance_drive::refusal_name),
+            Err(refusal) => Some(conformance_drive::refusal_name(&refusal)),
+        }
     };
-    let refused = match pure.set.plan(&requiring) {
-        Ok(plan) => plan.refusals.first().map(conformance_drive::refusal_name),
-        Err(refusal) => Some(conformance_drive::refusal_name(&refusal)),
-    };
-    assert_eq!(refused.as_deref(), Some("missing_capability:steer"));
+    assert_eq!(
+        refused("steer").as_deref(),
+        Some("missing_capability:steer")
+    );
+    assert_eq!(refused("steer:partial"), None);
     let session = via_adapters::SessionRef {
         harness: plan.harness.to_owned(),
         route: plan.route.to_owned(),
@@ -1614,7 +1624,7 @@ fn codex_steer_declaration_matches_the_driver() {
             })
             .await
     });
-    assert_eq!(steered, Err(via_adapters::SteerError::Unsupported));
+    assert_eq!(steered, Err(via_adapters::SteerError::NoActiveTurn));
     assert_eq!(pure.launches().unwrap(), launches, "no vendor I/O");
 }
 

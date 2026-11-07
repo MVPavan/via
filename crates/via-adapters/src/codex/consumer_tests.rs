@@ -91,6 +91,7 @@ fn started(
             std::time::Duration::from_secs(3600),
             std::time::Duration::from_secs(3600),
         ),
+        steers: crate::codex::steer::Steers::new(Arc::default()),
     };
     assert!(lane.push_start(turn(number), activity.decode_watermark(), Box::new(cx)));
     Started {

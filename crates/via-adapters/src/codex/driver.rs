@@ -34,7 +34,13 @@
 //! `close_by` of the orders, the wall's cleanup bound and the P7 window)
 //! is judged on attached and decode instants by the consumer, as it
 //! decodes each piece of evidence, however late the turn's own wait runs
-//! ([`Cutoffs`]). Steer is not supported.
+//! ([`Cutoffs`]).
+//!
+//! Steer (via-gaz, packet §3 Steer): an accepted turn's wait writes each
+//! admitted steer input as `turn/steer` naming the turn, and answers it
+//! once the vendor's reply queued it and the vendor recorded it in the
+//! turn ([`super::steer`]); a steer admitted while the turn submits waits
+//! for its acceptance. A steer never starts a turn.
 
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::Path;
@@ -60,11 +66,12 @@ use super::delivery::{
 };
 use super::normalize::{self, DiscoveredModel, StructuredOutput};
 use super::plan::{self as codex_plan, Echoed, Sandbox};
+use super::steer::{Read, SteerEvent, Steering, Steers};
 use super::{ADAPTER_VERSION, CodexAdapter, HARNESS, PerTurn, refusals};
 use crate::driver::turn::{CLEANUP_ALLOWANCE, end_active, unaccounted};
 use crate::driver::{
-    Active, ConnectionPin, DriverState, ForceWatch, Prepared, Retiring, SessionDriver, TurnCx,
-    TurnSpec, latch, lock, quiescent, rejected,
+    Active, ConnectionPin, DriverState, ForceWatch, Prepared, Retiring, SessionDriver, SteerTurn,
+    TurnCx, TurnSpec, latch, lock, quiescent, rejected,
 };
 use crate::harness::Harness;
 use crate::instance::Incompatibility;
@@ -1271,7 +1278,11 @@ pub(crate) async fn run_turn(
         }
     };
     let (close, close_rx) = watch::channel(None);
-    let Some(done) = activate(driver, cx.turn, close) else {
+    // A steer never outlives its turn (C2 §2): declared before the
+    // settlement, the turn's steer registry closes after its delivery
+    // sealed, so a `steer.delivered` sent before the seal is answered
+    // first.
+    let Some((done, steering, _steer_turn)) = activate(driver, cx.turn, close) else {
         return rejected(AdapterError::Rejected {
             reason: StartRejected::SessionGone,
             evidence: TurnEvidence::no_launch(false),
@@ -1283,7 +1294,15 @@ pub(crate) async fn run_turn(
         losses.noted
     };
     let settle = Settle::new((driver, session), cx.turn, done);
-    let mut end = turn(driver, session, (spec, sandbox), cx, close_rx, &settle).await;
+    let mut end = turn(
+        driver,
+        session,
+        (spec, sandbox),
+        (cx, steering),
+        close_rx,
+        &settle,
+    )
+    .await;
     // x.3.2 X5 (X0 item 10, simplified by the owner 2026-10-05): a loss
     // noted while this turn ran is this turn's; one noted after it ended
     // reaches only the driver's record.
@@ -1297,7 +1316,7 @@ async fn turn(
     driver: &SessionDriver,
     session: &CodexSession,
     (spec, sandbox): (TurnSpec, Sandbox),
-    cx: TurnCx,
+    (cx, mut steering): (TurnCx, Steering),
     close: watch::Receiver<Option<StopOrder>>,
     settle: &Settle<'_>,
 ) -> TurnEnd {
@@ -1391,6 +1410,7 @@ async fn turn(
         &start,
         (spec, credit, stop_ack),
         (&activity, &mut orders, &mut force, &mut writes),
+        &mut steering,
     )
     .await;
     drop(writes);
@@ -1680,16 +1700,19 @@ fn activate(
     driver: &SessionDriver,
     turn: TurnNumber,
     close: watch::Sender<Option<StopOrder>>,
-) -> Option<watch::Sender<Retiring>> {
+) -> Option<(watch::Sender<Retiring>, Steering, SteerTurn)> {
     let (done, retiring) = watch::channel(Retiring::Running);
     let mut state = driver.state();
     if state.closed {
         return None;
     }
-    let (steer, _unused) = via_routes::steer::steer_lane(str::len);
-    state.active = Some(Active::new(turn, steer, close));
+    let (steer, receiver) = via_routes::steer::steer_lane(via_routes::codex::turn_steer_len);
+    let active = Active::new(turn, steer, close);
+    let emissions = Arc::clone(&active.emissions);
+    state.active = Some(active);
     state.retiring = Some(retiring);
-    Some(done)
+    let steering = Steering::new(Steers::new(Arc::clone(&emissions)), receiver);
+    Some((done, steering, SteerTurn(emissions)))
 }
 
 /// The turn's effort as the vendor names it, refused when the session's
@@ -2360,6 +2383,7 @@ async fn run_started(
         &mut ForceWatch,
         &mut TurnWrites,
     ),
+    steering: &mut Steering,
 ) -> TurnEnd {
     let driver = facts.driver;
     let turn = facts.number;
@@ -2389,6 +2413,7 @@ async fn run_started(
         credit,
         stop_ack,
         cutoffs: orders.cutoffs(),
+        steers: Arc::clone(&steering.steers),
     };
     let requested = start.connection.request(
         |id| {
@@ -2456,7 +2481,7 @@ async fn run_started(
         start: start_id,
         delivery: &delivery,
     };
-    let cut = wait(start, &accepted_turn, (orders, force)).await;
+    let cut = wait(facts, (start, &accepted_turn), (orders, force), steering).await;
     cut_seam().await;
     let end = settle_turn(facts, (start, &accepted_turn), orders, cut);
     with_undecoded(end, &start.thread.registration).await
@@ -2747,11 +2772,13 @@ pub(super) fn ready_cut(forced: bool, decided: bool, overflowed: bool) -> Option
 /// is open (x.3.2 X4 D4.3) the order's end no longer applies: the window
 /// ends at `min(decoded_at + tool_grace, wall)` (`Grace`), at once on a
 /// close or the session's cancellation (`Detach`), or when the tools end
-/// (the delivery decides).
+/// (the delivery decides). Its steer inputs are served beside it
+/// ([`serve_steer`]).
 async fn wait(
-    start: &Started<'_>,
-    accepted: &Accepted<'_>,
+    facts: &Turn<'_>,
+    (start, accepted): (&Started<'_>, &Accepted<'_>),
     (orders, force): (&mut Orders, &mut ForceWatch),
+    steering: &mut Steering,
 ) -> Cut {
     ordered_seam().await;
     let failing = start.connection.failing();
@@ -2811,7 +2838,69 @@ async fn wait(
                 loss_at = Some(Instant::now() + LOSS_EVIDENCE);
             }
             () = sleep_until(loss_at), if loss_at.is_some() => return Cut::LossDeadline,
+            event = steering.next() => {
+                serve_steer(facts, (start, accepted), orders.wall, steering, event);
+            }
         }
+    }
+}
+
+/// The reply of a `turn/steer` naming another turn than the running one
+/// (packet §3: conflicting returned turn IDs are protocol failure).
+const STEER_CONTRADICTED: &str = "the turn/steer reply names another turn";
+
+/// One steer event of the accepted turn's wait (via-gaz, packet §3
+/// Steer). An admitted input naming another vendor turn is
+/// `TurnMismatch`; once the turn's terminal is retained, `NotActive`;
+/// otherwise it is written as `turn/steer` of the running turn under its
+/// client message ID, by the turn's wall. A reply naming another turn
+/// fails the generation `protocol`, as a contradicted start does.
+fn serve_steer(
+    facts: &Turn<'_>,
+    (start, accepted): (&Started<'_>, &Accepted<'_>),
+    wall: Deadline,
+    steering: &mut Steering,
+    event: SteerEvent,
+) {
+    match event {
+        SteerEvent::Request(request) => {
+            if request
+                .expected_vendor_turn
+                .as_deref()
+                .is_some_and(|expected| expected != accepted.id)
+            {
+                return via_routes::codex::refuse(request, via_routes::SteerRefused::TurnMismatch);
+            }
+            if accepted.delivery.decided() || accepted.delivery.draining().is_some() {
+                return via_routes::codex::refuse(request, via_routes::SteerRefused::NotActive);
+            }
+            let client = format!("via-steer-{}-{}", facts.number.get(), request.token);
+            let bounds = WriteBounds::StartBy {
+                start_by: wall,
+                finish_by: Deadline::at(Instant::now() + FINISH_BY),
+            };
+            steering.write(
+                request,
+                (start.connection, &start.thread.id, &accepted.id),
+                (client, bounds),
+            );
+        }
+        SteerEvent::Read(index, Read::Written(outcome)) => steering.written(index, outcome.ok()),
+        SteerEvent::Read(index, Read::Replied(reply)) => {
+            if steering.replied(index, reply, &accepted.id) {
+                let cause = DriverFailure::Route(RouteError::Protocol {
+                    turn: facts.number,
+                    detail: STEER_CONTRADICTED,
+                });
+                let loss = LossRecord {
+                    losses: Arc::clone(&facts.session.losses),
+                    generation: start.generation,
+                };
+                let (lane, registration) = start.registered();
+                registration.fail(&cause, (&facts.driver.health, lane, &loss));
+            }
+        }
+        SteerEvent::Recorded => steering.on_recorded(),
     }
 }
 

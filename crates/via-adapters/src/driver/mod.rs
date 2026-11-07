@@ -466,12 +466,13 @@ impl DriverKind {
         }
     }
 
-    /// Its declared steer support; none from a stub, or from Claude, whose
-    /// steer is unsupported (packet §2).
+    /// Its declared steer support; none from a stub, or from a route whose
+    /// steer is unsupported.
     fn steer(&self) -> Option<&Support> {
         match self {
             Self::Fake(fake) => Some(&fake.profile().capabilities.verbs.steer),
-            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) | Self::OpenCode(_) => None,
+            Self::Codex(_) => Some(crate::codex::steer_support()),
+            Self::Claude(_) | Self::Pi(_) | Self::OpenCode(_) => None,
         }
     }
 

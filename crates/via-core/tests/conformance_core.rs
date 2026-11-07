@@ -4313,6 +4313,96 @@ fn codex_control_races_close_vs_p7_window() {
     });
 }
 
+/// `c2_steer`'s turn prompt.
+const C2_PROMPT: &str = "Run the shell command sleep 12. After it finishes, say the word BASE.";
+
+/// `c2_steer`'s copy for [`codex_keyed_steer_replays_its_delivery`]
+/// (steps one-based): gate `tool` (step 18) right after the tool started,
+/// then the steer's `turn/steer` and reply, the tool's end and the steered
+/// `userMessage` item, then gate `held` (step 25) with the turn still
+/// running, then the rest of the recording.
+fn c2_keyed_copy() -> Value {
+    let mut replay = core_codex::replay("c2_steer");
+    let steps = replay["steps"].as_array_mut().unwrap();
+    let steer = steps
+        .iter()
+        .position(|step| step["expect"]["line"]["method"] == "turn/steer")
+        .unwrap();
+    let recorded = steps
+        .iter()
+        .position(|step| {
+            step["emit"]["line"].as_str().is_some_and(|line| {
+                line.contains("\"item/completed\"") && line.contains("\"clientId\":${client}")
+            })
+        })
+        .unwrap();
+    assert_eq!((steer, recorded), (17, 22), "the c2_steer fixture changed");
+    let gate = json!({"await_signal":{"signal":"SIGUSR1"}});
+    steps.insert(recorded + 1, gate.clone());
+    steps.insert(steer, gate);
+    replay
+}
+
+/// via-gaz (C1 §3.4 keyed steer, packet §3 Steer): through Engine on
+/// `c2_steer`'s replay, a keyed steer sent while the tool runs is written
+/// once as `turn/steer`, and answered delivered,
+/// `queued_after_current_tool`, once Codex recorded it as the steered
+/// `userMessage` item. A repeat under the same key, the turn still
+/// running, gets the same stored outcome and writes nothing: the fake
+/// reads exactly the recording's seven input lines, one `turn/steer`
+/// among them, and the turn keeps one `steer.delivered`.
+#[test]
+fn codex_keyed_steer_replays_its_delivery() {
+    const NAME: &str = "c2_steer";
+    let Some(root) = child("codex_keyed_steer_replays_its_delivery", &no_fake(), &[]) else {
+        return;
+    };
+    let case = codex_case(&root, NAME, c2_keyed_copy());
+    run(async {
+        let daemon = Daemon::open_with(&root, case.config());
+        let session = daemon.spawn(C2_PROMPT, &codex_spawn(&case, 60_000)).await;
+        let raw = json!({"session":session,"handle":HANDLE,
+                         "text":"Also include token VIA_STEER_159 in your final answer.",
+                         "op_key":"k-1"});
+        let steer = || {
+            let engine = Arc::clone(&daemon.engine);
+            let raw = raw.clone();
+            async move {
+                let params = serde_json::from_value(raw.clone()).unwrap();
+                engine.steer(params, &raw.to_string()).await
+            }
+        };
+        let launch = case.at(18).await;
+        case.signal(launch);
+        let first = tokio::time::timeout(Duration::from_secs(20), steer())
+            .await
+            .expect("the steer is answered")
+            .expect("delivered");
+        assert_eq!(
+            first,
+            json!({"turn":format!("{session}/1"),"delivery":"queued_after_current_tool"})
+        );
+        case.at_launch(25, launch).await;
+        let repeat = tokio::time::timeout(Duration::from_secs(10), steer())
+            .await
+            .expect("the repeat is answered while the vendor holds the turn")
+            .expect("the stored outcome");
+        assert_eq!(repeat, first);
+        case.signal(launch);
+        let envelope = daemon.wait(&session, 1).await;
+        assert_eq!(envelope["state"], "completed", "{envelope}");
+        let delivered = events(&daemon, &session)
+            .await
+            .into_iter()
+            .filter(|event| event["type"] == "steer.delivered")
+            .count();
+        assert_eq!(delivered, 1);
+        daemon.close(&session).await;
+        daemon.shutdown().await;
+        assert_eq!(case.reads(launch), 7, "one turn/steer, never a second");
+    });
+}
+
 /// The Codex fixtures' first turn's prompt in `c1_commentary_usage`.
 const C1_PROMPT: &str =
     "Create a file note.txt in this directory with the text OK. Report the result.";

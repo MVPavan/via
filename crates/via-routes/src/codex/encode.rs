@@ -254,19 +254,33 @@ pub fn turn_start(
     })
 }
 
-/// `turn/steer` into the expected active turn (packet §3).
+/// `turn/steer` into the expected active turn (packet §3), under the
+/// client message ID the vendor echoes as the `clientId` of the
+/// `userMessage` item that records the input in the turn.
 pub fn turn_steer(
     id: ClientId,
-    thread_id: &str,
-    expected_turn_id: &str,
+    (thread_id, expected_turn_id): (&str, &str),
+    client_message_id: &str,
     text: &str,
 ) -> Result<Vec<u8>, EncodeError> {
     request(
         id,
         "turn/steer",
         &json!({"threadId": thread_id, "expectedTurnId": expected_turn_id,
+            "clientUserMessageId": client_message_id,
             "input": [{"type": "text", "text": text}]}),
     )
+}
+
+/// A `turn/steer` line's bytes beyond its escaped text: its members, a
+/// 20-digit request ID and client message ID, and its two IDs at
+/// [`crate::SHORT_FIELD_MAX`] bytes each, escaped at six bytes per byte.
+const STEER_OVERHEAD: usize = 256 + 2 * 6 * crate::SHORT_FIELD_MAX;
+
+/// The encoded bytes a `turn/steer` carrying `text` takes at most: the
+/// steer lane's charge for it (C2 §2 independent lanes).
+pub fn turn_steer_len(text: &str) -> usize {
+    crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD)
 }
 
 /// `turn/interrupt` of one turn.

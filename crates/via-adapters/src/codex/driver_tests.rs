@@ -22,6 +22,8 @@ use crate::{
     TurnActivity, TurnCx, TurnNumber, TurnSpec,
 };
 
+mod steer;
+
 const USER_AGENT: &str = "via/0.159.2 (Linux 6.0.0; x86_64) unknown (via; 0.0.0)";
 const MODEL: &str = "gpt-6-sol";
 const CWD: &str = "/work/project";

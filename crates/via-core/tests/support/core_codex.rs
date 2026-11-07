@@ -152,6 +152,17 @@ impl CodexCase {
         }
     }
 
+    /// How many input lines launch `launch` of the fake read (its stdin
+    /// reader's `read <k> launch <n>` progress lines).
+    pub(crate) fn reads(&self, launch: u64) -> usize {
+        let suffix = format!(" launch {launch}");
+        fs::read_to_string(self.dir.join(format!("{}.progress", self.name)))
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.starts_with("read ") && line.ends_with(&suffix))
+            .count()
+    }
+
     /// Launch `launch`'s pid, from the fake's launch log.
     pub(crate) fn pid(&self, launch: u64) -> u32 {
         let log = fs::read_to_string(self.dir.join(format!("{}.launches", self.name))).unwrap();

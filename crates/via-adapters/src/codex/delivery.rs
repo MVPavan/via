@@ -41,9 +41,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use via_routes::codex::{
-    Connection, ConnectionFailure, DECLINE_DEADLINE, ENTRY_BYTES, Incoming, Lane, LaneCharge,
-    LaneEnd, LaneEvent, LaneItem, Mark, Notification, Reply, Routed, ServerRequest, Start,
-    TurnFolder, decode,
+    Connection, ConnectionFailure, DECLINE_DEADLINE, ENTRY_BYTES, Incoming, ItemKind, Lane,
+    LaneCharge, LaneEnd, LaneEvent, LaneItem, Mark, Notification, Reply, Routed, ServerRequest,
+    Start, TurnFolder, decode,
 };
 
 use super::driver::Cutoffs;
@@ -51,6 +51,8 @@ use super::normalize::{
     self, Ledger, Metadata, NormalizeError, Step, StructuredOutput, TurnNormalizer, ledger,
     ledger_on,
 };
+use super::plan::STEER_SEMANTICS;
+use super::steer::Steers;
 use crate::driver::latch;
 use crate::observation::{
     Acceptance, Charge, InstanceReport, Observation, ObservationItem, ObservationLoss,
@@ -58,8 +60,8 @@ use crate::observation::{
 };
 use crate::runtime::event_stall;
 use crate::{
-    AcceptanceToken, DriverFailure, DriverHealth, RouteError, StopAck, TurnActivity, TurnNumber,
-    VendorTerminalStatus, VendorTurnId,
+    AcceptanceToken, DriverFailure, DriverHealth, RouteError, SteerDelivery, SteerToken, StopAck,
+    TurnActivity, TurnNumber, VendorTerminalStatus, VendorTurnId,
 };
 
 /// `omitted` when the count of lost messages is unknown or saturated
@@ -306,8 +308,14 @@ impl Delivery {
     }
 
     /// Sends `item` into its reserved room unless sealed; `last` completes
-    /// the message.
-    fn send(&self, reserved: Reserved<'_>, item: ObservationItem, last: Option<bool>) -> bool {
+    /// the message. `then` runs once it is sent, still in the seal's
+    /// critical section: a seal either refuses the item or follows it.
+    fn send(
+        &self,
+        reserved: Reserved<'_>,
+        item: ObservationItem,
+        (last, then): (Option<bool>, impl FnOnce()),
+    ) -> bool {
         let mut seal = self.lock();
         if seal.sealed.is_some() {
             return false;
@@ -317,6 +325,7 @@ impl Delivery {
             seal.complete = true;
             seal.tools_open = tools_open;
         }
+        then();
         true
     }
 
@@ -520,6 +529,9 @@ pub(crate) struct StartCx {
     /// What the consumer judges the turn's cleanup evidence by, at its
     /// decode (X4 critical review).
     pub(crate) cutoffs: Cutoffs,
+    /// The turn's booked steer inputs (via-gaz): a `userMessage` item
+    /// recording one delivers it.
+    pub(crate) steers: Arc<Steers>,
 }
 
 /// How the consumer ended (x.3.2 X3 §5.4); the first outcome stays.
@@ -1889,6 +1901,11 @@ impl Normalizing {
             delivery.complete(self.tools_open());
             return;
         }
+        // via-gaz: the vendor recorded a booked steer input in the turn.
+        if let Some(steered) = steered(notification, &held.cx.steers) {
+            let steers = Arc::clone(&held.cx.steers);
+            return self.steered(delivery, &steers, steered, at).await;
+        }
         let step = match held.normalizer.as_mut() {
             Some(normalizer) => normalizer.observe(notification, at),
             None => Ok(Step::Activity),
@@ -1971,6 +1988,37 @@ impl Normalizing {
                     Some(retained) => self.late_terminal(&accepted, retained, at).await,
                 }
             }
+        }
+    }
+
+    /// via-gaz: the running turn's `userMessage` item recorded its steer
+    /// input `token`, already marked acknowledged: its `steer.delivered`
+    /// goes out, and its caller learns whether it is on the session
+    /// channel in the seal's section, before the turn's end can answer it.
+    async fn steered(
+        &mut self,
+        delivery: &Arc<Delivery>,
+        steers: &Steers,
+        token: u64,
+        at: Instant,
+    ) {
+        let accepted = self
+            .held
+            .as_ref()
+            .and_then(|held| held.accepted.clone())
+            .unwrap_or_default();
+        let observation = Observation::SteerDelivered {
+            delivery: SteerDelivery::Partial(STEER_SEMANTICS.into()),
+            token: SteerToken::new(token),
+        };
+        let last = Some(self.tools_open());
+        let sent = self
+            .output_then(delivery, &accepted, observation, (last, at), || {
+                steers.emitted(token, true);
+            })
+            .await;
+        if !sent {
+            steers.emitted(token, false);
         }
     }
 
@@ -2104,6 +2152,20 @@ impl Normalizing {
         observation: Observation,
         (last, at): (Option<bool>, Instant),
     ) -> bool {
+        self.output_then(delivery, turn, observation, (last, at), || {})
+            .await
+    }
+
+    /// [`Self::output`], running `then` once the item is sent, in the
+    /// seal's critical section.
+    async fn output_then(
+        &mut self,
+        delivery: &Arc<Delivery>,
+        turn: &str,
+        observation: Observation,
+        (last, at): (Option<bool>, Instant),
+        then: impl FnOnce(),
+    ) -> bool {
         let item = ObservationItem {
             at,
             vendor_turn: VendorTurnId::try_from(turn.to_owned()).ok(),
@@ -2128,7 +2190,7 @@ impl Normalizing {
                     self.sink.reserve(&item, self.stall_by.saturating_duration_since(Instant::now())),
                 ) => reserved.unwrap_or(Err(Undelivered::Stalled)),
             };
-            reserved.map(|reserved| delivery.send(reserved, item, last))
+            reserved.map(|reserved| delivery.send(reserved, item, (last, then)))
         };
         match sent {
             Ok(true) => {}
@@ -2142,6 +2204,19 @@ impl Normalizing {
         admitted().await;
         true
     }
+}
+
+/// via-gaz: the token of the booked steer input whose record
+/// `notification` is (a `userMessage` item started with its client
+/// message ID), marked acknowledged at its first record.
+fn steered(notification: &Notification, steers: &Steers) -> Option<u64> {
+    let Notification::ItemStarted(event) = notification else {
+        return None;
+    };
+    if event.item.kind != ItemKind::UserMessage {
+        return None;
+    }
+    steers.recorded(event.item.client_id.as_deref()?)
 }
 
 /// Releases a staged charge no entry took, when dropped.
@@ -2288,7 +2363,7 @@ mod tests {
     async fn send(delivery: &Delivery, sink: &ObservationSink, text: &str, last: bool) -> bool {
         let item = item(text);
         let reserved = sink.reserve(&item, Duration::from_secs(1)).await.unwrap();
-        delivery.send(reserved, item, last.then_some(false))
+        delivery.send(reserved, item, (last.then_some(false), || {}))
     }
 
     fn terminal() -> Retained {
@@ -2409,7 +2484,7 @@ mod tests {
                     biased;
                     () = delivery.sealed.cancelled() => false,
                     reserved = sink.reserve(&item, Duration::from_secs(10)) => {
-                        delivery.send(reserved.unwrap(), item, Some(false))
+                        delivery.send(reserved.unwrap(), item, (Some(false), || {}))
                     }
                 }
             }

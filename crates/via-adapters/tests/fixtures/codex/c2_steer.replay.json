@@ -1,5 +1,5 @@
 {
-  "source": "Codex re-probe c2 (steer during a running tool), 0.159.2, 2026-09-30; model/list reply spliced from re-probe cat (3 of 8 rows, descriptions neutralized); thread/start sandbox echo and turn/start sandboxPolicy adapted from the recorded read-only bound to dangerFullAccess (full, the only bound VIA admits); the stale steer's expected id is synthetic; the idle steer after the terminal dropped; the run ends at VIA's stdin close (await_eof) after its last close, as the probe closed stdin at the end of the run (exit 0 recorded)",
+  "source": "Codex re-probe c2 (steer during a running tool), 0.159.2, 2026-09-30; model/list reply spliced from re-probe cat (3 of 8 rows, descriptions neutralized); thread/start sandbox echo and turn/start sandboxPolicy adapted from the recorded read-only bound to dangerFullAccess (full, the only bound VIA admits); the stale steer dropped (VIA refuses it before any write); the steered userMessage item's clientId set to VIA's clientUserMessageId (the probe sent none; 0.166.0 echoes it as the item's clientId); the idle steer after the terminal dropped; the run ends at VIA's stdin close (await_eof) after its last close, as the probe closed stdin at the end of the run (exit 0 recorded)",
   "notes": "Step 10 (turn/start) names step 8, the thread/start reply, as its causal predecessor (after_emit): VIA writes it on that reply, independently of the thread/started notification the server wrote after it.",
   "argv": [
     "app-server",
@@ -171,38 +171,14 @@
           }
         },
         "capture": {
-          "steer": "/id"
+          "steer": "/id",
+          "client": "/params/clientUserMessageId"
         }
       }
     },
     {
       "emit": {
         "line": "{\"id\":${steer},\"result\":{\"turnId\":\"019a0000-0000-7000-8000-000000200001\"}}"
-      }
-    },
-    {
-      "expect": {
-        "line": {
-          "method": "turn/steer",
-          "params": {
-            "threadId": "019a0000-0000-7000-8000-000000100001",
-            "expectedTurnId": "019a0000-0000-7000-8000-000000200009",
-            "input": [
-              {
-                "type": "text",
-                "text": "Ignore this stale input."
-              }
-            ]
-          }
-        },
-        "capture": {
-          "stale": "/id"
-        }
-      }
-    },
-    {
-      "emit": {
-        "line": "{\"id\":${stale},\"error\":{\"code\":-32600,\"message\":\"expected active turn id `019a0000-0000-7000-8000-000000200009` but found `019a0000-0000-7000-8000-000000200001`\"}}"
       }
     },
     {
@@ -217,12 +193,12 @@
     },
     {
       "emit": {
-        "line": "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"userMessage\",\"id\":\"019a0000-0000-7000-8000-000000300003\",\"clientId\":null,\"content\":[{\"type\":\"text\",\"text\":\"Also include token VIA_STEER_159 in your final answer.\",\"text_elements\":[]}]},\"threadId\":\"019a0000-0000-7000-8000-000000100001\",\"turnId\":\"019a0000-0000-7000-8000-000000200001\",\"startedAtMs\":1790000017655},\"emittedAtMs\":1790000017655}"
+        "line": "{\"method\":\"item/started\",\"params\":{\"item\":{\"type\":\"userMessage\",\"id\":\"019a0000-0000-7000-8000-000000300003\",\"clientId\":${client},\"content\":[{\"type\":\"text\",\"text\":\"Also include token VIA_STEER_159 in your final answer.\",\"text_elements\":[]}]},\"threadId\":\"019a0000-0000-7000-8000-000000100001\",\"turnId\":\"019a0000-0000-7000-8000-000000200001\",\"startedAtMs\":1790000017655},\"emittedAtMs\":1790000017655}"
       }
     },
     {
       "emit": {
-        "line": "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"userMessage\",\"id\":\"019a0000-0000-7000-8000-000000300003\",\"clientId\":null,\"content\":[{\"type\":\"text\",\"text\":\"Also include token VIA_STEER_159 in your final answer.\",\"text_elements\":[]}]},\"threadId\":\"019a0000-0000-7000-8000-000000100001\",\"turnId\":\"019a0000-0000-7000-8000-000000200001\",\"completedAtMs\":1790000017655},\"emittedAtMs\":1790000017655}"
+        "line": "{\"method\":\"item/completed\",\"params\":{\"item\":{\"type\":\"userMessage\",\"id\":\"019a0000-0000-7000-8000-000000300003\",\"clientId\":${client},\"content\":[{\"type\":\"text\",\"text\":\"Also include token VIA_STEER_159 in your final answer.\",\"text_elements\":[]}]},\"threadId\":\"019a0000-0000-7000-8000-000000100001\",\"turnId\":\"019a0000-0000-7000-8000-000000200001\",\"completedAtMs\":1790000017655},\"emittedAtMs\":1790000017655}"
       }
     },
     {
