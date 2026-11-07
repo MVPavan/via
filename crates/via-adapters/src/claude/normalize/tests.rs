@@ -1377,3 +1377,72 @@ fn failed_result_keeps_only_typed_metadata() {
         .unwrap_or_default();
     assert!(vendor.contains("\"errorMessage\":\"kept\""), "{vendor}");
 }
+
+/// Packet §5: Claude's replay of a user line VIA wrote is never content:
+/// one that carries a tool result (no vendor does) ends no call, and the
+/// prompt's own replay is no model output or acceptance.
+#[test]
+fn replays_are_never_content() {
+    let replayed = |content: &Value| {
+        json!({"type":"user","session_id":NEW_SID,"uuid":"u-1","isReplay":true,
+            "message":{"role":"user","content":content}})
+        .to_string()
+    };
+    let (normalizer, run) = run_lines(
+        &facts(NEW_SID, false),
+        &[
+            init_line(NEW_SID),
+            replayed(&json!([{"type":"text","text":"the prompt"}])),
+            tool_use("t1", "Bash", &json!({"command":"sleep 3"})),
+            replayed(&json!([{"type":"tool_result","tool_use_id":"t1","content":"x"}])),
+            replayed(&json!("a steer")),
+        ],
+    );
+    assert_eq!(
+        run.kinds(),
+        [
+            "session.vendor_identity_confirmed",
+            "turn.accepted",
+            "progress"
+        ]
+    );
+    assert_eq!(normalizer.open_tools(), 1);
+    assert_eq!(normalizer.unmatched_tool_results(), 0);
+}
+
+/// Packet §7 with steer: an interrupt receipt may list as still queued the
+/// steer lines VIA wrote that Claude has not replayed, and no more; a
+/// replayed line is no longer queued.
+#[test]
+fn receipt_queue_holds_only_unreplayed_steers() {
+    let receipt =
+        |queued: usize| receipt_line(RID, &json!({"still_queued": vec![json!({}); queued]}));
+    for (written, replayed, queued, contradiction) in [
+        (1, 0, 1, false),
+        (2, 1, 1, false),
+        (2, 0, 2, false),
+        (1, 1, 1, true),
+        (1, 0, 2, true),
+        (0, 0, 1, true),
+    ] {
+        let mut normalizer = Normalizer::new(facts(NEW_SID, false));
+        feed(&mut normalizer, &init_line(NEW_SID));
+        for _ in 0..written {
+            normalizer.steer_written();
+        }
+        for _ in 0..replayed {
+            normalizer.steer_delivered();
+        }
+        normalizer.interrupt_sent(RID.to_owned());
+        let batch = feed(&mut normalizer, &receipt(queued));
+        assert_eq!(
+            matches!(batch.end, Some(End::Protocol(_))),
+            contradiction,
+            "{written} written, {replayed} replayed, {queued} queued"
+        );
+        if !contradiction {
+            feed(&mut normalizer, &abort_line("error_during_execution"));
+            assert!(normalizer.acknowledged());
+        }
+    }
+}

@@ -1,32 +1,37 @@
 //! The Claude Code route's private per-turn lifecycle (packet §§2, 5–7;
 //! adapter design §6): one VIA turn on one private `claude -p` process,
 //! over the shared private lifecycle ([`private::turn`]). Route owns the
-//! wire order: the one user line, an immediate decline of every control
+//! wire order: the one user line, the steer lines and their pairing with
+//! Claude's replays (packet §5), an immediate decline of every control
 //! request on the control lane, the one interrupt (paired by the ID it
 //! allocates), stdin EOF after the result, and the phase rules that need
 //! no Claude semantics. Identity, acceptance, the handshake check and the
 //! terminal mapping are the Adapter's normalizer.
 
 use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::messages::{
     ControlRequest, DecodeError, Message, ResultMessage, control_decline, decode,
-    interrupt_request, user_start,
+    interrupt_request, user_start, user_steer,
 };
 use crate::private::{
-    self, AfterTerminal, Closed, Failed, Hop, Interrupt, PrivateProtocol, Serving, protocol,
+    self, AfterTerminal, Closed, Failed, Hop, Interrupt, PrivateProtocol, Serving, pending,
+    protocol,
 };
+use crate::steer::{ControlPermit, SteerProgress, SteerRefused, SteerRequest};
 use crate::{
     Deadline, PrivateProcessSpec, Retirement, RouteError, RouteFailure, RouteRuntime, SendOutcome,
     StopSources, StopWatch, TurnNumber,
 };
 use via_wire::{
-    ExitReport, OutboundMessage, WireCleanup, WireCloseReport, WireMessages, WireSender,
-    WriteBounds,
+    ExitReport, OutboundMessage, PendingWrite, WireCleanup, WireCloseReport, WireError,
+    WireMessages, WireSender, WriteBounds,
 };
 
 /// The packet §6 bound on answering a control request: its decline's
@@ -57,6 +62,14 @@ pub enum ClaudeItem {
     /// VIA enqueued its one interrupt under this request ID, before any
     /// later message was read: its receipt pairs with it (packet §7).
     InterruptSent(String),
+    /// VIA began writing a steer line, before any later message was read:
+    /// until Claude replays it, an interrupt receipt may list it as still
+    /// queued (packet §7).
+    SteerWritten,
+    /// Claude replayed the steer line of the caller with this token before
+    /// the turn's result: it took the input into the running turn (packet
+    /// §5). The replay itself is never content.
+    SteerDelivered(u64),
 }
 
 /// The one start of a Claude turn: the prompt as one user line.
@@ -121,8 +134,11 @@ impl ClaudeRoute {
     /// admitted message and the interrupt's ID go on the `hop` in decode
     /// order; up to 1,024 messages (4 MiB) wait for room on it, so a
     /// control request is still read and declined at once while the
-    /// Adapter's observations are blocked. The turn's end goes on `end`.
-    /// Returns the process's retirement.
+    /// Adapter's observations are blocked. `steer` is the turn's steer
+    /// lane (packet §5): each input is written once the prompt was and
+    /// before the result, and delivered by Claude's replay of it before the
+    /// result. The turn's end goes on `end`. Returns the process's
+    /// retirement.
     pub async fn turn(
         &self,
         process: PrivateProcessSpec,
@@ -133,9 +149,9 @@ impl ClaudeRoute {
             watch::Receiver<Option<tokio::time::Instant>>,
             (StopWatch, StopSources),
         ),
-        end: oneshot::Sender<ClaudeTurn>,
+        (end, steer): (oneshot::Sender<ClaudeTurn>, mpsc::Receiver<SteerRequest>),
     ) -> Retirement {
-        private::turn::<ClaudeLane>(&self.runtime, process, start, hop, signals, end).await
+        private::turn::<ClaudeLane>(&self.runtime, process, start, hop, signals, (end, steer)).await
     }
 }
 
@@ -147,6 +163,41 @@ pub(crate) struct ClaudeLane {
     end: oneshot::Sender<ClaudeTurn>,
     /// The first `result`, kept (AD4).
     result: Option<Box<ResultMessage>>,
+    /// The driver's steer requests for this turn; `None` once its lane
+    /// closed.
+    requests: Option<mpsc::Receiver<SteerRequest>>,
+    /// The steer line being written, kept pinned while other waits run:
+    /// one at a time.
+    writing: Option<PendingWrite>,
+    /// The steers written, or being written, that are not answered yet.
+    steers: Vec<Steer>,
+    /// A steer was still unreplayed at the result: Claude would start a
+    /// turn of its own for it, so the process stops at once (packet §5).
+    lost: bool,
+}
+
+/// A steer Route started writing, until it is answered.
+struct Steer {
+    /// The fresh `uuid` its line carries and Claude's replay repeats.
+    uuid: String,
+    /// Its caller's token, which its delivery report carries.
+    token: u64,
+    reply: oneshot::Sender<Result<(), SteerRefused>>,
+    progress: Arc<SteerProgress>,
+    /// Its write answered `Written`.
+    written: bool,
+    /// Claude replayed it before its write answered.
+    replayed: bool,
+    /// Its share of the control budget, returned when it is answered.
+    _permit: ControlPermit,
+}
+
+/// An event of the steer lane.
+pub(crate) enum SteerEvent {
+    /// The steer line's write answered.
+    Written(Result<SendOutcome, WireError>),
+    /// A steer request, or `None` once the driver's lane closed.
+    Request(Option<SteerRequest>),
 }
 
 /// The decline of `request` was not written whole, or cannot be written:
@@ -154,6 +205,70 @@ pub(crate) struct ClaudeLane {
 const UNANSWERED: &str = "a control request VIA could not decline";
 
 impl ClaudeLane {
+    /// The lane's next event: the steer write's answer while one is
+    /// pending, else the next steer request. Cancel-safe.
+    async fn next_event(&mut self) -> SteerEvent {
+        let writing = self.writing.is_some();
+        tokio::select! {
+            biased;
+            written = pending(self.writing.as_mut()), if writing => SteerEvent::Written(written),
+            request = recv(self.requests.as_mut()), if !writing => SteerEvent::Request(request),
+            else => std::future::pending().await,
+        }
+    }
+
+    /// The steer line's write answered: one not written whole is refused
+    /// at once, one written is answered once Claude replayed it.
+    fn steer_written(&mut self, outcome: &Result<SendOutcome, WireError>) {
+        self.writing = None;
+        // The steer being written is the one whose write never answered;
+        // gone when the result answered it first.
+        let Some(at) = self.steers.iter().position(|steer| !steer.written) else {
+            return;
+        };
+        if !matches!(outcome, Ok(SendOutcome::Written)) {
+            self.steers.remove(at).answer(Err(SteerRefused::NotWritten));
+        } else if self.steers[at].replayed {
+            self.steers.remove(at).answer(Ok(()));
+        } else {
+            self.steers[at].written = true;
+        }
+    }
+
+    /// Claude replayed the user line under `uuid`: the token of the steer
+    /// it delivers, if it is one of Route's. The acknowledgement is marked
+    /// before the report goes on the hop (critical r5 #1); the steer is
+    /// answered once its write answered too.
+    fn replayed(&mut self, uuid: Option<&str>) -> Option<u64> {
+        let at = self
+            .steers
+            .iter()
+            .position(|steer| uuid == Some(steer.uuid.as_str()))?;
+        let steer = &mut self.steers[at];
+        steer.progress.mark_acknowledged();
+        let token = steer.token;
+        if steer.written {
+            self.steers.remove(at).answer(Ok(()));
+        } else {
+            steer.replayed = true;
+        }
+        Some(token)
+    }
+
+    /// The result was read: a steer Claude replayed is delivered; one not
+    /// replayed lost the race (packet §5): it is `NotDelivered`, since
+    /// Claude may hold it, and the process gets no exit grace.
+    fn result_read(&mut self) {
+        for steer in self.steers.drain(..) {
+            if steer.replayed {
+                steer.answer(Ok(()));
+            } else {
+                self.lost = true;
+                steer.answer(Err(SteerRefused::NotWritten));
+            }
+        }
+    }
+
     fn send(self, outcome: Result<ClaudeRouteResult, RouteFailure>) {
         // The driver's turn was dropped: nobody reads the end.
         let _unread = self.end.send(ClaudeTurn {
@@ -197,11 +312,105 @@ impl ClaudeLane {
             Ok(_) | Err(_) => Err(protocol(turn, UNANSWERED).into()),
         }
     }
+
+    /// Starts one steer line's write (packet §5), or answers why not. A
+    /// steer joins only the running turn: before the prompt was written
+    /// whole, once the result was read, after the interrupt or the
+    /// Adapter's stall it is refused, nothing written. Claude's turn has no
+    /// vendor turn ID, so a steer naming one names another turn.
+    fn steer(serving: &mut Serving<'_, Self>, request: SteerRequest) {
+        let SteerRequest {
+            text,
+            expected_vendor_turn,
+            token,
+            reply,
+            progress,
+            permit,
+        } = request;
+        let refused = if !serving.written
+            || serving.lane.result.is_some()
+            || serving.interrupt != Interrupt::NotSent
+            || serving.stall.is_some()
+        {
+            Some(SteerRefused::NotActive)
+        } else if expected_vendor_turn.is_some() {
+            Some(SteerRefused::TurnMismatch)
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            // The steer caller went away: nobody waits for the answer.
+            let _ = reply.send(Err(refused));
+            return;
+        }
+        let uuid = fresh_uuid(serving.turn, token);
+        progress.mark_write_started();
+        let written = serving.hop.made(ClaudeItem::SteerWritten);
+        serving.hold((written, 0));
+        serving.lane.writing = Some(serving.sender.write(
+            user_steer(text, &uuid),
+            WriteBounds::CutAt(serving.deadline),
+        ));
+        serving.lane.steers.push(Steer {
+            uuid,
+            token,
+            reply,
+            progress,
+            written: false,
+            replayed: false,
+            _permit: permit,
+        });
+    }
+}
+
+impl Steer {
+    /// Answers its caller and returns its control budget.
+    fn answer(self, answer: Result<(), SteerRefused>) {
+        // The steer caller went away: nobody waits for the answer.
+        let _ = self.reply.send(answer);
+    }
+}
+
+/// The next steer request, or `None` once the lane closed; never without
+/// a lane.
+async fn recv(requests: Option<&mut mpsc::Receiver<SteerRequest>>) -> Option<SteerRequest> {
+    match requests {
+        Some(requests) => requests.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// A fresh version-4 UUID for one steer line: Claude keeps it in its
+/// session transcript and repeats it in the replay, so it must not repeat
+/// across the session's turns. Two randomly keyed hashers of the turn and
+/// token give its 128 bits; it is a correlation ID, not a secret.
+fn fresh_uuid(turn: TurnNumber, token: u64) -> String {
+    let half = |salt: u8| {
+        let mut hasher = RandomState::new().build_hasher();
+        hasher.write_u8(salt);
+        hasher.write_u32(turn.get());
+        hasher.write_u64(token);
+        hasher.finish()
+    };
+    let mut bytes = [0_u8; 16];
+    bytes[..8].copy_from_slice(&half(0).to_be_bytes());
+    bytes[8..].copy_from_slice(&half(1).to_be_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let mut uuid = String::with_capacity(36);
+    for (at, byte) in bytes.iter().enumerate() {
+        if matches!(at, 4 | 6 | 8 | 10) {
+            uuid.push('-');
+        }
+        // Writing to a `String` cannot fail.
+        let _ = write!(uuid, "{byte:02x}");
+    }
+    uuid
 }
 
 /// Claude Code's protocol over the private lifecycle.
 impl PrivateProtocol for ClaudeLane {
-    type Input = oneshot::Sender<ClaudeTurn>;
+    type Input = (oneshot::Sender<ClaudeTurn>, mpsc::Receiver<SteerRequest>);
     type Start = ClaudeStart;
     type Payload = Message;
     type Message = ClaudeItem;
@@ -209,13 +418,20 @@ impl PrivateProtocol for ClaudeLane {
     type Result = ClaudeRouteResult;
     type Kept = Infallible;
     type Keep = Infallible;
-    type Event = Infallible;
+    type Event = SteerEvent;
 
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a message";
 
-    fn open(end: Self::Input) -> Self {
-        Self { end, result: None }
+    fn open((end, requests): Self::Input) -> Self {
+        Self {
+            end,
+            result: None,
+            requests: Some(requests),
+            writing: None,
+            steers: Vec::new(),
+            lost: false,
+        }
     }
 
     fn unopened(end: Self::Input, outcome: Result<ClaudeRouteResult, RouteFailure>) {
@@ -282,7 +498,12 @@ impl PrivateProtocol for ClaudeLane {
     /// ended: it is not handed on, and the finalization ends now, so the
     /// group is force-closed and the turn keeps its result.
     /// Before the result, a control request is declined at once, and
-    /// handed on only once its decline was written whole.
+    /// handed on only once its decline was written whole, and Claude's
+    /// replay of a steer line is that steer's delivery (packet §5); any
+    /// other replay is handed on as the user line it is, which the
+    /// normalizer never takes as content. The first result answers every
+    /// steer still waiting; when one lost the race, nothing after the
+    /// result is handed on.
     async fn admit(
         serving: &mut Serving<'_, Self>,
         message: Message,
@@ -312,6 +533,12 @@ impl PrivateProtocol for ClaudeLane {
         if foreign {
             return Ok(Some(ClaudeItem::Message(message)));
         }
+        // A steer lost the race to the result (packet §5): what Claude
+        // writes after it is its own turn for that steer, never this one's.
+        // The finalization ends at once; what it reads meanwhile is dropped.
+        if read && serving.lane.lost {
+            return Ok(None);
+        }
         match message {
             Message::Result(_) if read => Err(protocol(turn, "a second result").into()),
             Message::Init(_) if read => {
@@ -320,8 +547,15 @@ impl PrivateProtocol for ClaudeLane {
             }
             Message::ControlRequest(_) if read => Err(protocol(turn, UNANSWERED).into()),
             Message::ControlRequest(request) => Self::decline(serving, request).await,
+            Message::User(user) if user.replay && !read => {
+                Ok(Some(match serving.lane.replayed(user.uuid.as_deref()) {
+                    Some(token) => ClaudeItem::SteerDelivered(token),
+                    None => ClaudeItem::Message(Message::User(user)),
+                }))
+            }
             Message::Result(result) => {
                 serving.lane.result = Some(Box::new((*result).clone()));
+                serving.lane.result_read();
                 Ok(Some(ClaudeItem::Message(Message::Result(result))))
             }
             message @ (Message::Init(_)
@@ -372,12 +606,20 @@ impl PrivateProtocol for ClaudeLane {
     /// Per turn: stdin EOF after the result, then S1's close (AD19),
     /// within [`EXIT_GRACE`] of the result: past it the finalization takes
     /// the late path, which force-closes the group and keeps the result.
+    /// A steer that lost the race to the result leaves no grace: Claude
+    /// would start a turn of its own for it, so the late path is taken at
+    /// once and nothing more is read (packet §5).
     fn after_terminal<'s>(
         serving: &'s mut Serving<'_, Self>,
         _messages: &'s mut WireMessages,
         terminal: ResultRead,
     ) -> impl Future<Output = Result<AfterTerminal<Self>, Failed>> + Send + 's {
-        let grace = tokio::time::Instant::now() + EXIT_GRACE;
+        let now = tokio::time::Instant::now();
+        let grace = if serving.lane.lost {
+            now
+        } else {
+            now + EXIT_GRACE
+        };
         serving.deadline = Deadline::at(serving.deadline.instant().min(grace));
         std::future::ready(Ok(AfterTerminal::Finalize(terminal)))
     }
@@ -412,15 +654,21 @@ impl PrivateProtocol for ClaudeLane {
         match keep {}
     }
 
+    /// The steer lane: a pending write, or requests to take.
     fn has_event(&self) -> bool {
-        false
+        self.writing.is_some() || self.requests.is_some()
     }
 
-    fn event(&mut self) -> impl Future<Output = Infallible> + Send + '_ {
-        std::future::pending()
+    fn event(&mut self) -> impl Future<Output = SteerEvent> + Send + '_ {
+        self.next_event()
     }
 
-    fn on_event(_serving: &mut Serving<'_, Self>, event: Infallible) -> Result<(), Failed> {
-        match event {}
+    fn on_event(serving: &mut Serving<'_, Self>, event: SteerEvent) -> Result<(), Failed> {
+        match event {
+            SteerEvent::Written(written) => serving.lane.steer_written(&written),
+            SteerEvent::Request(Some(request)) => Self::steer(serving, request),
+            SteerEvent::Request(None) => serving.lane.requests = None,
+        }
+        Ok(())
     }
 }

@@ -874,6 +874,7 @@ fn argv(launch: Launch<'_>, mcp_off: bool) -> Value {
         json!("--output-format"),
         json!("stream-json"),
         json!("--verbose"),
+        json!("--replay-user-messages"),
         json!("--model"),
         json!("haiku"),
     ];
@@ -904,7 +905,7 @@ fn argv(launch: Launch<'_>, mcp_off: bool) -> Value {
 /// launches.
 fn restricted(recipe: &Value) -> Value {
     let mut flags = recipe.as_array().cloned().unwrap_or_default();
-    flags.insert(10, json!("--restricted"));
+    flags.insert(11, json!("--restricted"));
     Value::Array(flags)
 }
 
@@ -3267,4 +3268,364 @@ fn status_kib(pid: u32, field: &str) -> Option<u64> {
         .lines()
         .find_map(|line| line.strip_prefix(field))
         .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok())
+}
+
+// ------------------------------------------------------------- steer
+
+/// The steer text every steer scenario sends.
+const STEER: &str = "Also: append the word BANANA to your final reply.";
+
+/// The partial semantics Claude's steer declares (packet §3).
+const STEER_SEMANTICS: &str = "queued_after_current_tool";
+
+/// One raw C1 `steer` on its own connection: the reply object. The CLI
+/// has no `--expect-turn`, so the scenarios speak C1 directly.
+fn steer_rpc(runtime: &Path, params: &Value) -> Result<Value, ScenarioError> {
+    daemon::Raw::open_at(runtime)?.exchange(&daemon::request(1, "steer", params))
+}
+
+/// [`steer_rpc`] on another thread, for a steer that waits on the turn:
+/// joined with [`joined`].
+fn steer_async(d: &Deployment, params: Value) -> thread::JoinHandle<Result<Value, ScenarioError>> {
+    let runtime = d.runtime.clone();
+    thread::spawn(move || steer_rpc(&runtime, &params))
+}
+
+/// A steer thread's reply, recorded as evidence `name`.
+fn joined(
+    evidence: &Evidence,
+    name: &str,
+    steering: thread::JoinHandle<Result<Value, ScenarioError>>,
+) -> Result<Value, ScenarioError> {
+    let reply = steering
+        .join()
+        .map_err(|_| infra("the steer thread panicked"))??;
+    evidence
+        .write(&format!("{name}.json"), reply.to_string().as_bytes())
+        .map_err(infra)?;
+    Ok(reply)
+}
+
+/// The steer params of `session`, with `extra` members.
+fn steer_params(session: &str, extra: &Value) -> Value {
+    let mut params = json!({"session": session, "handle": HANDLE, "text": STEER});
+    if let (Some(params), Some(extra)) = (params.as_object_mut(), extra.as_object()) {
+        params.extend(extra.clone());
+    }
+    params
+}
+
+/// Whether `reply` is the C1 refusal `kind` (with `reason` for
+/// `steer_failed`).
+fn steer_refused(reply: &Value, kind: &str, reason: Option<&str>) -> bool {
+    reply["error"]["data"]["kind"] == kind
+        && reason.is_none_or(|reason| reply["error"]["data"]["reason"] == reason)
+}
+
+/// An assistant `Bash` call, the turn's acceptance.
+fn bash_call(sid: &str, command: &str) -> Value {
+    emit(
+        &json!({"type": "assistant", "message": {"model": "claude-haiku-4-5-20251001",
+        "id": "msg_01SYNTH000001", "type": "message", "role": "assistant",
+        "content": [{"type": "tool_use", "id": "toolu_01SYNTH000001", "name": "Bash",
+            "input": {"command": command}}],
+        "usage": {"input_tokens": 7, "output_tokens": 3}},
+        "parent_tool_use_id": null, "session_id": sid}),
+    )
+}
+
+/// The `Bash` call's result.
+fn bash_result(sid: &str) -> Value {
+    emit(
+        &json!({"type": "user", "message": {"role": "user", "content": [
+            {"tool_use_id": "toolu_01SYNTH000001", "type": "tool_result",
+             "content": "SLEEP_DONE", "is_error": false}]},
+        "parent_tool_use_id": null, "session_id": sid,
+        "uuid": "00000000-0000-4000-8000-000000000003"}),
+    )
+}
+
+/// The steer line VIA writes (packet §5): a user message with no
+/// priority, its `uuid` captured as `${steer}`.
+fn steer_line() -> Value {
+    json!({"expect": {"line": {"type": "user", "parent_tool_use_id": null,
+        "message": {"role": "user", "content": STEER}},
+        "capture": {"steer": "/uuid"}, "absent": ["/priority"]}})
+}
+
+/// Claude's replay of the steer line as it takes it into the turn
+/// (`--replay-user-messages`; probe of 2026-11-07, 2.1.319).
+fn steer_replay(sid: &str) -> Value {
+    json!({"emit": {"line": format!(
+        "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":{}}},\
+         \"parent_tool_use_id\":null,\"session_id\":\"{sid}\",\"uuid\":${{steer}},\
+         \"isReplay\":true}}",
+        json!(STEER)
+    )}})
+}
+
+/// Packet §5 steer: a steer written while a tool runs is replayed at the
+/// next step boundary, before the result: it is delivered (C1 §5.4), its
+/// `steer.delivered` event committed while the turn still runs, and the
+/// turn completes with one result. While it runs, a steer naming another
+/// turn is `turn_mismatch` and writes nothing; once it ended, a fresh
+/// steer is `no_active_turn`, and the keyed steer's repeat replays its
+/// stored outcome without writing again (the fake fails on any input line
+/// it did not expect).
+#[test]
+fn claude_steer_delivered_mid_turn_through_daemon() -> TestResult {
+    scenario("claude_steer_delivered_mid_turn", |d, evidence| {
+        let id = sid(Launch::New);
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                bash_call(id, "sleep 3"),
+                steer_line(),
+                bash_result(id),
+                steer_replay(id),
+                gate(),
+                reply(id, "ONE BANANA"),
+                result(id, "ONE BANANA", 0.01),
+                await_eof(),
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        let keyed = steer_params(&session, &json!({"op_key": "steer-1"}));
+        let delivered = joined(evidence, "steer", steer_async(d, keyed.clone()))?;
+        let expected = json!({"turn": format!("{session}/1"), "delivery": STEER_SEMANTICS});
+        check(delivered["result"] == expected, || {
+            format!("steer reply: {delivered}")
+        })?;
+        // Answered at the gate after the replay: before the result.
+        let (state, _) = d.turn(&session, 1)?;
+        let event = d.await_event(&session, 1, "steer.delivered")?;
+        check(
+            state == "running" && event["delivery"] == STEER_SEMANTICS,
+            || format!("turn {state} at the steer's reply; event {event}"),
+        )?;
+        let mismatch = steer_rpc(
+            &d.runtime,
+            &steer_params(&session, &json!({"expect_turn": 2})),
+        )?;
+        check(steer_refused(&mismatch, "turn_mismatch", None), || {
+            format!("steer naming turn 2: {mismatch}")
+        })?;
+        d.release(1)?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        check(
+            completed(&envelope) && envelope["final_text"] == "ONE BANANA",
+            || format!("envelope: {envelope}"),
+        )?;
+        let idle = steer_rpc(&d.runtime, &steer_params(&session, &json!({})))?;
+        check(steer_refused(&idle, "no_active_turn", None), || {
+            format!("steer on an idle session: {idle}")
+        })?;
+        let repeat = steer_rpc(&d.runtime, &keyed)?;
+        check(repeat["result"] == expected, || {
+            format!("keyed repeat: {repeat}")
+        })?;
+        check(d.count(&session, "steer.delivered")? == 1, || {
+            "one steer.delivered event".to_owned()
+        })
+    })
+}
+
+/// The race's winning order: the replay comes just before the result, with
+/// no further step: the steer is delivered and the turn completes.
+#[test]
+fn claude_steer_replayed_just_before_result_through_daemon() -> TestResult {
+    scenario("claude_steer_replayed_before_result", |d, evidence| {
+        let id = sid(Launch::New);
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                reply(id, "ONE"),
+                steer_line(),
+                steer_replay(id),
+                result(id, "ONE BANANA", 0.01),
+                await_eof(),
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        let delivered = joined(
+            evidence,
+            "steer",
+            steer_async(d, steer_params(&session, &json!({}))),
+        )?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        check(
+            delivered["result"]["delivery"] == STEER_SEMANTICS && completed(&envelope),
+            || format!("steer {delivered}; envelope {envelope}"),
+        )
+    })
+}
+
+/// The race's losing order (packet §5): the result comes first, the steer
+/// unreplayed, as when it is written during the final answer. Claude would
+/// start a new turn of its own for it, so VIA takes nothing more from the
+/// process and stops it at once: the late replay and that turn's second
+/// result are never handed on (handed on, the second result would fail the
+/// turn `protocol`).
+/// The steer is `not_delivered` (applied unknown) and the turn completes
+/// with its own result.
+#[test]
+fn claude_steer_loses_to_result_through_daemon() -> TestResult {
+    scenario("claude_steer_loses_to_result", |d, evidence| {
+        let id = sid(Launch::New);
+        let [term, exit] = stopped_by_host();
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                reply(id, "ONE"),
+                steer_line(),
+                result(id, "ONE", 0.01),
+                steer_replay(id),
+                reply(id, "BANANA"),
+                result(id, "BANANA", 0.02),
+                term,
+                exit,
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        let lost = joined(
+            evidence,
+            "steer",
+            steer_async(d, steer_params(&session, &json!({}))),
+        )?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        check(
+            steer_refused(&lost, "steer_failed", Some("not_delivered"))
+                && lost["error"]["data"]["delivery"] == "uncertain"
+                && envelope["state"] == "completed"
+                && envelope["final_text"] == "ONE"
+                && replay_ran(&envelope, 143)
+                && d.count(&session, "steer.delivered")? == 0,
+            || format!("steer {lost}; envelope {envelope}"),
+        )
+    })
+}
+
+/// A steer that arrives once the result was read is never written: it is
+/// `no_active_turn` at once while the process still finalizes (its stdin
+/// already ended, a write would fail `not_delivered`).
+#[test]
+fn claude_steer_after_result_is_not_written_through_daemon() -> TestResult {
+    scenario("claude_steer_after_result", |d, evidence| {
+        let id = sid(Launch::New);
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                reply(id, "ONE"),
+                result(id, "ONE", 0.01),
+                await_eof(),
+                gate(),
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        d.await_progress("at 7 launch 1")?;
+        let late = steer_rpc(&d.runtime, &steer_params(&session, &json!({})))?;
+        d.release(1)?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        check(
+            steer_refused(&late, "no_active_turn", None) && completed(&envelope),
+            || format!("steer {late}; envelope {envelope}"),
+        )
+    })
+}
+
+/// A cancel while a written steer waits for its replay: the interrupt's
+/// receipt lists the steer still queued, which is no contradiction; the
+/// abort result acknowledges the cancel, and the unreplayed steer is
+/// `not_delivered`, the process stopped at once as on any result that
+/// leaves a steer queued.
+#[test]
+fn claude_steer_waiting_at_cancel_through_daemon() -> TestResult {
+    scenario("claude_steer_waiting_at_cancel", |d, evidence| {
+        let id = sid(Launch::New);
+        let [term, exit] = stopped_by_host();
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                bash_call(id, "sleep 30"),
+                steer_line(),
+                json!({"expect": {"line": {"type": "control_request",
+                    "request": {"subtype": "interrupt"}}, "capture": {"rid": "/request_id"}}}),
+                json!({"emit": {"line": "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":${rid},\"response\":{\"still_queued\":[{\"uuid\":${steer}}]}}}"}}),
+                emit(
+                    &json!({"type": "result", "subtype": "error_during_execution",
+                    "is_error": true, "session_id": id, "stop_reason": "tool_use",
+                    "terminal_reason": "aborted_tools"}),
+                ),
+                term,
+                exit,
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        let steering = steer_async(d, steer_params(&session, &json!({})));
+        d.await_progress("read 2 launch 1")?;
+        d.ok(
+            evidence,
+            "cancel",
+            &[
+                "cancel", &session, "--turn", "1", "--handle", HANDLE, "--json",
+            ],
+        )?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        let lost = joined(evidence, "steer", steering)?;
+        check(
+            steer_refused(&lost, "steer_failed", Some("not_delivered"))
+                && envelope["state"] == "cancelled"
+                && envelope["stop_reason"] == "interrupted"
+                && envelope["cancel"]["outcome"] == "acknowledged",
+            || format!("steer {lost}; envelope {envelope}"),
+        )
+    })
+}
+
+/// The wall ends a turn while its written steer waits: Host stops the
+/// group (this route sends no interrupt at the wall), and the steer is
+/// answered `not_delivered` with the turn's end, never left waiting.
+#[test]
+fn claude_steer_waiting_at_wall_through_daemon() -> TestResult {
+    scenario("claude_steer_waiting_at_wall", |d, evidence| {
+        let id = sid(Launch::New);
+        let [term, exit] = stopped_by_host();
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                bash_call(id, "sleep 30"),
+                steer_line(),
+                term,
+                exit,
+            ],
+        )])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let session =
+            session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &["--wall-ms", "3000"])?)?;
+        let steering = steer_async(d, steer_params(&session, &json!({})));
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        let lost = joined(evidence, "steer", steering)?;
+        check(
+            steer_refused(&lost, "steer_failed", Some("not_delivered"))
+                && envelope["state"] == "failed",
+            || format!("steer {lost}; envelope {envelope}"),
+        )
+    })
 }

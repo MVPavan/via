@@ -49,15 +49,27 @@ pub(super) fn catalog() -> Vec<CatalogModel> {
         .collect()
 }
 
+/// Claude's steer semantics (packet §3): the input is taken into the
+/// running turn at the agent's next step boundary, once its running tool
+/// ended; a turn that ends first (its final answer) leaves it undelivered.
+/// One of C2 §6.3's fixed strings.
+pub(crate) const STEER_SEMANTICS: &str = "queued_after_current_tool";
+
+/// The declared steer support, which the driver reports a delivery with.
+pub(crate) fn steer_support() -> &'static Support {
+    static STEER: std::sync::LazyLock<Support> = std::sync::LazyLock::new(|| Support::Partial {
+        semantics: STEER_SEMANTICS.to_owned(),
+    });
+    &STEER
+}
+
 /// The capabilities snapshot (packet §3).
 fn capabilities() -> Capabilities {
     Capabilities {
         verbs: Verbs {
             spawn: Support::Native,
             resume: Support::Native,
-            steer: Support::Unsupported {
-                reason: "a busy Claude Code process merges input into the running turn".to_owned(),
-            },
+            steer: steer_support().clone(),
             cancel: Support::Partial {
                 semantics: "aborts_tools_then_result".to_owned(),
             },

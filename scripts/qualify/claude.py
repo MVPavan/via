@@ -70,6 +70,7 @@ at spawn, so it cannot carry each resume's remaining budget.
 Cases (packet §9 live rows):
   recipe_continuity     claude_live_recipe_continuity
   interrupt             claude_live_interrupt
+  steer                 claude_live_steer
   never_ask             claude_never_ask, live negative
   mcp_switches          claude_live_mcp_resume and the §4 switch table
   usage                 §3 usage scopes against the vendor's own transcript
@@ -128,8 +129,8 @@ the only bound this runner exercises.
 
 Phases, each a fresh daemon on the same state directory, since the mode and
 the inherited-configuration request are daemon configuration:
-  restricted            recipe_continuity, interrupt, never_ask, usage and
-                        mcp_switches' restricted launch
+  restricted            recipe_continuity, interrupt, steer, never_ask, usage
+                        and mcp_switches' restricted launch
   unrestricted          mcp_switches' default-request spawn and resume (the
                         owner's hooks run; accepted)
   unrestricted-mcp-off  mcp_switches' MCP-off launch
@@ -233,8 +234,10 @@ VALUE_FLAGS = {
 }
 # Recipe flags recorded by digest only: instructions, schemas, session IDs.
 DIGEST_FLAGS = {"--append-system-prompt", "--json-schema", "--session-id", "--resume"}
-CASES = ("recipe_continuity", "interrupt", "never_ask", "mcp_switches", "usage",
+CASES = ("recipe_continuity", "interrupt", "steer", "never_ask", "mcp_switches", "usage",
          "private_profile_auth")
+# The packet's steer semantics (§3, §5).
+STEER_SEMANTICS = "queued_after_current_tool"
 TERMINAL = {"completed", "failed", "cancelled", "unknown"}
 SOCKET_MAX = 107
 ANCHOR_SOCKET_TAIL = len("/anchors/") + 32 + len(".sock")
@@ -1669,7 +1672,7 @@ def check_launch(case, label, launches, *, mode, session, first, mcp_off=False,
                    "--effort": effort, "--max-turns": max_turns}
     wrong = {flag: values.get(flag) for flag, want in want_values.items()
              if values.get(flag) != want}
-    presence = {"-p": True, "--verbose": True,
+    presence = {"-p": True, "--verbose": True, "--replay-user-messages": True,
                 "--restricted": mode == "restricted", "--strict-mcp-config": mcp_off,
                 "--session-id": first, "--resume": not first,
                 "--append-system-prompt": instructions is not None,
@@ -1968,6 +1971,148 @@ def case_interrupt(run, case):
                and "AFTER" in t2["final_text"]
                and t2["vendor_session_id"] == envelope["vendor_session_id"])
     check_launch(case, "t2", launches, mode="restricted", session=session, first=False)
+    run.snapshot(case, "after", tags=(tag,))
+
+
+def steer_events(run, case, label, turn):
+    """The turn's event types, and whether one `steer.delivered` precedes `turn.ended`."""
+    types = [event["type"] for event in run.events(case, label, turn)]
+    delivered = [i for i, t in enumerate(types) if t == "steer.delivered"]
+    ended = types.index("turn.ended") if "turn.ended" in types else None
+    return types, delivered, ended
+
+
+def launches_gone(case, name, sampler):
+    states = [alive(l["pid"], l["start_ticks"]) for l in sampler.launches]
+    if sampler.error:
+        case.not_observable(name, f"launch sampling failed: {sampler.error}")
+    elif None in states:
+        case.not_observable(name, f"a launch was unreadable: {states}")
+    else:
+        case.check(name, bool(states) and not any(states), {"launches": len(states)})
+
+
+def case_steer(run, case):
+    """Steer by a mid-turn user message, delivered on its replay (packet §5,
+    §9 claude_live_steer). s1: a steer while a foreground Bash call runs is
+    merged at the next step boundary: delivered before the turn's result, the
+    final text carries its marker. s2: a steer during a tool-free final
+    answer loses to the result: `not_delivered` (or `no_active_turn` when it
+    came after the result, which leaves the race unobserved), one launch,
+    the turn completed without the marker and the launch gone. A version
+    that replayed at enqueue time would report s2 delivered."""
+    ws = case.dir / "ws"
+    ws.mkdir()
+    tag = "via-qualify-" + secrets.token_hex(4)
+    marker = "STEER" + secrets.token_hex(3).upper()
+    run.snapshot(case, "before", tags=(tag,))
+    # s1: merged into the running turn.
+    run.budget_guard()
+    run.latch_pending(case, "s1")
+    with LaunchSampler(run) as sampler:
+        _, receipt, err = run.via_call(
+            case.dir, "s1-receipt", "spawn", "--json", "--harness", "claude", "--model",
+            run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt",
+            "Use the Bash tool to run exactly this command in the foreground (not in the "
+            "background) and wait for it to finish: "
+            f"python3 -c 'import time; tag = \"{tag}\"; time.sleep(15)'\nThen reply DONE, "
+            "and follow any further instruction you receive.")
+        if receipt is None:
+            case.check("s1: spawn accepted", False, err)
+            return
+        conform(receipt, "spawn receipt", "s1 receipt")
+        session = receipt["session_id"]
+        run.keep_handle(case, receipt)
+        running, deadline = False, time.monotonic() + 90
+        while time.monotonic() < deadline and not running and not INTERRUPTED:
+            status = run.status(case, "s1-status-running", session)
+            running = status["progress"] is not None and "Bash" in status["progress"][
+                "running_tools"]
+            if status["turns"][-1]["state"] in TERMINAL:
+                break
+            time.sleep(0.5)
+        case.check("s1: Bash observed running before the steer", running)
+        rc, steered, steer_err = run.via_call(
+            case.dir, "s1-steer", "steer", session, "--text",
+            f"Also include the word {marker} in your final reply.", "--op-key", "s1",
+            "--json", timeout=150, handle=run.handles[session])
+        _, envelope, err = run.via_call(case.dir, "s1-envelope", "wait", receipt["turn"],
+                                        "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
+                                        timeout=TURN_WAIT_S + 30)
+    write_json(case.dir / "s1-launches.json", sampler.launches)
+    if envelope is None:
+        raise Blocked(f"s1: no envelope within {TURN_WAIT_S} s ({err})")
+    envelope = conform(envelope, "envelope", "s1 envelope")
+    run.account(case, "s1", envelope)
+    case.check("s1: steer delivered with the packet's semantics", rc == 0
+               and isinstance(steered, dict) and steered.get("delivery") == STEER_SEMANTICS
+               and steered.get("turn") == receipt["turn"],
+               {"rc": rc, "reply": steered, "error": steer_err})
+    completed(case, "s1", envelope)
+    case.check("s1: final text carries the steer's marker",
+               isinstance(envelope["final_text"], str) and marker in envelope["final_text"])
+    types, delivered, ended = steer_events(run, case, "s1-events", receipt["turn"])
+    case.check("s1: one steer.delivered before turn.ended", len(delivered) == 1
+               and ended is not None and delivered[0] < ended, types)
+    if sampler.error:
+        case.not_observable("s1: one Claude launch observed",
+                            f"launch sampling failed: {sampler.error}")
+    else:
+        check_launch(case, "s1", sampler.launches, mode="restricted", session=session,
+                     first=True)
+    # s2: the final-answer race.
+    run.budget_guard()
+    run.latch_pending(case, "s2")
+    with LaunchSampler(run) as sampler:
+        _, receipt, err = run.via_call(
+            case.dir, "s2-receipt", "spawn", "--json", "--harness", "claude", "--model",
+            run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt",
+            "Use no tools. Write a 700-word essay about rivers.")
+        if receipt is None:
+            case.check("s2: spawn accepted", False, err)
+            return
+        conform(receipt, "spawn receipt", "s2 receipt")
+        session = receipt["session_id"]
+        run.keep_handle(case, receipt)
+        time.sleep(4)
+        # VIA holds the steer until the turn's acceptance (the model's first
+        # output), so it is written during the answer or after its result.
+        rc, steered, steer_err = run.via_call(
+            case.dir, "s2-steer", "steer", session, "--text",
+            f"Also include the word {marker} in your final reply.", "--json", timeout=150,
+            handle=run.handles[session])
+        _, envelope, err = run.via_call(case.dir, "s2-envelope", "wait", receipt["turn"],
+                                        "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
+                                        timeout=TURN_WAIT_S + 30)
+        launches_gone(case, "s2: Claude launch gone as the turn ends", sampler)
+    write_json(case.dir / "s2-launches.json", sampler.launches)
+    if envelope is None:
+        raise Blocked(f"s2: no envelope within {TURN_WAIT_S} s ({err})")
+    envelope = conform(envelope, "envelope", "s2 envelope")
+    run.account(case, "s2", envelope)
+    data = (steer_err or {}).get("data") or {}
+    lost = data.get("kind") == "steer_failed" and data.get("reason") == "not_delivered"
+    case.check("s2: steer not delivered (never success)", rc != 0
+               and (lost or data.get("kind") == "no_active_turn"),
+               {"rc": rc, "reply": steered, "error": steer_err})
+    if data.get("kind") == "no_active_turn":
+        case.not_observable("s2: lost race answered not_delivered, delivery uncertain",
+                            "the steer came after the result")
+    else:
+        case.check("s2: lost race answered not_delivered, delivery uncertain",
+                   lost and data.get("delivery") == "uncertain", steer_err)
+    completed(case, "s2", envelope)
+    case.check("s2: final text without the steer's marker",
+               isinstance(envelope["final_text"], str)
+               and marker not in envelope["final_text"])
+    types, delivered, _ = steer_events(run, case, "s2-events", receipt["turn"])
+    case.check("s2: no steer.delivered", not delivered, types)
+    if sampler.error:
+        case.not_observable("s2: one Claude launch observed",
+                            f"launch sampling failed: {sampler.error}")
+    else:
+        check_launch(case, "s2", sampler.launches, mode="restricted", session=session,
+                     first=True)
     run.snapshot(case, "after", tags=(tag,))
 
 
@@ -2397,12 +2542,13 @@ def execute(run, cases, info):
     run.prepare()
     print(f"claude --version: {info['claude_version_cli']}; via: {info['via_version']}; "
           f"model {run.model}; budget {run.budget} USD", flush=True)
-    recipe, interrupt, never_ask, mcp, usage, auth = cases
+    recipe, interrupt, steer, never_ask, mcp, usage, auth = cases
     home = auth.dir / "home"
     home.mkdir(mode=0o700)
     phase(run, "restricted", {"restricted": True}, None, [
         (recipe, lambda: case_recipe_continuity(run, recipe)),
         (interrupt, lambda: case_interrupt(run, interrupt)),
+        (steer, lambda: case_steer(run, steer)),
         (never_ask, lambda: case_never_ask(run, never_ask)),
         (mcp, lambda: case_mcp_restricted(run, mcp)),
         (usage, lambda: case_usage(run, usage, getattr(recipe, "usage_inputs", []))),

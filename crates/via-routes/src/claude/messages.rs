@@ -241,6 +241,12 @@ pub struct UserMessage {
     pub content: UserContent,
     /// The vendor session.
     pub session_id: Option<String>,
+    /// `isReplay`: Claude re-emits a user line VIA wrote as it takes it
+    /// into the conversation (`--replay-user-messages`, packet §5): a
+    /// delivery fact, never content.
+    pub replay: bool,
+    /// The message's `uuid`; a replay repeats the one VIA wrote.
+    pub uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +254,10 @@ struct RawUser {
     message: RawUserBody,
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default, rename = "isReplay")]
+    is_replay: Option<bool>,
+    #[serde(default, deserialize_with = "string_or_none")]
+    uuid: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -490,6 +500,8 @@ pub fn decode(line: &[u8]) -> Result<Message, DecodeError> {
             Message::User(UserMessage {
                 content: raw.message.content,
                 session_id: raw.session_id,
+                replay: raw.is_replay == Some(true),
+                uuid: raw.uuid,
             })
         }
         ("result", _) => {
@@ -592,6 +604,7 @@ fn bounded(message: &Message) -> Result<(), DecodeError> {
         ),
         Message::User(message) => (
             short(message.session_id.as_deref())
+                && short(message.uuid.as_deref())
                 && match &message.content {
                     UserContent::Text(_) => true,
                     UserContent::Blocks(blocks) => blocks_short(blocks),
@@ -651,6 +664,33 @@ pub fn user_start(prompt: String) -> OutboundMessage {
         suffix: b"\"}]}}\n".to_vec(),
         escape: escape_json,
     }
+}
+
+/// The steer line's bytes besides its escaped text and its 36-byte `uuid`:
+/// `{"type":"user","parent_tool_use_id":null,"uuid":"","message":{"role":"user","content":""}}`
+/// and its newline.
+const STEER_OVERHEAD: usize = 91;
+
+/// One steer line (packet §5, §7): a user message carrying `text` into the
+/// running turn, under the fresh `uuid` its replay repeats, with no
+/// `priority` (`now` would end the turn and start another).
+pub fn user_steer(text: String, uuid: &str) -> OutboundMessage {
+    OutboundMessage::Start {
+        prefix: format!(
+            r#"{{"type":"user","parent_tool_use_id":null,"uuid":{},"message":{{"role":"user","content":""#,
+            Value::from(uuid)
+        )
+        .into_bytes(),
+        prompt: text,
+        suffix: b"\"}}\n".to_vec(),
+        escape: escape_json,
+    }
+}
+
+/// The encoded bytes of a steer line carrying `text`, for the steer
+/// lane's budget (C2 §2): its escaped text, a 36-byte UUID and the rest.
+pub fn steer_line_len(text: &str) -> usize {
+    crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD + 36)
 }
 
 /// Appends `slice` as the contents of a JSON string, escaped as `serde_json`
@@ -1055,6 +1095,54 @@ mod tests {
         assert_eq!(
             interrupt,
             json!({"type":"control_request","request_id":"i-1","request":{"subtype":"interrupt"}})
+        );
+    }
+
+    /// Packet §5 steer: the line carries the text as string content, the
+    /// fresh `uuid` and no `priority`, and the lane's budget counts its
+    /// exact bytes.
+    #[test]
+    fn the_steer_line_is_pinned_and_sized() {
+        let uuid = "6f1c2b9e-4d3a-4f5e-8a7b-1c2d3e4f5a6b";
+        let text = "skip \"docs\"\n\u{1}é";
+        let OutboundMessage::Start {
+            prefix,
+            prompt,
+            suffix,
+            escape,
+        } = user_steer(text.to_owned(), uuid)
+        else {
+            panic!("not a start")
+        };
+        let mut bytes = prefix;
+        escape(&prompt, &mut bytes);
+        bytes.extend(suffix);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        let written: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            written,
+            json!({"type":"user","parent_tool_use_id":null,"uuid":uuid,
+                "message":{"role":"user","content":text}})
+        );
+        assert_eq!(steer_line_len(text), bytes.len());
+    }
+
+    /// A replay is marked, with the `uuid` it repeats; a tool result is not
+    /// a replay, and an `isReplay` of another shape is a malformed user line.
+    #[test]
+    fn user_replays_decode() {
+        let replay = decoded(
+            &json!({"type":"user","message":{"role":"user","content":"x"},
+            "session_id":"u","uuid":"a-1","isReplay":true,"parent_tool_use_id":null}),
+        );
+        assert!(matches!(&replay, Message::User(user)
+            if user.replay && user.uuid.as_deref() == Some("a-1")));
+        let result = decoded(&json!({"type":"user","uuid":"a-2","message":{"role":"user",
+            "content":[{"type":"tool_result","tool_use_id":"t1"}]}}));
+        assert!(matches!(&result, Message::User(user) if !user.replay));
+        assert_eq!(
+            decode(br#"{"type":"user","isReplay":"yes","message":{"content":"x"}}"#).unwrap_err(),
+            DecodeError::Malformed("user")
         );
     }
 }

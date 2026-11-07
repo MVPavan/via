@@ -44,13 +44,7 @@
       },
       "tool_grace_ms": null,
       "stop": null,
-      "steer": [
-        {
-          "after": "tool_started",
-          "text": "After that, reply SECOND_DONE without tools.",
-          "result": "unsupported_verb"
-        }
-      ],
+      "steer": [],
       "expect": {
         "plan_refusal": null,
         "rejected": null,

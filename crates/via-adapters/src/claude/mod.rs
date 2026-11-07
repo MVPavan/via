@@ -11,7 +11,7 @@ mod normalize;
 mod plan;
 
 pub(crate) use driver::{connection_id, run_turn};
-pub(crate) use plan::adapter_version;
+pub(crate) use plan::{adapter_version, steer_support};
 
 use std::ffi::OsString;
 use std::path::PathBuf;
