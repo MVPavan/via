@@ -291,11 +291,14 @@ Contract points:
   Stated limits (owner triage, via-8w4 r1): the grammar proves a value is a
   token, not that it is no secret; vendors send enumerated codes, and an
   allowlist would drop real codes across many providers. The rule covers
-  vendor error text only: version-probe output and integration IDs
-  (OpenCode handshake and credential diagnostics) and `action.denied`
-  records, which name the denied action by contract, are separate
-  concerns. Route message types' derived `Debug` prints vendor text, and no
-  production sink formats them.
+  vendor error text only. Separate concerns, unchanged: OpenCode's
+  version-probe output and a refused `/api/info.version` (in the handshake
+  refusal message, the instance's `vendor_version` in the envelope and
+  `status`, and `via models` discovery messages), integration IDs in
+  credential-state diagnostics, and `action.denied` records, which name the
+  denied action by contract. Formatting is not a sink: route message types'
+  derived `Debug`, and Host/Wire error carriers (including Host's probe-output
+  `Display`), can print vendor bytes, and no production path logs them.
 - **Delayed vendor identity.** `open_session` is logical: it performs no
   vendor I/O. Vendor session creation or reopening (Codex
   `thread/start`/`thread/resume`, OpenCode `POST /api/session` or the `GET /api/session/{id}` readback, Claude
