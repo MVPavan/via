@@ -20,8 +20,21 @@ use super::state::{InputPhase, InputState, SessionState};
 mod interactive;
 mod reopen;
 
-/// Per-session ingress item limit (`opencode.md` §9).
-pub const LANE_MESSAGES: usize = 16;
+/// Per-session ingress item limit (`opencode.md` §9). Sized for a streamed
+/// answer's bursts (bead via-u6h): the read loop yields every
+/// `DISPATCH_QUANTUM` (16) events, but a consumer on another worker runs
+/// at its own pace, so a lane still gains more than a quantum while its
+/// consumer lags. Measured on 2,000 deltas (scripted server, debug build):
+/// a high-water of 16 on a current-thread runtime; on 4 workers up to 61,
+/// and 21 to 42 for 200-event bursts. With every CPU busy, a 200-event
+/// burst already read for one session overflowed it: a burst larger than
+/// the lane, dispatched while its consumer is starved, still fails
+/// honestly. At 16 a healthy burst overflowed the lane. The trade-off:
+/// lane items keep their staging permits, so eight lanes whose consumers
+/// are stuck at this bound, or many lanes each holding fewer, exhaust the
+/// generation's 1,024-item staging and fail every session on it; a lane
+/// at its 1 MiB byte limit holds a quarter of the 4 MiB.
+pub const LANE_MESSAGES: usize = 128;
 // Per-session ingress retained-byte limit (`opencode.md` §9).
 const LANE_BYTES: usize = 1024 * 1024;
 /// A6 never-ask response budget from the original decode (`opencode.md` §11).
@@ -2625,7 +2638,8 @@ mod tests {
         let mut router = Router::new();
         let lane = attach(&mut router, "ses_a");
         owned(&mut router, "ses_a", "input_a", 1);
-        for _ in 0..14 {
+        // The two admission items and these fill the lane to its bound.
+        for _ in 0..LANE_MESSAGES - 2 {
             apply(&mut router, "ses_a", "session.future", json!({}), None);
         }
         apply(
@@ -2637,7 +2651,8 @@ mod tests {
         );
         assert_eq!(lane.failure(), Some(LaneFailure::Overflow));
         assert!(router.eligible("ses_a"));
-        assert_eq!(lane.earliest_unobserved(turn(1)), Some(17));
+        let earliest = u64::try_from(LANE_MESSAGES + 1).unwrap();
+        assert_eq!(lane.earliest_unobserved(turn(1)), Some(earliest));
     }
     #[test]
     fn oc06_decode_watermark_advances_on_admission_for_exact_owner_only() {

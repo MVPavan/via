@@ -3848,7 +3848,7 @@ fn codex_interrupt_settles_at_terminal() {
 /// The messages a Codex thread's ingress lane holds
 /// (`via_routes::codex::LANE_MESSAGES`, bead via-u6h): a burst past it
 /// overflows the lane.
-const LANE_MESSAGES: usize = 256;
+const LANE_MESSAGES: usize = 128;
 
 /// `count` deltas naming the turn's vendor ID, as before its start's
 /// reply maps it.
@@ -4090,9 +4090,13 @@ fn codex_rejected_sample_after_the_terminal() {
     turn["usage"] = json!({"from": "samples", "input_tokens": 100, "cached_input_tokens": 0,
         "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 100,
         "scope": "turn"});
-    expect["sessions"]["main"]["close"] = json!({
-        "mode": "graceful", "vendor_closed": false, "cleanup": "uncertain",
-    });
+    // No stated close: the connection's routing quantum (via-u6h) can let
+    // the turn settle between the burst's two lines, as two reads would,
+    // so whether a close follows the rejection's connection failure is
+    // scheduling. The close after that failure is
+    // `codex_uncorrelated_usage_fails_the_connection`'s and
+    // `codex_terminal_after_a_rejected_sample`'s.
+    expect["sessions"]["main"]["close"] = Value::Null;
     variant(name, &replay, &expect).unwrap();
 }
 

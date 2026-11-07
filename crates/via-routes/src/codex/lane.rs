@@ -1,6 +1,6 @@
 //! A thread's ingress lane (x.3.2 X0 items 5, 10, 11, 12.5): the messages
 //! the connection task routed to one registered thread, in decode order,
-//! bounded at [`LANE_MESSAGES`] (256) messages and [`LANE_BYTES`] inside
+//! bounded at [`LANE_MESSAGES`] (128) messages and [`LANE_BYTES`] inside
 //! Wire's 1,024-message / [`INBOUND`] staging. Each routed message is kept
 //! raw with its staging permit until the driver's normalizer consumes and
 //! decodes it, so the lanes count against the staging; a decline's
@@ -21,14 +21,27 @@ use via_wire::{ExitReport, InboundBounds, TurnNumber, VendorMessage, WireCleanup
 
 use crate::DecodeWatermark;
 
-/// The most messages a lane holds: a quarter of Wire's 1,024-message
-/// staging, so a lane at its bound leaves three quarters to Wire's queue
-/// and the other lanes (bead via-u6h). It is sized for bursts: a long
-/// answer streams as thousands of ~200 B deltas, and the connection task
-/// routes what one stdout read holds, up to tokio's 128-step budget per
-/// poll, before the thread's consumer runs. At 16 such a burst overflowed
-/// a healthy turn (dogfood D5); 256 is twice that budget.
-pub const LANE_MESSAGES: usize = 256;
+/// The most messages a lane holds (bead via-u6h). A long answer streams
+/// as thousands of ~200 B deltas, and what Wire has read is routed in a
+/// batch, so a thread's lane grows until its consumer is scheduled; the
+/// connection task yields every [`ROUTE_QUANTUM`](super::ROUTE_QUANTUM)
+/// messages to give it that chance. Measured with the yield (scripted
+/// server, debug build), a lane's high-water was at most 16 without
+/// contention on a current-thread or a 4-worker runtime, and at most 73 on
+/// the 4-worker one under heavy CPU contention (most runs 15 to 47);
+/// without the yield, up to 142. A burst larger than the lane, already
+/// read while its consumer is starved, still overflows it: the yield gives
+/// the consumer a chance to run, not a guarantee. At 16 a burst overflowed
+/// healthy turns in the reproduction; that this caused dogfood D5 and D5b
+/// is the supported, not proven, explanation.
+///
+/// The trade-off: a lane's messages keep their staging permits, so lanes
+/// whose consumers stop taking pin up to this many each of Wire's 1,024;
+/// at 128, eight such lanes exhaust the staging, and the next read fails
+/// the whole connection `overflow` (every session on it), where fewer fail
+/// only their own generation. Many lanes each holding fewer messages
+/// exhaust it too: the staging, not this bound, is the connection's limit.
+pub const LANE_MESSAGES: usize = 128;
 
 /// The largest Codex stdout message VIA admits, LF included (via-5lr.3.5;
 /// codex-server.md item 9.3). Codex cuts a command's output to about
@@ -59,7 +72,7 @@ pub const ENTRY_BYTES: usize = 64;
 /// cfix-1 #1): each of its [`LANE_MESSAGES`] entries at a marker's largest
 /// charge plus a retention's growth, so a maximal early message, retained
 /// with its 64 B and followed by its turn's markers, is never refused for
-/// them. 80 KiB.
+/// them: an accounting allowance, never allocated. 40 KiB.
 pub const LANE_OVERHEAD: usize = LANE_MESSAGES * (START_BYTES + ENTRY_BYTES);
 
 /// The most bytes a lane holds: one maximal message and its bookkeeping.

@@ -59,6 +59,14 @@ pub const FINISH_BY: Duration = Duration::from_secs(3600);
 /// The most bytes of an unattributable message kept as evidence.
 const EVIDENCE_BYTES: usize = 64 * 1024;
 
+/// The messages the connection task routes before it yields to the
+/// runtime once (bead via-u6h): a burst already read (thousands of small
+/// streaming deltas) is routed a quantum at a time, so the woken thread
+/// consumers get a chance to run between quanta instead of only once the
+/// task has nothing left to route. Yielding waits on no driver; it gives a
+/// scheduling opportunity, not a guarantee that a given consumer runs.
+pub const ROUTE_QUANTUM: usize = 16;
+
 /// Why a whole connection failed; the first one detected wins (item 13.1).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ConnectionFailure {
@@ -1581,6 +1589,7 @@ pub(super) async fn serve(
         let pump = connection.feeder.pump(&done);
         tokio::pin!(pump);
         let mut pumping = true;
+        let mut routed = 0;
         loop {
             if let Some(cause) = connection.failure() {
                 break Some(cause);
@@ -1604,6 +1613,11 @@ pub(super) async fn serve(
                         panic_seam().await;
                         if let Err(cause) = connection.demux(message) {
                             connection.fail(cause);
+                        }
+                        routed += 1;
+                        if routed == ROUTE_QUANTUM {
+                            routed = 0;
+                            tokio::task::yield_now().await;
                         }
                     }
                     Ok(None) if connection.retiring.load(Ordering::Acquire) => break None,

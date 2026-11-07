@@ -4429,7 +4429,7 @@ const TAKES_BEFORE_X: usize = 18;
 /// The messages a Codex thread's ingress lane holds
 /// (`via_routes::codex::LANE_MESSAGES`, bead via-u6h).
 #[cfg(feature = "test-failpoints")]
-const LANE_MESSAGES: usize = 256;
+const LANE_MESSAGES: usize = 128;
 
 /// The burst lines of [`overflow_copy`]: four past the lane's bound.
 #[cfg(feature = "test-failpoints")]

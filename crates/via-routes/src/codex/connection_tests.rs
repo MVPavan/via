@@ -2091,3 +2091,109 @@ async fn overflow_failure_keeps_overflow_class() {
     assert_eq!(loss.exit, dead().vendor_exit);
     assert_eq!(drained_to_end(b.lane()).await.1, LaneEnd::Lost(loss));
 }
+
+/// Wire's staging message count (`via-wire` `QUEUE_MESSAGES`), which the
+/// lanes' routed messages count against.
+const STAGING_MESSAGES: usize = 1024;
+
+/// A `thread/status/changed` on `thread`: routed to its lane, no turn.
+fn status_line(thread: &str) -> Value {
+    json!({"method": "thread/status/changed",
+        "params": {"threadId": thread, "status": {"type": "active", "activeFlags": []}}})
+}
+
+/// `n` registrations, `b0`..., whose consumers never take, each with an
+/// overflow handler that counts its calls.
+async fn blocked(vendor: &mut Vendor, n: usize) -> Vec<(LaneLease, Arc<Mutex<usize>>)> {
+    let mut lanes = Vec::new();
+    for k in 0..n {
+        let thread = format!("b{k}");
+        let calls = Arc::new(Mutex::new(0));
+        let signal = {
+            let calls = Arc::clone(&calls);
+            Arc::new(LeaseSignal::new(|_| {}).on_overflow(move |_end| {
+                *calls.lock().unwrap() += 1;
+            }))
+        };
+        let lease = vendor.connection.open_lane(Some(&signal));
+        let requested = open_thread(&vendor.connection, &lease);
+        assert_eq!(vendor.read().await["method"], "thread/start");
+        vendor
+            .emit(&thread_reply(requested.id.get(), &thread))
+            .await;
+        requested.reply.await.unwrap();
+        lanes.push((lease, calls));
+    }
+    lanes
+}
+
+/// Bead via-u6h (review r1 #2), the local failure: consumers that stop
+/// taking fail only their own sessions. Three blocked lanes each pushed
+/// past [`LANE_MESSAGES`] end `Overflow` with one overflow signal each,
+/// holding the messages they took; the connection stays healthy and a
+/// healthy session's lane still receives. Their 3 x 128 messages stay
+/// within Wire's 1,024-message staging.
+#[tokio::test]
+async fn blocked_lanes_fail_only_their_own_sessions() {
+    let mut vendor = Vendor::open(1 << 16);
+    let healthy = registered(&mut vendor, "h").await;
+    let lanes = blocked(&mut vendor, 3).await;
+    for k in 0..lanes.len() {
+        for _ in 0..=LANE_MESSAGES {
+            vendor.emit(&status_line(&format!("b{k}"))).await;
+        }
+    }
+    vendor.settle().await;
+    vendor.emit(&item_completed("h", "u", "m")).await;
+    vendor.settle().await;
+    assert_eq!(taken(healthy.lane()).len(), 1, "the healthy lane receives");
+    assert_eq!(
+        vendor.connection.failure(),
+        None,
+        "the connection is healthy"
+    );
+    for (lease, calls) in &lanes {
+        assert!(lease.lane().overflowed_now());
+        assert_eq!(*calls.lock().unwrap(), 1, "one overflow signal");
+        let (items, end) = drained_to_end(lease.lane()).await;
+        assert_eq!((items.len(), end), (LANE_MESSAGES, LaneEnd::Overflow));
+    }
+}
+
+/// Bead via-u6h (review r1 #2), the global failure: lanes whose consumers
+/// stop taking, none past its own bound, together hold all of Wire's
+/// staging (1,024 / [`LANE_MESSAGES`] lanes at the bound), so the next
+/// message read, for a healthy session, fails the whole connection
+/// `overflow`. Every lane, the healthy one too, ends `Lost` with that
+/// loss after the messages it holds; no lane overflowed, so no lane's
+/// overflow handler ran.
+#[tokio::test]
+async fn blocked_lanes_holding_the_staging_fail_the_connection() {
+    let mut vendor = Vendor::open(1 << 16);
+    let healthy = registered(&mut vendor, "h").await;
+    let lanes = blocked(&mut vendor, STAGING_MESSAGES / LANE_MESSAGES).await;
+    for k in 0..lanes.len() {
+        for _ in 0..LANE_MESSAGES {
+            vendor.emit(&status_line(&format!("b{k}"))).await;
+        }
+    }
+    vendor.settle().await;
+    assert_eq!(
+        vendor.connection.failure(),
+        None,
+        "the staging is full, not over"
+    );
+    vendor.emit(&item_completed("h", "u", "m")).await;
+    let loss = ended(&vendor).await;
+    assert_eq!(loss.cause, LossCause::Overflow);
+    assert_eq!(
+        drained_to_end(healthy.lane()).await,
+        (Vec::new(), LaneEnd::Lost(loss))
+    );
+    for (lease, calls) in &lanes {
+        assert!(!lease.lane().overflowed_now());
+        assert_eq!(*calls.lock().unwrap(), 0, "no lane overflowed");
+        let (items, end) = drained_to_end(lease.lane()).await;
+        assert_eq!((items.len(), end), (LANE_MESSAGES, LaneEnd::Lost(loss)));
+    }
+}
