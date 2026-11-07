@@ -56,8 +56,9 @@ pub enum SteerRefused {
     TurnMismatch,
     /// The control lane's eight commands or 64 KiB are taken (C2 §2).
     OverCapacity,
-    /// The running turn's current phase takes no input (C2 §2
-    /// `NotSteerable`): nothing was written.
+    /// The running turn cannot take this steer now (C2 §2 `NotSteerable`):
+    /// the vendor refused it, or the route takes no input in the turn's
+    /// current phase. Nothing was applied.
     NotSteerable,
 }
 
@@ -77,9 +78,21 @@ pub struct SteerSender {
 /// A turn's steer lane: the admitting sender and the route's receiver;
 /// `encoded` gives the route's encoded bytes of one input's text.
 pub fn steer_lane(encoded: fn(&str) -> usize) -> (SteerSender, mpsc::Receiver<SteerRequest>) {
-    let (sender, receiver) = mpsc::channel(CONTROL_COMMANDS);
-    let commands = Arc::new(Semaphore::new(CONTROL_COMMANDS));
-    let budget = Arc::new(Semaphore::new(CONTROL_BYTES));
+    steer_lane_within(encoded, (CONTROL_COMMANDS, CONTROL_BYTES))
+}
+
+/// [`steer_lane`] admitting at most `commands` requests and `bytes`
+/// encoded: a route whose cleanup intents share the control budget keeps
+/// their room out of the steer's share (C2 §2 independent lanes). Both
+/// are capped at the control budget.
+pub fn steer_lane_within(
+    encoded: fn(&str) -> usize,
+    (commands, bytes): (usize, usize),
+) -> (SteerSender, mpsc::Receiver<SteerRequest>) {
+    let commands = commands.min(CONTROL_COMMANDS);
+    let (sender, receiver) = mpsc::channel(commands.max(1));
+    let commands = Arc::new(Semaphore::new(commands));
+    let budget = Arc::new(Semaphore::new(bytes.min(CONTROL_BYTES)));
     (
         SteerSender {
             sender,
@@ -184,5 +197,59 @@ impl SteerAnswer {
     #[must_use]
     pub fn acknowledged(&self) -> bool {
         self.progress.acknowledged.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SteerRefused, steer_lane_within};
+
+    /// One byte per input: the command bound is the one that binds.
+    fn one(_text: &str) -> usize {
+        1
+    }
+
+    /// Its text's bytes per input: the byte bound can bind first.
+    fn bytes(text: &str) -> usize {
+        text.len()
+    }
+
+    /// via-gaz (C2 §2): the lane admits at most its commands, whatever
+    /// bytes remain, and refuses the next `OverCapacity` before it is
+    /// enqueued; a resolved request frees its slot.
+    #[test]
+    fn the_command_bound_refuses_past_its_share() {
+        let (sender, mut receiver) = steer_lane_within(one, (6, 1024));
+        let admitted: Vec<_> = (0..6)
+            .map(|token| sender.send("s".into(), None, token).unwrap())
+            .collect();
+        assert_eq!(
+            sender.send("s".into(), None, 6).err(),
+            Some(SteerRefused::OverCapacity)
+        );
+        drop(receiver.try_recv().unwrap());
+        assert!(sender.send("s".into(), None, 7).is_ok());
+        drop(admitted);
+    }
+
+    /// via-gaz (C2 §2): the lane admits at most its encoded bytes, with
+    /// commands to spare, and refuses the input that would cross them.
+    #[test]
+    fn the_byte_bound_refuses_past_its_share() {
+        let (sender, mut receiver) = steer_lane_within(bytes, (6, 10));
+        let first = sender.send("1234".into(), None, 1).unwrap();
+        let second = sender.send("123456".into(), None, 2).unwrap();
+        assert_eq!(
+            sender.send("1".into(), None, 3).err(),
+            Some(SteerRefused::OverCapacity)
+        );
+        drop(receiver.try_recv().unwrap());
+        assert!(sender.send("1234".into(), None, 4).is_ok());
+        assert_eq!(
+            sender.send("12345678901".into(), None, 5).err(),
+            Some(SteerRefused::OverCapacity),
+            "an input past the whole share is never admitted"
+        );
+        drop((first, second));
     }
 }

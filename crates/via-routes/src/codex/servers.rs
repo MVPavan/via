@@ -1438,8 +1438,18 @@ impl Servers {
     /// vendor on the returned ends, and queues the script before the
     /// launch it means is reserved.
     pub fn script(&self) -> (super::testing::VendorEnds, Arc<super::testing::TestStdio>) {
+        self.script_within(1 << 20)
+    }
+
+    /// [`Self::script`] over a VIA-to-vendor pipe of `stdin` bytes: a
+    /// vendor that stops reading blocks VIA's writer once it is full, so a
+    /// test can hold later writes unstarted (via-gaz).
+    pub fn script_within(
+        &self,
+        stdin: usize,
+    ) -> (super::testing::VendorEnds, Arc<super::testing::TestStdio>) {
         let (stdout, vendor_out) = tokio::io::duplex(1 << 20);
-        let (vendor_in, stdin) = tokio::io::duplex(1 << 20);
+        let (vendor_in, stdin) = tokio::io::duplex(stdin);
         let scratch = super::testing::Scratch::new();
         let pipes = via_wire::testing::pipes_within(
             vendor_out,

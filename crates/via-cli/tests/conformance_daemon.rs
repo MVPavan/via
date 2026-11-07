@@ -1135,3 +1135,88 @@ fn conformance_daemon_steer_mappings() -> TestResult {
     }
     Ok(())
 }
+
+/// via-gaz r1 (CLI bound): `via steer --timeout-ms` bounds only the CLI's
+/// wait for the answer. A steer whose vendor holds its delivery report past
+/// the bound exits 4 (`daemon_unreachable`) at about the bound, not the
+/// 30 s default, and the input stays with the turn: once the report comes,
+/// the turn commits its one `steer.delivered`.
+#[test]
+fn conformance_daemon_steer_timeout_bounds_only_the_wait() -> TestResult {
+    let turn = vendor_turn(1);
+    let fixture = json!({
+        "profile": {"capabilities": capabilities(&[("/verbs/steer", native())])},
+        "scripts": [script("p", &[
+            accepted(1),
+            json!({"action":"expect_request","expected":{"type":"steer","id":3}}),
+            gate("held"),
+            emit(&json!({"type":"steer_delivered","id":3,"vendor_turn_id":turn})),
+            terminal(1),
+        ])],
+    });
+    scenario_case(
+        "conformance_daemon_steer_timeout_bounds_only_the_wait",
+        &fixture,
+        |sandbox, evidence| {
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let mut raw = Raw::open(sandbox)?;
+            let (session, _) = spawned(
+                &mut raw,
+                1,
+                &json!({"harness":"fake","model":"fake","prompt":"p"}),
+            )?;
+            let started = Instant::now();
+            let steer = sandbox
+                .run(
+                    &[
+                        "steer",
+                        &session,
+                        "--text",
+                        "also",
+                        "--handle",
+                        HANDLE,
+                        "--timeout-ms",
+                        "300",
+                        "--json",
+                    ],
+                    Duration::from_secs(20),
+                )
+                .map_err(infra)?;
+            let elapsed = started.elapsed();
+            let error: Value = serde_json::from_slice(&steer.stderr).unwrap_or_default();
+            check(
+                !steer.timed_out
+                    && steer.status.code() == Some(4)
+                    && error["data"]["kind"] == "daemon_unreachable"
+                    && elapsed < Duration::from_secs(10),
+                || {
+                    format!(
+                        "bounded steer exited {} after {elapsed:?}: {}",
+                        steer.status,
+                        String::from_utf8_lossy(&steer.stderr)
+                    )
+                },
+            )?;
+            // The vendor holds the input's report: it reached the turn.
+            sandbox.await_gate("held")?;
+            sandbox.release_gate("held")?;
+            let envelope = wait(&mut raw, 2, &format!("{session}/1"))?;
+            let events = call(
+                &mut raw,
+                3,
+                "events",
+                &json!({"session":session,"limit":100}),
+            )?;
+            let delivered = events["events"].as_array().map_or(0, |events| {
+                events
+                    .iter()
+                    .filter(|event| event["type"] == "steer.delivered")
+                    .count()
+            });
+            check(envelope["state"] == "completed" && delivered == 1, || {
+                format!("after the bounded steer: {envelope} {events}")
+            })?;
+            record(evidence, &mut raw, &session, &[&envelope])
+        },
+    )
+}

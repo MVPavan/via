@@ -421,6 +421,11 @@ struct SteerArgs {
     /// Key that makes a retried steer return the original outcome
     #[arg(long, value_name = "KEY")]
     op_key: Option<String>,
+    /// Give up waiting for the answer after this many milliseconds (default
+    /// 30000); the input stays with the turn, and a repeat under the same
+    /// --op-key returns its outcome
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<u64>,
     #[command(flatten)]
     handle: HandleArgs,
     /// Print JSON even on a terminal
@@ -787,7 +792,15 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
             if let Some(key) = args.op_key {
                 params["op_key"] = Value::String(key);
             }
-            client::call("steer", &params, true, Output::new(View::Other, args.json))
+            // The bound is the client's own read deadline, never a param.
+            let bound = Duration::from_millis(args.timeout_ms.unwrap_or(30_000).max(1));
+            client::call_within(
+                "steer",
+                &params,
+                true,
+                Output::new(View::Other, args.json),
+                bound,
+            )
         }
         Command::Cancel(args) => cancel(&args),
         Command::Close(args) => close(args),

@@ -22,6 +22,8 @@ use crate::{
     TurnActivity, TurnCx, TurnNumber, TurnSpec,
 };
 
+mod steer;
+
 const USER_AGENT: &str = "via/0.159.2 (Linux 6.0.0; x86_64) unknown (via; 0.0.0)";
 const MODEL: &str = "gpt-6-sol";
 const CWD: &str = "/work/project";
@@ -150,10 +152,6 @@ struct Running {
     task: JoinHandle<(TurnEnd, Instant)>,
     stop: watch::Sender<Option<StopOrder>>,
     /// The daemon force.
-    #[cfg_attr(
-        not(feature = "test-failpoints"),
-        expect(dead_code, reason = "only a held-wait case raises the force")
-    )]
     force: watch::Sender<Option<Instant>>,
     /// Core's view of the turn's stop report (x.3.2 X4 D7).
     acknowledged: watch::Receiver<bool>,

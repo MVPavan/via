@@ -51,6 +51,26 @@ fn settings(instructions: Option<&str>) -> ThreadSettings<'_> {
     }
 }
 
+/// via-gaz r1 #4: the cleanup room reserved from steer bounds the
+/// longest `turn/interrupt` and `thread/unsubscribe` lines, IDs at their
+/// limit and escaped at six bytes a byte.
+#[test]
+fn reserved_cleanup_room_bounds_its_lines() {
+    let ids = "\u{1}".repeat(crate::SHORT_FIELD_MAX);
+    let interrupt = turn_interrupt(cid(i64::MAX), &ids, &ids).unwrap();
+    assert!(
+        interrupt.len() <= TURN_INTERRUPT_MAX,
+        "{} bytes",
+        interrupt.len()
+    );
+    let unsubscribe = thread_unsubscribe(cid(i64::MAX), &ids).unwrap();
+    assert!(
+        unsubscribe.len() <= THREAD_UNSUBSCRIBE_MAX,
+        "{} bytes",
+        unsubscribe.len()
+    );
+}
+
 /// Packet §1–§3: every request VIA writes, exactly, as the fixtures
 /// expect it: `clientInfo` `via` with no capability or opt-out, the
 /// never-ask settings on every thread and turn, explicit nulls where VIA
@@ -123,10 +143,31 @@ fn encoders_write_the_recorded_requests() {
     assert_eq!(line["params"]["outputSchema"], json!({"type": "object"}));
     assert_eq!(line["params"]["effort"], Value::Null);
     assert_eq!(
-        parsed(&turn_steer(cid(8), "019a-thread", "019a-turn", "more").unwrap()),
+        parsed(
+            &turn_steer(
+                cid(8),
+                ("019a-thread", "019a-turn"),
+                "via-steer-1-4",
+                "more"
+            )
+            .unwrap()
+        ),
         json!({"id": 8, "method": "turn/steer", "params": {"threadId": "019a-thread",
-            "expectedTurnId": "019a-turn", "input": [{"type": "text", "text": "more"}]}})
+            "expectedTurnId": "019a-turn", "clientUserMessageId": "via-steer-1-4",
+            "input": [{"type": "text", "text": "more"}]}})
     );
+    // The lane's charge bounds the line: a long ID set and a text that
+    // escapes at six bytes a byte still fit it.
+    let ids = "\u{1}".repeat(crate::SHORT_FIELD_MAX);
+    let text = "\u{1}\"x";
+    let line = turn_steer(
+        cid(i64::MAX),
+        (&ids, &ids),
+        "via-steer-4294967295-18446744073709551615",
+        text,
+    )
+    .unwrap();
+    assert!(line.len() <= turn_steer_len(text), "{} bytes", line.len());
     assert_eq!(
         parsed(&turn_interrupt(cid(9), "019a-thread", "019a-turn").unwrap()),
         json!({"id": 9, "method": "turn/interrupt",
@@ -255,6 +296,25 @@ fn decode_types_the_recorded_notifications() {
     };
     assert_eq!(item.item.kind, ItemKind::Other("hologram".to_owned()));
     assert!(!item.item.kind.is_tool());
+    // via-gaz: a `userMessage` item keeps its `clientId`, the steer's
+    // delivery evidence; the recorded prompt's is null; one past its bound
+    // is malformed.
+    let user = |client: &str| {
+        format!(
+            r#"{{"method":"item/started","params":{{"item":{{"type":"userMessage","id":"um","clientId":{client},"content":[{{"type":"text","text":"also","text_elements":[]}}]}},"threadId":"t1","turnId":"u1","startedAtMs":1}}}}"#
+        )
+    };
+    let Notification::ItemStarted(item) = line(&user(r#""via-steer-1-7""#)) else {
+        panic!("item/started");
+    };
+    assert_eq!(item.item.kind, ItemKind::UserMessage);
+    assert_eq!(item.item.client_id.as_deref(), Some("via-steer-1-7"));
+    let Notification::ItemStarted(item) = line(&user("null")) else {
+        panic!("item/started");
+    };
+    assert_eq!(item.item.client_id, None);
+    let long = format!("\"{}\"", "c".repeat(crate::SHORT_FIELD_MAX + 1));
+    assert!(decode(user(&long).as_bytes()).is_err());
     let Notification::AgentMessageDelta(delta) = line(
         r#"{"method":"item/agentMessage/delta","params":{"threadId":"t1","turnId":"u1","itemId":"msg_0004","delta":"ACK."},"emittedAtMs":1}"#,
     ) else {
@@ -722,5 +782,45 @@ fn items_decode_by_type_first() {
             r#"{{"method":"item/completed","params":{{"threadId":"t","turnId":"u","item":{item}}}}}"#
         );
         assert!(decode(line.as_bytes()).is_ok(), "{item}");
+    }
+}
+
+/// via-gaz (packet §3 Steer): only the vendor's own `-32600` texts for an
+/// input it never applied are refusals, each its own; anything else, a
+/// `-32600` with another text included, is an unknown outcome.
+#[test]
+fn steer_refusals_map_from_the_vendor_texts() {
+    use crate::SteerRefused;
+    let error = |code: i64, message: &str| RpcError {
+        code,
+        message: message.to_owned(),
+    };
+    for (code, message, refused) in [
+        (-32600, "no active turn to steer", SteerRefused::NotActive),
+        (
+            -32600,
+            "expected active turn id `a` but found `b`",
+            SteerRefused::TurnMismatch,
+        ),
+        (
+            -32600,
+            "cannot steer a review turn",
+            SteerRefused::NotSteerable,
+        ),
+        (
+            -32600,
+            "cannot steer a compact turn",
+            SteerRefused::NotSteerable,
+        ),
+        (-32600, "input must not be empty", SteerRefused::NotWritten),
+        (-32600, "Method not found", SteerRefused::NotWritten),
+        (-32603, "no active turn to steer", SteerRefused::NotWritten),
+        (-32602, "input too large", SteerRefused::NotWritten),
+    ] {
+        assert_eq!(
+            steer_refusal(&error(code, message)),
+            refused,
+            "{code} {message}"
+        );
     }
 }

@@ -278,7 +278,9 @@ running adapter's version at that turn's `turn.started` commit.
 
 ### 3.4 `steer` — input into the active turn
 
-CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K]`
+CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K] [--timeout-ms MS]`
+(`--timeout-ms`, default 30000, bounds only the CLI's wait for the reply and
+is not sent; past it the CLI exits 4 and the steer proceeds in the daemon.)
 
 Result: `{turn, delivery}`; `delivery` is `injected` or the declared partial
 semantics (§4.1). Steer on an idle session is `no_active_turn`; a steer
@@ -292,8 +294,9 @@ it (C2 `SteerInput.turn`). Errors: `unsupported_verb` (`data.verb:"steer"`),
 `no_active_turn`, `turn_mismatch`, `invalid_handle`, `admission_refused`
 (`data.reason:"control_lane_full"`: the session's control lane is full and
 nothing was written, C2 §2), and `steer_failed`: `data.reason` `not_steerable`
-with `data.delivery:"none"` (the vendor refused steer in the turn's current
-phase), `not_delivered` with `data.delivery:"uncertain"` (writing the input
+with `data.delivery:"none"` (the turn cannot take a steer now: the vendor
+refused it, or the route takes no input in the turn's current phase or form,
+per its packet), `not_delivered` with `data.delivery:"uncertain"` (writing the input
 began but the vendor never acknowledged it; or, for a keyed steer, the
 daemon-generated outcome of an intent whose owner ended without recording
 one, as above), or `not_recorded` with

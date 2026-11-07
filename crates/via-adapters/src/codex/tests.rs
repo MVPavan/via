@@ -1959,6 +1959,7 @@ async fn a_paired_reply_under_a_failed_generation() {
                 id: RequestId::Int(7),
                 outcome,
                 contradicted: false,
+                received: None,
             })
             .unwrap();
         let (_stop, stop) = watch::channel(None);

@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream};
+/// A write's state, as [`TestStdio::write_state`] reports it.
+pub use via_wire::WriteState;
 use via_wire::testing::{Store, TestInput};
 use via_wire::{
     CloseRequest, CommitOutcome, DataHold, Deadline, ExitReport, OutboundMessage, PendingWrite,
-    SessionId, TurnNumber, WireCleanup, WireCloseReport, WireError, WriteBounds, WriteState,
-    WriteTicket,
+    SessionId, TurnNumber, WireCleanup, WireCloseReport, WireError, WriteBounds, WriteTicket,
 };
 
 use super::stdio::{Boxed, Stdio};

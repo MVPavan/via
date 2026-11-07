@@ -266,7 +266,7 @@ pub use private::{DecodeWatermark, Decoded, Hop};
 pub use runtime::{Retirement, RouteRuntime};
 pub use steer::{
     CONTROL_BYTES, CONTROL_COMMANDS, SteerAnswer, SteerRefused, SteerRequest, SteerSender,
-    steer_lane,
+    steer_lane, steer_lane_within,
 };
 pub use via_wire::StoreError;
 /// Test builds only: the failpoint controller, for the layers above.

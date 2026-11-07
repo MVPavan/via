@@ -24,9 +24,11 @@ use std::task::Poll;
 use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 use via_wire::{
-    DataHold, OutboundMessage, PendingWrite, SendOutcome, TurnNumber, WriteBounds, WriteTicket,
+    DataHold, OutboundMessage, PendingWrite, SendOutcome, TurnNumber, WriteBounds, WriteState,
+    WriteTicket,
 };
 
+use super::connection::Handed;
 use super::lane::Lane;
 use super::stdio::Stdio;
 use crate::DecodeWatermark;
@@ -77,6 +79,9 @@ pub(super) struct Item {
     pub(super) cancel: Option<Arc<WriteCancel>>,
     /// A `turn/start`'s marker, pushed as it is handed.
     pub(super) start: Option<StartMarker>,
+    /// Where its Wire ticket is published as it is handed, under its
+    /// token's lock (via-gaz).
+    pub(super) handed: Option<Handed>,
 }
 
 /// A `turn/start`'s `Start` marker (x.3.2 X3 §2.1), for its lane.
@@ -138,6 +143,12 @@ impl WriteCancel {
     fn state(&self) -> MutexGuard<'_, Cancel> {
         // A flag and a list, each edited in one step.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Test builds: how many of the turn's handed writes it still holds.
+    #[cfg(all(test, feature = "test-failpoints"))]
+    pub(super) fn tickets(&self) -> usize {
+        self.state().tickets.len()
     }
 
     /// Cancels the turn's writes, synchronously and idempotently: none is
@@ -282,7 +293,15 @@ impl Feeder {
             });
         }
         let write = self.stdio.write(item.message, item.bounds);
+        if let Some(handed) = &item.handed {
+            handed.publish(write.ticket());
+        }
         if let Some(token) = token.as_mut() {
+            // A turn's steers add writes for its whole life: only the ones
+            // a withdrawal can still stop are kept (via-gaz).
+            token.tickets.retain(|ticket| {
+                matches!(ticket.state(), WriteState::Queued | WriteState::Claimed)
+            });
             token.tickets.push(write.ticket());
         }
         drop(token);
