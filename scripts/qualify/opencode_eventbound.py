@@ -10,7 +10,8 @@ import re
 from opencode_c1 import EVENT_TYPES
 
 # Pinned 2.0.22 native event definitions: every `type:"..."` literal passed to
-# the binary's durable (Po) and bus (et) event constructors.
+# the binary's durable (Po) and bus (et) event constructors, plus the four that
+# the pinned 2.2.5 binary adds (via-w4a: its dotted `type:` literals less 2.0.22's).
 OPENCODE_EVENT_TYPES = frozenset({
     'agent.updated', 'command.executed', 'command.updated', 'config.updated',
     'credential.switched', 'credential.updated', 'file.edited', 'filesystem.changed',
@@ -43,7 +44,8 @@ OPENCODE_EVENT_TYPES = frozenset({
     'tui.command.execute', 'tui.prompt.append', 'tui.session.select', 'tui.toast.show',
     'vcs.branch.updated', 'websearch.updated', 'workspace.failed', 'workspace.ready',
     'workspace.status', 'worktree.failed', 'worktree.ready', 'worktree.resolved',
-    'worktree.updated'})
+    'worktree.updated',
+    'artifact.updated', 'persistent-pty.updated', 'session.archived', 'session.unarchived'})
 KNOWN_TYPES = OPENCODE_EVENT_TYPES | EVENT_TYPES
 FIXTURE_RUN_BYTES = 64 * 1024  # Near-limit fixture prompts are 'x' runs far above this.
 FIELD_MIN_BYTES = 512  # Smaller subtrees are summed into their parent.

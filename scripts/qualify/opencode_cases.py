@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import http.server
 import json
+import opencode_pins as pins
 import math
 import secrets
 import socket
@@ -254,7 +255,7 @@ class DriverAdapter:
             if member(raw, "status", int) != 200:
                 raise EvidenceUnavailable("owned server info unavailable")
             info = member(raw, "body", dict)
-            if member(info, "version", str) != "2.0.22":
+            if member(info, "version", str) != pins.ACTIVE.version:
                 raise QualificationFailure("checked vendor info version changed")
             return {"pid": member(info, "pid", int)}
         if operation == "lsp_probe":
@@ -405,7 +406,7 @@ def turn(driver: CaseDriver, project: str, prompt: str, *, session=None,
 def completed(case: Case, result: dict, *, public=False) -> dict:
     envelope = member(result, "envelope", dict)
     case.check("completed terminal envelope", member(envelope, "state", str) == "completed")
-    case.check("checked vendor version", member(envelope, "vendor_version", str) == "2.0.22")
+    case.check("checked vendor version", member(envelope, "vendor_version", str) == pins.ACTIVE.version)
     member(envelope, "vendor_session_id", str)
     member(envelope, "final_text", str)
     model = member(result, "model", str)
@@ -596,7 +597,7 @@ def usage_ledger(events: list, session: str, execution: str, input_id: str) -> d
         if kind not in {"session.step.ended", "session.step.failed",
                         "session.compaction.ended", "session.compaction.failed"}:
             continue
-        # 2.0.22 carries assistant/inbox keys, not a universal executionID.
+        # 2.0.22 and 2.2.5 carry assistant/inbox keys, not a universal executionID.
         # Ownership is the delivered-input-to-terminal interval (§7.1). If a
         # future vendor supplies an execution key it must agree, never replace
         # the mandatory interval evidence.
@@ -1279,7 +1280,8 @@ def checked_lsp_probe(case: Case, raw: dict) -> bool:
     if not 0 <= seconds <= 5:
         raise EvidenceUnavailable("LSP readiness probe exceeds its bound")
     spawned = member(raw, "spawned", bool)
-    expected = "offered" if spawned else "lsp: not offered by pinned 2.0.22 (read trigger; 5 s readiness window)"
+    expected = "offered" if spawned else ("lsp: not offered by pinned " + pins.ACTIVE.version
+                                          + " (read trigger; 5 s readiness window)")
     if member(raw, "disposition", str) != expected:
         raise EvidenceUnavailable("LSP disposition disagrees with the configured-read probe")
     if not spawned and expected not in case.limitations:

@@ -495,5 +495,19 @@ mod tests {
                 && probe.contains("2.0.22"),
             "{probe}"
         );
+        // via-w4a: a second checked series adds its patches only.
+        let two: &'static [&'static str] = &["2.0.22", "2.2.5"];
+        for version in ["2.0.22", "2.0.26", "2.2.5", "2.2.0", "2.2.6"] {
+            assert!(accepted(two, version), "{version}");
+        }
+        for version in ["2.1.0", "2.1.4", "2.3.0", "3.2.5", "1.2.5", "2.2.5-beta"] {
+            assert!(!accepted(two, version), "{version}");
+        }
+        let both = Refusal::Unchecked {
+            version: "2.1.4".to_owned(),
+            checked: two,
+        }
+        .to_string();
+        assert!(both.contains("2.0.x, 2.2.x"), "{both}");
     }
 }

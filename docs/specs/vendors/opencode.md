@@ -4,7 +4,10 @@ Status: **design candidate rev7 for 2.x, 2026-10-06, via-4sw.3** (an
 owner-approved cut-down: no mechanisms for unobserved problems; each
 hypothetical risk is a named live qualification item, §13). Pinned to
 **OpenCode 2.0.22**, SHA-256
-`32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122`.
+`32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122`, and
+**2.2.5**, SHA-256
+`8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050`
+(via-w4a, 2026-11-07; §12 records what changed).
 Scope: one VIA-owned, private, shared `opencode serve --stdio` for all of
 VIA (owner, 2026-10-06), reusing the [Codex packet](codex.md)'s
 shared-server machinery by reference. Design plus evidence only. Revision
@@ -27,8 +30,8 @@ gone before ARM. The
 `"opencode:<namespace>:<generation>"` `owner_server` label is withdrawn
 (it did not fit `ServerId`; this supersedes decision C-1 of
 `scratchpad/execution/c2-gap/report.md`), and no Store schema change is
-needed. Only patches of a checked version's series (2.0.x) run, refused
-at the handshake otherwise (§12; owner, 2026-10-10, superseding the
+needed. Only patches of a checked version's series (2.0.x, and 2.2.x
+since via-w4a) run, refused at the handshake otherwise (§12; owner, 2026-10-10, superseding the
 checked-only rule). `vendor_args` stays refused (§2.2). Changed:
 §§2.2, 2.3, 3, 4.1–4.5, 5, 6, 7.1, 7.3, 8, 9, 10, 11, 12, 13 (OC01, OC02,
 OC02b, OC04, OC07, OC09, OC10, OC11, OC12b, L4, L5, L9, L11, L14), 14 and
@@ -60,8 +63,8 @@ boundary C1 §2 already excludes (§4.4).
 
 | Item | Value |
 |---|---|
-| Binary | `opencode` 2.0.22, Bun single-file ELF x86-64, SHA-256 above |
-| Served OpenAPI | 3.1.0, SHA-256 `540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241` (E7) |
+| Binary | `opencode` 2.0.22 and 2.2.5, Bun single-file ELF x86-64, SHA-256s above |
+| Served OpenAPI | 3.1.0, SHA-256 `540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241` (E7); 2.2.5: `f5c4571bf7e9afc22a440875a746f593f988c4c31bf824f602601c04b20e6c8e` (isolated serve probe, via-w4a) |
 | Platform | WSL2, Linux 6.6 x86-64; macOS deferred (§13) |
 | Model access | No login; the vendor's no-key free catalog (`apiKey:"public"`); live turns used `opencode/mimo-v2.6-flash-free` (E9) |
 | Probes | 20 cases, 36 private servers, each with a private `HOME`, every XDG root under the case directory and a fresh password; all stopped and confirmed absent; the owner's background service was never contacted |
@@ -93,7 +96,7 @@ rejected: tools would inherit the password.
 | Launch | Host's anchor starts `<resolved program> serve --stdio --hostname 127.0.0.1 --port 0` as a process that dies with its anchor (§3.2; runtime §5, `die_with_anchor`), cwd = the namespace directory (§3.2), environment exactly §4.1, stdin a pipe VIA holds open and never writes, stdout a pipe, stderr drained and counted only, never persisted (§4.3; runtime §4) | E2, E3 |
 | URL handoff | The first stdout line, at most 4 KiB, must be a JSON object whose `url` is `http://127.0.0.1:<1–65535>` with no path, credentials or query. Later stdout bytes are read, counted and discarded | E4 |
 | Authentication | HTTP Basic `opencode:<password>` to that exact origin only; no proxies, no redirects, no unauthenticated fallback | E5 |
-| Identity and version | `GET /api/info` must be 200 JSON with string `version` and integer `pid`; `pid` must equal the vendor child pid in Host's `Spawned` report, which Host passes up as passive data (runtime §5 `AcquiredProcess.vendor_pid`, through Wire to the route); `version` must be a patch of a checked version's series, 2.0.x (§12), else the server is refused before publication (owner, 2026-10-10) | E5 |
+| Identity and version | `GET /api/info` must be 200 JSON with string `version` and integer `pid`; `pid` must equal the vendor child pid in Host's `Spawned` report, which Host passes up as passive data (runtime §5 `AcquiredProcess.vendor_pid`, through Wire to the route); `version` must be a patch of a checked version's series, 2.0.x or 2.2.x (§12), else the server is refused before publication (owner, 2026-10-10) | E5 |
 | Credential state | §4.3 | E41 |
 | Catalog | `GET /api/model` (no location) repeated 200 ms apart until non-empty, decoded through §4.3's allow-list; cached per server generation with the version for `models`; effort is checked in `run_turn` against a fresh per-location fetch instead (§5) | E10 |
 | Events | `GET /api/event` (SSE) opened; `server.connected` received before the server is published | E18 |
@@ -554,7 +557,10 @@ secret values (doc, E41). Stored credentials live in the namespace database
   location). On 2.0.22 its connection entries are typed
   `{type:"credential", id, label, method}` or `{type:"env", name}` with no
   value field (doc), and a stored synthetic credential's value was absent
-  from the response (Boolean, E41).
+  from the response (Boolean, E41). 2.2.5 adds the `external` method and an
+  optional `status` problem to the same two types, still with no value
+  field (source `schema/src/connection.ts`; L11, via-w4a); VIA reads only
+  each connection's `type`, so the shape is the known one.
   - Known shape with any connection: refuse startup,
     `unexpected_credential_state` (evidence of a stored credential); the
     acquiring turn fails through the acquisition path naming only
@@ -562,8 +568,8 @@ secret values (doc, E41). Stored credentials live in the namespace database
   - Known shape, no connection: proceed.
   - Unknown shape: skip the check, proceed, and add the warning
     `credential_state_unchecked` to every turn on that server generation.
-    Only 2.0.x runs (§12), so this needs a 2.0.x version's response to
-    differ from its known shape.
+    Only 2.0.x and 2.2.x run (§12), so this needs such a version's
+    response to differ from its known shape.
 - Keep no state file.
 
 **Project provider configuration (owner, 2026-10-06).** A session
@@ -629,6 +635,17 @@ E54). `OPENCODE_DISABLE_PROJECT_CONFIG=1` would stop all of them loading
 a second server on the one data root (§3.2), so VIA never sets it.
 User-level sources are VIA's private, empty ones; the user's own OpenCode
 configuration is never read (§3.2; revisit R1, §14).
+
+**2.2.x system configuration (via-w4a).** 2.2.x also reads a machine-wide
+directory, `/etc/opencode` on Linux: its settings load after every other
+source, so they override VIA's generated configuration (§4.2), and its
+`policies` outrank the others' (2.2.5 source `core/src/config.ts`,
+`core/src/config/discovery.ts`). `serve` has no switch for it, so VIA cannot
+turn it off; it exists only where an administrator deploys one (absent on
+the qualification host). VIA neither reads nor reports it, and the states
+below stay `unknown`. Limitation, accepted as an administrator's own policy;
+revisit if one is observed to break the never-ask (§11) or secrecy (§4.3)
+rules.
 
 `on` keeps C2 §6.2's meaning for every harness: the user's configuration
 applies. Here only its project-level part can, so a requested `on` is
@@ -1111,29 +1128,30 @@ never used. Child sessions are excluded. Cost: the summed `cost`, same
 scope, `reported`; never priced from tables. Missing values are
 unavailable, not zero.
 
-**Class hints** (`error.type`, `status`; E34):
+**Class hints** (`error.type`, `status`; E34), first matching row:
 
 | Vendor error | Class |
 |---|---|
 | `provider.auth`, or `status` 401/403 | `auth` (observed 403, E29) |
+| `provider.quota`, or a 2.2.x usage limit (`provider.free-limit`, `provider.go-limit`, `provider.budget-limit`, `provider.model-budget-limit`, `provider.chatgpt-limit`), whatever its `status` | `budget_exceeded` (source; the 2.2.x limits refine `provider.quota` and carry 429, 2.2.5 `core/src/session/to-session-error.ts`, via-w4a) |
 | `provider.rate-limit` or `status` 429 | `rate_limit` (source) |
-| `provider.quota` | `budget_exceeded` (source) |
 | `provider.no-route`, other `provider.*`, unknown | `vendor_error` (no-route observed, E33) |
 
 A bad model is accepted at creation and fails after acceptance (E33).
 `session.retry.scheduled` is activity, never authority to resubmit.
 
 **Version (owner, 2026-10-10; supersedes the 2026-10-06 checked-only
-rule).** `/api/info.version` is reported. `checked = {"2.0.22"}` holds the
-versions that passed every gate (L4, L5, L11, L14); they report `tested`.
-Any other patch of a checked version's series (2.0.x: a version whose text
-after its last `.` is digits and whose text before it is a checked
-version's) runs as `untested` with C2 §5's `vendor_version_untested`
-warning, as Claude, Codex and Pi do. Any other version (2.1.0, 3.x, 1.x,
-or a malformed one such as `2.0.26-beta`) is refused at the handshake
-before the server is published (§2.2): `handshake_refused`, cached by
-binary identity, with a message naming the version, the accepted range
-(`2.0.x`) and the checked set, and the server is retired through Host.
+rule).** `/api/info.version` is reported. `checked = {"2.0.22", "2.2.5"}`
+holds the versions that passed every gate (L4, L5, L11, L14); they report
+`tested`. Any other patch of a checked version's series (2.0.x or 2.2.x: a
+version whose text after its last `.` is digits and whose text before it
+is a checked version's) runs as `untested` with C2 §5's
+`vendor_version_untested` warning, as Claude, Codex and Pi do. Any other
+version (2.1.x, 2.3.x, 3.x, 1.x, or a malformed one such as `2.2.6-beta`)
+is refused at the handshake before the server is published (§2.2):
+`handshake_refused`, cached by binary identity, with a message naming the
+version, the accepted range (`2.0.x, 2.2.x`) and the checked set, and the
+server is retired through Host.
 The range is narrower than OD1's because one server carries every
 OpenCode session, and another minor's protocol and behaviour (event
 routing, the execution rule, permission and secrecy behaviour, dying with
@@ -1141,10 +1159,10 @@ its anchor) are not qualified, and a handshake cannot show them.
 `allow_untested` does not waive the refusal. The pre-launch version check
 (§2.2) and the `/api/info.version` check apply the same rule. `describe`
 starts no process and reports the last version seen: `tested` for a
-checked version, `untested` for another 2.0.x patch or none seen,
+checked version, `untested` for another 2.0.x or 2.2.x patch or none seen,
 `refused` outside the range.
 
-Limitation: a version outside the range, or an untested 2.0.x patch, could
+Limitation: a version outside the range, or an untested patch, could
 migrate VIA's private database to its own schema, and a checked version
 restored later (the natural workaround for a refusal or odd behaviour)
 would then meet that schema. Untested patches run by the owner's decision,
@@ -1159,6 +1177,35 @@ lock is the anchor's, and the server dies with it or, past §3.2's limits,
 is fenced by the record). Revisit when an untested patch is observed to
 break the database or the protocol.
 
+**2.2.5 against 2.0.22 (via-w4a, 2026-11-07).** Upstream source at both
+tags, the served schemas and an isolated serve probe; the live gates are
+in §13.
+
+| Surface | 2.2.5 |
+|---|---|
+| `serve --stdio`, password, URL line | Unchanged: the URL line, `OPENCODE_PASSWORD` removed from the server's environment before serving, stdin end stops it (`cli/src/server-process.ts`); `/api/info.pid` equals the spawned pid (probe) |
+| `/api/info` | Adds optional `hostname` and `capabilities`; `version` and `pid` unchanged |
+| `/api/integration` (L11) | Adds the `external` method and a connection `status`; no value field (§4.3) |
+| `/api/model` | The allow-listed fields are unchanged; the free catalog still lists `opencode/mimo-v2.6-flash-free` (probe) |
+| Session, prompt, inbox, interrupt, model, permission reply, instructions | Same operations and request bodies; 404 bodies may also be `LocationNotFoundError`, which VIA's prompt decoder treats as inconclusive, as before for any untyped 404 (§8) |
+| Events | Same names and the fields VIA reads; adds `session.archived`, `session.unarchived`, `artifact.updated`, `persistent-pty.updated` (unknown types are ignored, §7.1); `providerState`/`state` fields renamed `native`, unread |
+| Error types | Adds the usage limits in the class-hint table and `tool.input-incomplete` |
+| Tools | Adds `todowrite`, `experimental_image_generate` and `opencode.worktree_*` (session location only); `opencode.schedule_*` and `opencode.artifact_*` exist only when a configuration enables `experimental.schedules` or `experimental.artifacts`, and act on the calling session only |
+| Configuration | Adds the system directory (§4.5) and a `.claude` switch VIA does not set |
+
+2.2.5 joined `checked` after its live gates passed (via-w4a, 2.2.5
+qualification attempt 4, 2026-11-07, `scripts/qualify/opencode.py --live
+--acquire --opencode-version 2.2.5`; private evidence
+`scratchpad/w4a-live/run4/summary.json`): result `pass`, 16/16 gate cases
+(among them L2, L3, L4, L5, L11 and L14, whose 13 anchor-kill samples all
+passed), record-only L7, L8 and L9 passed, and L1, L6, L10 and L12 deferred
+with the same reasons as 2.0.22; the acquired binary and the served schema
+matched the pin above, public turns ran on `opencode/mimo-v2.6-flash-free`
+under the zero-cost hard stop, and cleanup was proven. Attempts 1 to 3
+stopped before any vendor start: on a self-test that VIA 0.1.1's model
+discovery had made stale and on the runner's fetch worker, both fixed in
+the same change, and on a flaky real-VIA self-test (bead via-gzw).
+
 **Declared capability** after its tests pass:
 
 | Surface | Declaration |
@@ -1170,7 +1217,7 @@ break the database or the protocol.
 | Recover | unsupported (P12) |
 | Instructions | native session instruction entry, at most 262,144 encoded bytes |
 | Effort | native only for a variant of the model in the session location's catalog, checked in `run_turn` (§5) |
-| Version | `checked` (2.0.22) is `tested`; other 2.0.x patches run `untested` with `vendor_version_untested`; any other version is refused at the handshake (`handshake_refused`) before publication |
+| Version | `checked` (2.0.22, 2.2.5) is `tested`; other 2.0.x and 2.2.x patches run `untested` with `vendor_version_untested`; any other version is refused at the handshake (`handshake_refused`) before publication |
 | Output schema | unsupported |
 | Max steps | `params.max_steps:{support:"unsupported",reason:"No per-turn step limit on opencode-serve 2.0.22"}`; non-null refused by Core preflight before server acquisition or vendor I/O |
 | Bound | `full` with `network:true` only; nonempty `extra_write_dirs` → `invalid_params` |
@@ -1231,7 +1278,13 @@ does not pass any live row. Live invocation is explicitly opt-in with `--live`,
 two prebuilt VIA artifacts (`--via` for release and `--via-failpoints` for the
 test-only build), a new private `--evidence` directory in the worktree's
 scratchpad, and either `--opencode` for the verified read-only pin or `--acquire`
-for official exact-version acquisition. Both VIA hashes are recorded. Seam
+for official exact-version acquisition. `--opencode-version` chooses the
+reviewed pin (`scripts/qualify/opencode_pins.py`: 2.0.22, the default, or
+2.2.5); every version-bound check (archive anchors, binary SHA-256, E7, the
+version VIA must report) follows the chosen pin, and no other version can
+be selected. Offline self-tests run under the default pin, whose fixtures
+they model, and the run's pin is restored before acquisition. Both VIA
+hashes are recorded. Seam
 cases use the test-only build; L14 and the other gates use release VIA.
 When all three built artifacts (release VIA, failpoints VIA and
 `via-fake-agent`) are present, self-tests also run the real VIA CLI interaction
@@ -1247,12 +1300,13 @@ The runner carries `claude.py`'s cooperative same-user threat model, strict
 reply schemas, bounded loops, deferred signals, pid plus start-tick identities,
 positive stop proofs and rule that unverifiable evidence never passes. Pinned
 acquisition uses plain HTTPS, never npm/npx. Registry SHA-512 and unpacked size
-must equal the runner's reviewed constants before the archive is fetched; the
-archive SHA-512 is verified before decompression, and the packet's binary
-SHA-256 follows extraction. The reviewed unpacked size is 204482252 bytes.
+must equal the chosen pin's reviewed constants before the archive is fetched;
+the archive SHA-512 is verified before decompression, and the pin's binary
+SHA-256 follows extraction. The reviewed unpacked sizes are 204482252 bytes
+(2.0.22) and 252713371 bytes (2.2.5).
 An alternative npm platform archive needs the same reviewed archive anchors;
 unanchored GitHub fallback is disabled. A read-only binary/directory and an
-end re-hash apply. The owner's 2.0.24 on PATH stays refused. System `rg` and
+end re-hash apply. A copy on PATH is never substituted for the acquired pin. System `rg` and
 `python3` are checked before acquisition.
 
 The qualification-only password exception reads the exact password key once

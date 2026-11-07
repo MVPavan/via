@@ -67,8 +67,8 @@ One binary contains both the CLI and the daemon.
 - The harness CLI for each harness you use, installed: `claude`, `codex`,
   `opencode` or `pi`. VIA looks the binary up on `PATH` (or uses
   `harnesses.<name>.binary`, see [Configuration](#configuration-daemonjson)).
-- OpenCode must be version 2 (2.0.x). Its default installer and npm give
-  1.x, which VIA refuses; install version 2 with
+- OpenCode must be version 2 (2.0.x or 2.2.x). Its default installer and
+  npm give 1.x, which VIA refuses; install version 2 with
   `curl -fsSL https://opencode.ai/v2/install | bash`.
 - Claude Code and Codex use your normal login: log in to them yourself. Pi
   needs a one-time login into VIA's private Pi directory
@@ -193,7 +193,7 @@ between stdin/stdout and the daemon socket.
 |---|---|---|---|---|
 | Claude Code | `claude` | `claude-cli` | `sonnet` (default), `opus`, `haiku`, or a Claude model ID passed through unchanged | 2.1.285, 2.1.289, 2.1.290 |
 | Codex | `codex` | `codex-app-server` | a Codex model name, e.g. `gpt-6-luna`; judged against the catalog the Codex server reports | 0.159.2, 0.160.0, 0.160.1 |
-| OpenCode | `opencode` | `opencode-serve` | `provider/id` as OpenCode names it; no default | 2.0.22 (any 2.0.x runs) |
+| OpenCode | `opencode` | `opencode-serve` | `provider/id` as OpenCode names it; no default | 2.0.22, 2.2.5 (any 2.0.x or 2.2.x runs) |
 | Pi | `pi` | `pi-rpc` | `provider/id`, e.g. `openai/gpt-6-luna`; a bare `gpt-6-luna` is refused | 1.0.2 |
 
 - `via spawn` requires `--model`. `via describe` accepts `--model` alone and
@@ -228,8 +228,9 @@ between stdin/stdout and the daemon socket.
   project.
 - Any vendor version runs, with the warning `vendor_version_untested` if it
   is not in the checked set, unless a handshake check fails. **Exception:**
-  OpenCode runs only 2.0.x (untested patches with the warning); any other
-  minor or major version is refused at the handshake (`handshake_refused`).
+  OpenCode runs only 2.0.x and 2.2.x (untested patches with the warning);
+  any other minor or major version is refused at the handshake
+  (`handshake_refused`).
   OpenCode updates itself, so expect `vendor_version_untested` on it.
 - A Claude turn ends at its result. Background commands the agent started
   (`Bash` with `run_in_background`) do not continue with the session; see
@@ -663,9 +664,9 @@ are refused (the daemon will not start). Example:
   can exceed VIA's 1 MiB event limit when one step creates thousands of
   non-ignored files; the turn then fails with `overflow`. Deferred (bead
   `via-ty8`).
-- OpenCode runs only 2.0.x (2.0.22 is tested), refuses raw vendor arguments, and
-  supports neither `--output-schema` nor `--max-steps`. Pi supports neither
-  either.
+- OpenCode runs only 2.0.x and 2.2.x (2.0.22 and 2.2.5 are tested), refuses
+  raw vendor arguments, and supports neither `--output-schema` nor
+  `--max-steps`. Pi supports neither either.
 - **OpenCode `--effort`** must be a variant the chosen model offers;
   otherwise the turn fails `submit_failed` with `failure.data.reason:
   invalid_param` and `field: effort` (seen with

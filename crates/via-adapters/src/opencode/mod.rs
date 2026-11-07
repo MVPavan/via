@@ -59,7 +59,7 @@ pub(crate) const HARNESS: &str = "opencode";
 pub(crate) const ADAPTER_VERSION: &str = "1";
 
 /// The `tested` versions; any patch of their series runs (§12).
-pub(crate) const CHECKED: &[&str] = &["2.0.22"];
+pub(crate) const CHECKED: &[&str] = &["2.0.22", "2.2.5"];
 
 /// The adapter version a session's turns record (AD12).
 pub(crate) fn adapter_version() -> String {

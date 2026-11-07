@@ -925,6 +925,13 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), b"blocked\n")
 
 
+    def test_fetch_worker_starts_isolated_as_the_supervisor_runs_it(self):
+        # via-w4a: `-I -S` leaves sibling modules off the path; the worker must still start.
+        result = subprocess.run([str(safety._known_interpreter()), "-I", "-S",
+                                 str(Path(safety.__file__).resolve()), "--fetch-worker"],
+                                input=b"{}", capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", b"blocked\n"))
+
     def test_supervised_fetch_reaps_blocked_dns_worker(self):
         started = time.monotonic()
         self.assertBlocked(lambda: self.supervised_fake("import time; time.sleep(10)"), 'supervised official fetch absolute deadline exceeded')

@@ -841,6 +841,44 @@ fn oc01_an_untested_patch_runs_with_a_warning() {
     run(case.all_gone());
 }
 
+/// OC01 (§12, via-w4a): 2.2.5 is checked, so it runs `tested` with no
+/// warning, and another 2.2.x patch runs `untested` with
+/// `vendor_version_untested`, both at the version check and at `/api/info`.
+#[test]
+fn oc01_the_checked_2_2_series_runs() {
+    for (version, version_status) in [("2.2.5", "tested"), ("2.2.6", "untested")] {
+        let case = Case::new(&json!({}));
+        let cwd = case.cwd("a");
+        let mut fixture = with_route(
+            server(&cwd, None),
+            route(
+                "GET",
+                "/api/info",
+                json!([{"status": 200, "json": {"version": version, "pid": "$PID"}}]),
+            ),
+        );
+        fixture["version"] = json!({"output": format!("opencode v{version}")});
+        case.fixture(&fixture);
+        run(async {
+            let daemon = case.daemon();
+            let (session, _) = daemon.spawn(&cwd, &json!({})).await;
+            let envelope = daemon.wait(&session, 1).await;
+            setup_succeeded(&envelope);
+            assert_eq!(envelope["vendor_version"], version, "{envelope}");
+            let untested = envelope["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning["code"] == "vendor_version_untested");
+            assert_eq!(untested, version_status == "untested", "{envelope}");
+            let status = daemon.status(&session).await;
+            assert_eq!(status["version_status"], version_status, "{status}");
+            daemon.stop().await;
+        });
+        run(case.all_gone());
+    }
+}
+
 /// OC01 (§2.2): a transient startup failure (`/api/info` 5xx) is
 /// `submit_failed`/`launch_failed` and is not cached: the next spawn is
 /// admitted and set up.

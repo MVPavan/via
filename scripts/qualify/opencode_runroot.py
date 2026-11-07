@@ -29,7 +29,9 @@ NATIVE_BYTES = 16 * 1024 * 1024  # §13: same observation limit as the driver.
 NATIVE_PARTS = 65536  # §13: bounded content-free message/part diagnostic export.
 # §13/E8/E34/E37: pinned 2.0.22 native tool names and closed diagnostic enums.
 BUILTIN_TOOLS = frozenset({'shell','glob','read','grep','webfetch','websearch','write',
-                          'edit','subagent','execute','patch','question','skill'})
+                          'edit','subagent','execute','patch','question','skill',
+                          # 2.2.5 additions (core/src/tool/plugin/todo.ts, image-generate.ts).
+                          'todowrite','experimental_image_generate'})
 PART_TYPES = frozenset({'text','reasoning','tool','file','agent','subtask','compaction',
                        'step-start','step-finish','patch','snapshot','retry'})
 FINISH_REASONS = frozenset({'stop','length','tool-calls','content-filter','error','unknown'})

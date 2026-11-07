@@ -33,6 +33,7 @@ import time
 import urllib.parse
 
 import opencode_safety as safety
+import opencode_pins as pins
 from opencode_safety import OwnedHTTP
 from opencode_ownership import OwnershipRegistry
 from opencode_catalog import catalog_record
@@ -1445,7 +1446,7 @@ class Driver:
             status,raw=self._request('GET','/api/info',timeout=deadline-time.monotonic())
             value=self._json(raw)
             _typed(value,{'pid':I,'version':S},'vendor info')
-            matches=value['pid']==identity.pid and value['version']=='2.0.22'
+            matches=value['pid']==identity.pid and value['version']==pins.ACTIVE.version
             self._record('vendor-info',{'status':status,'identity_version_match':matches,
                                        'body_sha256':hashlib.sha256(raw).hexdigest()})
             if not matches or status not in {200,503}:
@@ -1876,7 +1877,7 @@ class Driver:
             return self._pinned_schema
         status,raw=self._request('GET','/openapi.json')
         digest=hashlib.sha256(raw).hexdigest()
-        if status!=200 or digest!='540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241':
+        if status!=200 or digest!=pins.ACTIVE.openapi_sha256:
             raise Blocked('pinned served OpenAPI differs from packet E7')
         schema=self._json(raw)
         if type(schema) is not dict or type(schema.get('paths')) is not dict:
@@ -1900,7 +1901,7 @@ class Driver:
                                   or value<0 or value>0):
             self.guard.stopped=True; raise Blocked('positive or invalid cost hard stop')
         vendor=envelope['vendor_version']
-        if vendor is not None and vendor!='2.0.22':
+        if vendor is not None and vendor!=pins.ACTIVE.version:
             self.guard.stopped=True; raise Blocked('unapproved vendor identity')
 
     def _vendor_sid(self,session):
@@ -2826,7 +2827,7 @@ class Driver:
             status,raw=self._request('GET','/api/info',client=http)
             info=self._json(raw)
             if type(info) is not dict or info.get('pid')!=identity.pid \
-                    or info.get('version')!='2.0.22' or status not in {200,503}:
+                    or info.get('version')!=pins.ACTIVE.version or status not in {200,503}:
                 raise Blocked('L11 direct identity/version mismatch')
             if status==200: return
             time.sleep(min(.02,max(0,deadline-time.monotonic())))
@@ -3153,7 +3154,7 @@ class Driver:
             directory=self._directory(plugins/'via-fixture','vendor-private')
             plugin_helper=self._helper_fixture(project,'plugin')
             hook_helper=self._helper_fixture(project,'hook') if description.get('hook') else None
-            # Pinned v2.0.22 promise/plugin.ts defines {id,setup}; an absolute
+            # Pinned v2.0.22 and v2.2.5 promise/plugin.ts define {id,setup}; an absolute
             # directory/index.js is accepted by core/plugin/module.ts without npm.
             code="import { spawn } from 'node:child_process';\nexport default {\n" \
                 +" id: 'via-private-fixture',\n async setup(ctx) {\n" \
@@ -4221,7 +4222,7 @@ def fail_closed(error,reached):
                     'read_attempted':True,'readiness_checked':True,'pin_owned':True,
                     'readiness_seconds':5.0 if not spawned else time.monotonic()-beginning,
                     'readiness_elapsed_seconds':time.monotonic()-beginning,
-                    'disposition':'offered' if spawned else 'lsp: not offered by pinned 2.0.22 (read trigger; 5 s readiness window)'}
+                    'disposition':'offered' if spawned else 'lsp: not offered by pinned '+pins.ACTIVE.version+' (read trigger; 5 s readiness window)'}
         finally:
             try:
                 if prepared:
@@ -4272,10 +4273,10 @@ def fail_closed(error,reached):
         points['reload']=core and type(reload) is dict and 'requestBody' not in reload
         disposal=any('dispose' in path for path in paths)
         points['disposal']=False  # No reviewed live-pin operation recipe is implemented.
-        notes={'reload':('reload: not offered by pinned 2.0.22 (served schema)' if type(reload) is not dict
+        notes={'reload':('reload: not offered by pinned '+pins.ACTIVE.version+' (served schema)' if type(reload) is not dict
                          else 'reload: deferred; offered schema has no reviewed held-pin recipe'),
                'disposal':('disposal: deferred; offered operation has no reviewed held-pin recipe' if disposal
-                           else 'disposal: not offered by pinned 2.0.22 (served schema)')}
+                           else 'disposal: not offered by pinned '+pins.ACTIVE.version+' (served schema)')}
         return {'source_schema_proven':True,'points':points,'lsp_probe':probe,'notes':notes,
                 'optional_offered':{'reload':type(reload) is dict,'disposal':disposal},
                 'schema_sha256':'540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241'}
