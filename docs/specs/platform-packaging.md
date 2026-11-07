@@ -305,8 +305,11 @@ anchor identity in the same boot and PID namespace, with a checked pgid greater
 than 1, Host may call safe `rustix::process::test_kill_process_group(pgid)`.
 This implements `kill(-pgid, 0)`: an existence/permission check that sends
 **no signal**. Only `ESRCH` establishes `GroupAbsent` at observation time.
-Success, `EPERM`, any other error, namespace/boot mismatch or incomplete
-identity remains `Uncertain`; never interpret inability to inspect as absence.
+Success, `EPERM`, any other error, a namespace mismatch in the same boot or
+incomplete identity remains `Uncertain`; never interpret inability to inspect
+as absence. A full identity recorded in an earlier boot (the current boot ID
+readable and different) is absent by the boot change, with no query (runtime
+contract §5.2).
 Numeric reuse can therefore delay proof, but cannot authorize a signal to the
 new group. Repeated checks are bounded by the cleanup deadline.
 

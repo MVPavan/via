@@ -407,8 +407,8 @@ Contract points:
   own-group cleanup through the lower layers. The vendor child identity is
   separate evidence and cannot authorize a signal. Absent/unverified anchor
   means no signalling; cleanup is uncertain unless the non-signalling,
-  same-boot/namespace group probe independently proves `ESRCH` (runtime
-  contract §5.2). `Dead` is process evidence only, never proof of
+  same-boot/namespace group probe independently proves `ESRCH`, or the
+  anchor was recorded in an earlier boot (runtime contract §5.2). `Dead` is process evidence only, never proof of
   non-submission or no vendor action. Core's turn recovery remains `unknown`
   and does not resend, even when cleanup is proven quiescent. Recovery
   carries no leftover report.

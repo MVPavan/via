@@ -4,7 +4,7 @@ use std::{fs, io, path::Path};
 
 use rustix::process::{self, Pid};
 
-use crate::{CleanupEvidence, CleanupReason, GroupAbsenceProof, ProcessIdentity};
+use crate::{AbsenceBasis, CleanupEvidence, CleanupReason, GroupAbsenceProof, ProcessIdentity};
 
 pub(crate) fn boot_id() -> io::Result<String> {
     Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
@@ -115,23 +115,49 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
     hex
 }
 
-/// A positive result is possible only from a same-boot/namespace ESRCH query.
+/// Whether `identity` was recorded in an earlier boot: the current boot id
+/// is readable and is not the recorded one (runtime §5.2).
+pub(crate) fn from_earlier_boot(identity: &ProcessIdentity) -> bool {
+    !identity.boot_id.is_empty() && boot_id().is_ok_and(|current| current != identity.boot_id)
+}
+
+/// The proof that `identity`'s group, recorded in an earlier boot, is gone
+/// ([`AbsenceBasis::EarlierBoot`]), observed now.
+pub(crate) fn earlier_boot_absence(
+    identity: &ProcessIdentity,
+    generation: &str,
+) -> CleanupEvidence {
+    CleanupEvidence::GroupAbsent(GroupAbsenceProof {
+        anchor: identity.clone(),
+        generation: generation.to_owned(),
+        observed_at: observed_at(),
+        basis: AbsenceBasis::EarlierBoot,
+    })
+}
+
+/// A positive result comes only from a same-boot/namespace ESRCH query or,
+/// for a full identity recorded in an earlier boot, from the boot change,
+/// whatever the PID namespace (runtime §5.2).
 pub(crate) fn probe_absence(identity: &ProcessIdentity, generation: &str) -> CleanupEvidence {
     if generation.is_empty()
         || identity.pid == 0
         || identity.pgid <= 1
         || identity.start_ticks == 0
         || identity.marker.as_str().is_empty()
+        || identity.boot_id.is_empty()
     {
         return CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor);
     }
     let Ok(current_boot) = boot_id() else {
         return CleanupEvidence::Uncertain(CleanupReason::ProbeDenied);
     };
+    if identity.boot_id != current_boot {
+        return earlier_boot_absence(identity, generation);
+    }
     let Ok(current_namespace) = pid_namespace() else {
         return CleanupEvidence::Uncertain(CleanupReason::ProbeDenied);
     };
-    if identity.boot_id != current_boot || identity.pid_namespace != current_namespace {
+    if identity.pid_namespace != current_namespace {
         return CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor);
     }
     let Some(pgid) = i32::try_from(identity.pgid).ok().and_then(Pid::from_raw) else {
@@ -142,6 +168,7 @@ pub(crate) fn probe_absence(identity: &ProcessIdentity, generation: &str) -> Cle
             anchor: identity.clone(),
             generation: generation.to_owned(),
             observed_at: observed_at(),
+            basis: AbsenceBasis::GroupQuery,
         }),
         Ok(()) => CleanupEvidence::Uncertain(CleanupReason::GroupPresent),
         Err(_) => CleanupEvidence::Uncertain(CleanupReason::ProbeDenied),
@@ -248,19 +275,35 @@ mod tests {
         let absent = identity(i32::MAX as u32);
         assert!(matches!(
             probe_absence(&absent, "generation"),
-            CleanupEvidence::GroupAbsent(_)
+            CleanupEvidence::GroupAbsent(proof) if proof.basis() == AbsenceBasis::GroupQuery
         ));
+    }
+
+    /// Bead via-joc: an identity recorded in an earlier boot is proved
+    /// absent by the boot change alone, as that kind of proof: even a
+    /// number that names a present group now, and in any PID namespace.
+    #[test]
+    fn earlier_boot_identity_is_absent_by_the_boot_change() {
+        let mut candidate = identity(process_stat(std::process::id()).unwrap().0);
+        candidate.boot_id.push_str("-other");
+        assert!(from_earlier_boot(&candidate));
+        for namespace in [pid_namespace().unwrap(), "pid:[other]".to_owned()] {
+            candidate.pid_namespace = namespace;
+            let CleanupEvidence::GroupAbsent(proof) = probe_absence(&candidate, "generation")
+            else {
+                panic!("an earlier boot's group is not proved absent");
+            };
+            assert_eq!(proof.basis(), AbsenceBasis::EarlierBoot);
+            assert_eq!(proof.anchor(), &candidate);
+            assert_eq!(proof.generation(), "generation");
+            assert!(!proof.observed_at().is_empty());
+        }
+        assert!(!from_earlier_boot(&identity(i32::MAX as u32)));
     }
 
     #[test]
     fn mismatch_or_incomplete_identity_never_proves_absence() {
         let mut candidate = identity(i32::MAX as u32);
-        candidate.boot_id.push_str("-other");
-        assert_eq!(
-            probe_absence(&candidate, "generation"),
-            CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor)
-        );
-        candidate.boot_id = boot_id().unwrap();
         candidate.pid_namespace.push_str("-other");
         assert_eq!(
             probe_absence(&candidate, "generation"),
@@ -270,6 +313,24 @@ mod tests {
         candidate.start_ticks = 0;
         assert_eq!(
             probe_absence(&candidate, "generation"),
+            CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor)
+        );
+        // Incomplete identities stay unverified, an earlier boot's too.
+        candidate.boot_id.push_str("-other");
+        assert_eq!(
+            probe_absence(&candidate, "generation"),
+            CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor)
+        );
+        candidate.start_ticks = 1;
+        candidate.boot_id.clear();
+        assert!(!from_earlier_boot(&candidate));
+        assert_eq!(
+            probe_absence(&candidate, "generation"),
+            CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor)
+        );
+        candidate.boot_id.push_str("-other");
+        assert_eq!(
+            probe_absence(&candidate, ""),
             CleanupEvidence::Uncertain(CleanupReason::UnverifiedAnchor)
         );
     }

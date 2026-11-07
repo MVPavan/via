@@ -944,7 +944,7 @@ live anchor, Host may perform the **non-signalling** kernel existence check
 API sends no signal; it must never be replaced with numeric TERM/KILL.
 [rustix process implementation](https://docs.rs/rustix/latest/src/rustix/process/kill.rs.html).
 
-`GroupAbsent` requires all of:
+`GroupAbsent` by group query requires all of:
 
 - The stored anchor record has a validated full identity, generation and
   group ID greater than 1; the group was created by Host for that generation.
@@ -955,6 +955,19 @@ API sends no signal; it must never be replaced with numeric TERM/KILL.
   record containing anchor ID/generation, boot/namespace, pgid, observation
   time and `group_probe_esrch`. `Ok`, `EPERM` and every other error are
   `Uncertain`, with a bounded reason; they cannot authorize a signal.
+
+**Earlier boot** (bead via-joc, 2026-11-07). A record with a validated full
+identity and generation whose recorded boot ID is not the current, readable
+boot ID is `GroupAbsent` by the boot change, whatever its PID namespace: no
+process outlives its boot, so the group and every descendant are gone.
+Recovery sends no group query and opens no control connection; it commits the
+same evidence record (anchor ID/generation, the recorded boot/namespace, pgid,
+observation time), whose basis is that boot change, never an observed `ESRCH`
+(Host's `AbsenceBasis::EarlierBoot`). A proof already committed for an
+earlier boot's record stands for the same reason. It proves only that the
+processes are gone, never anything of the vendor-side work, which may have
+had effects; a recovered turn stays `unknown`. The same boot in another PID
+namespace, an unreadable boot ID and an incomplete identity stay `Uncertain`.
 
 This is an atomic kernel absence observation, not a racy process-list census.
 An original member still in the group keeps it present. Reuse that is already

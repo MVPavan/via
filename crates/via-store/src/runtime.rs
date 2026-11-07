@@ -1028,18 +1028,20 @@ pub struct AnchorIntentReceipt {
     pub record_version: u64,
 }
 
-/// Evidence from a non-signalling, same-boot group absence query.
+/// Evidence of a group's absence: a non-signalling, same-boot group query,
+/// or an anchor recorded in an earlier boot (runtime §5.2).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GroupAbsenceRecord {
     /// Persisted anchor identifier.
     pub anchor_id: String,
     /// Persisted immutable generation.
     pub generation: String,
-    /// Current boot identifier verified against the intent and identity.
+    /// The intent's and identity's boot identifier: the current one for a
+    /// group query, an earlier one for a proof by the boot change.
     pub boot_id: String,
-    /// Current PID namespace verified against the intent and identity.
+    /// The intent's and identity's PID namespace.
     pub pid_namespace: String,
-    /// Group probed with a non-signalling ESRCH query.
+    /// The group proved absent.
     pub pgid: u32,
     /// Observation timestamp for evidence.
     pub observed_at: String,
