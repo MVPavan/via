@@ -629,10 +629,11 @@ async fn an_overflow_carries_its_dropped_items_owner() {
         assert_eq!(vendor.read().await["method"], "turn/start");
         let status = json!({"method": "thread/status/changed",
             "params": {"threadId": "t", "status": {"type": "active", "activeFlags": []}}});
-        // The `Start` marker and fifteen status lines fill the lane; the
-        // reply's marker overflows it. Else the reply's marker and
-        // fourteen status lines fill it, and turn 1's message overflows it.
-        let fill = if reply_overflows { 15 } else { 14 };
+        // The `Start` marker and a lane's worth less one of status lines
+        // fill the lane; the reply's marker overflows it. Else the reply's
+        // marker and a lane's worth less two fill it, and turn 1's message
+        // overflows it.
+        let fill = LANE_MESSAGES - if reply_overflows { 1 } else { 2 };
         if !reply_overflows {
             vendor.emit(&start_reply(start.id.get(), "u1")).await;
         }

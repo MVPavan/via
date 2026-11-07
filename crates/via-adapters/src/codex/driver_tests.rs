@@ -87,8 +87,22 @@ impl Rig {
         tokio::sync::mpsc::Receiver<Admitted>,
         CancellationToken,
     ) {
+        self.session_as("s_000000000001", THREAD)
+    }
+
+    /// [`Self::session`] of session `id`, whose identity confirmed
+    /// `thread`.
+    fn session_as(
+        &self,
+        id: &str,
+        thread: &str,
+    ) -> (
+        Arc<SessionDriver>,
+        tokio::sync::mpsc::Receiver<Admitted>,
+        CancellationToken,
+    ) {
         let spec = SessionSpec {
-            session_id: SessionId::try_from("s_000000000001").unwrap(),
+            session_id: SessionId::try_from(id).unwrap(),
             model: MODEL.to_owned(),
             instructions: None,
             initial_bound: Some(full()),
@@ -99,7 +113,7 @@ impl Rig {
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },
-            confirmed_vendor_session_id: Some(THREAD.to_owned()),
+            confirmed_vendor_session_id: Some(thread.to_owned()),
             allow_untested: false,
         };
         let session = SessionRef {
@@ -198,7 +212,12 @@ fn run_timed(
 
 /// The vendor's reply opening [`THREAD`] with the session's settings.
 fn thread_reply(id: &Value) -> Value {
-    json!({"id": id, "result": {"thread": {"id": THREAD}, "model": MODEL, "cwd": CWD,
+    thread_reply_of(id, THREAD)
+}
+
+/// The vendor's reply opening `thread` with the session's settings.
+fn thread_reply_of(id: &Value, thread: &str) -> Value {
+    json!({"id": id, "result": {"thread": {"id": thread}, "model": MODEL, "cwd": CWD,
         "approvalPolicy": "never", "approvalsReviewer": "user",
         "sandbox": {"type": "dangerFullAccess"}}})
 }
@@ -1679,4 +1698,160 @@ async fn a_clean_acquisition_closes_quiescent() {
     let (driver, _observations) = rig.driver();
     stopped_acquisition(&driver, 1, None).await;
     assert_eq!(closed(&driver).await.cleanup, crate::Cleanup::Quiescent);
+}
+
+/// A second session's thread and turn on the same server.
+const THREAD_B: &str = "019a0000-0000-7000-8000-000000100002";
+const TURN_B: &str = "019a0000-0000-7000-8000-000000200002";
+
+/// What one session's Core side saw of a streaming turn: its progress
+/// observations and its final text.
+#[derive(Default)]
+struct Streamed {
+    progress: usize,
+    text: String,
+}
+
+/// Reads the session's observations as they come, counting its progress
+/// and joining its final text.
+fn streamed(
+    mut receiver: tokio::sync::mpsc::Receiver<Admitted>,
+) -> (JoinHandle<()>, Arc<std::sync::Mutex<Streamed>>) {
+    let seen = Arc::new(std::sync::Mutex::new(Streamed::default()));
+    let kept = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        while let Some(admitted) = receiver.recv().await {
+            let mut kept = kept.lock().unwrap();
+            if let crate::Observation::Progress(_) = admitted.item.observation {
+                kept.progress += 1;
+            } else if let crate::Observation::FinalText(piece) = admitted.item.observation {
+                kept.text.push_str(&piece);
+            }
+        }
+    });
+    (task, seen)
+}
+
+/// One model-output delta of `thread`'s `turn`, at Codex's realistic size
+/// (about 200 B: two UUIDs, an item ID and a token).
+fn stream_delta(thread: &str, turn: &str, method: &str, n: usize) -> Vec<u8> {
+    let line = json!({"method": method, "params": {"threadId": thread, "turnId": turn,
+        "itemId": format!("msg_{turn}"), "delta": format!(" tok{n}")}});
+    let mut bytes = serde_json::to_vec(&line).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Waits until `seen` counted `progress` observations, or `running` ended.
+async fn caught_up(seen: &std::sync::Mutex<Streamed>, progress: usize, running: &Running) {
+    let by = Instant::now() + Duration::from_secs(10);
+    while seen.lock().unwrap().progress < progress
+        && !running.task.is_finished()
+        && Instant::now() < by
+    {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// Bead via-u6h (dogfood D5): a long final answer is streamed as thousands
+/// of small deltas, and the shared server's stdout reaches the connection
+/// task in bursts: one read holds a burst of one thread's deltas beside a
+/// sibling thread's, routed into the lanes before the thread's consumer is
+/// scheduled (the consumer is briefly slower than the producer). Each
+/// burst here is one write of 150 deltas of turn A, a quarter of them
+/// reasoning, and 50 of session B's turn on the same connection, 20 bursts
+/// in all, each written once the last was consumed. Both turns complete
+/// with their whole final text, nothing lost; a 16-message lane overflowed
+/// at the first burst and failed turn A `overflow`.
+#[tokio::test]
+async fn a_long_streaming_turn_survives_delta_bursts() {
+    const BURSTS: usize = 20;
+    const A_PER_BURST: usize = 150;
+    const B_PER_BURST: usize = 50;
+    let rig = Rig::new();
+    let mut vendor = rig.script();
+    let (a, a_observations, _a_cancel) = rig.session();
+    let (_a_task, a_seen) = streamed(a_observations);
+    let a_running = run(&a, 1, a.prepare());
+    vendor.handshake(USER_AGENT, &[model(MODEL)]).await;
+    let resume = read_method(&mut vendor, "thread/resume").await;
+    vendor.emit(&thread_reply(&resume["id"])).await;
+    let start = read_method(&mut vendor, "turn/start").await;
+    vendor
+        .emit(
+            &json!({"id": start["id"], "result": {"turn": {"id": TURN_A, "status": "inProgress"}}}),
+        )
+        .await;
+
+    let (b, b_observations, _b_cancel) = rig.session_as("s_000000000002", THREAD_B);
+    let (_b_task, b_seen) = streamed(b_observations);
+    let prepared = b.prepare();
+    assert!(
+        matches!(prepared, Prepared::Pinned(_)),
+        "B joins A's server"
+    );
+    let b_running = run(&b, 1, prepared);
+    let resume = read_method(&mut vendor, "thread/resume").await;
+    assert_eq!(resume["params"]["threadId"], THREAD_B);
+    vendor.emit(&thread_reply_of(&resume["id"], THREAD_B)).await;
+    let start = read_method(&mut vendor, "turn/start").await;
+    vendor
+        .emit(
+            &json!({"id": start["id"], "result": {"turn": {"id": TURN_B, "status": "inProgress"}}}),
+        )
+        .await;
+
+    for burst in 0..BURSTS {
+        let mut bytes = Vec::new();
+        for n in 0..A_PER_BURST {
+            let method = if n % 4 == 3 {
+                "item/reasoning/summaryTextDelta"
+            } else {
+                "item/agentMessage/delta"
+            };
+            bytes.extend(stream_delta(THREAD, TURN_A, method, n));
+            if n % 3 == 2 {
+                bytes.extend(stream_delta(THREAD_B, TURN_B, "item/agentMessage/delta", n));
+            }
+        }
+        assert!(bytes.len() < 64 * 1024, "one pipe read");
+        vendor.emit_raw(&bytes).await;
+        caught_up(&a_seen, (burst + 1) * A_PER_BURST, &a_running).await;
+        caught_up(&b_seen, (burst + 1) * B_PER_BURST, &b_running).await;
+        if a_running.task.is_finished() || b_running.task.is_finished() {
+            break;
+        }
+    }
+
+    // The siblings' final answers were about 68 KB.
+    let answer = |who: &str| format!("{who}: ").repeat(68 * 1024 / 4);
+    for (thread, turn, who) in [(THREAD, TURN_A, "A"), (THREAD_B, TURN_B, "B")] {
+        vendor
+            .emit(
+                &json!({"method": "item/completed", "params": {"threadId": thread,
+                "turnId": turn, "item": {"type": "agentMessage", "id": format!("msg_{turn}"),
+                    "text": answer(who), "phase": "final_answer"}}}),
+            )
+            .await;
+        vendor
+            .emit(
+                &json!({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": turn, "items": [], "status": "completed"}}}),
+            )
+            .await;
+    }
+    for (running, seen, who) in [(a_running, &a_seen, "A"), (b_running, &b_seen, "B")] {
+        let end = ended(running).await;
+        assert!(end.outcome.is_ok(), "{who}: {:?}", end.outcome);
+        assert_eq!(end.loss, None, "{who}: nothing lost");
+        assert_eq!(
+            end.terminal.map(|terminal| terminal.status),
+            Some(crate::VendorTerminalStatus::Completed),
+            "{who}"
+        );
+        let seen = seen.lock().unwrap();
+        let deltas = BURSTS * if who == "A" { A_PER_BURST } else { B_PER_BURST };
+        assert!(seen.progress >= deltas, "{who}: every delta observed");
+        assert!(seen.text == answer(who), "{who}: the whole final text");
+    }
 }

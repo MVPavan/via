@@ -553,7 +553,8 @@ and cleanup evidence remain deliverable when observations are saturated.
 
 For shared-server routes (Codex threads over stdio, OpenCode sessions over
 SSE), Route partitions its existing 1,024-message/4 MiB message staging into
-per-thread or per-session ingress lanes capped at 16 messages/1 MiB, before
+per-thread or per-session ingress lanes (Codex 256 messages/8 MiB + 80 KiB,
+`vendors/codex.md` §5; OpenCode 16 messages/1 MiB), before
 C2 observations. This adds no extra buffer tier. The first full lane
 immediately quarantines that thread generation and latches the driver's sticky
 `ObservationOverflow` health. The lane generation, the original triggering

@@ -679,8 +679,14 @@ cut to about 1 MiB raw, and its escaped `item/completed` line can pass
 
 One blocked session normalizer must not stop dispatch to other threads or
 the decline/control paths. Partition the existing Route message staging
-into per-thread ingress lanes, each capped at 16 messages/8 MiB + 5 KiB (one
+into per-thread ingress lanes, each capped at 256 messages/8 MiB + 80 KiB (one
 maximal message and its markers) within the 1,024-message/12 MiB connection aggregate; this adds no buffer tier.
+The count is a quarter of the aggregate, so one full lane leaves three
+quarters to Wire's queue and the other threads. It is sized for bursts: a
+long answer streams as thousands of ~200 B deltas, and the connection task
+routes what one stdout read holds (up to 64 KiB, and up to tokio's 128-step
+budget per poll) before the thread's consumer runs. At 16 messages such a
+burst overflowed a healthy turn (via-u6h, dogfood D5).
 These ingress lanes precede the existing C2 observation channel. The shared
 receiver uses nonblocking ingress admission: **the first full ingress-lane
 result immediately quarantines that thread's data lane**, without waiting

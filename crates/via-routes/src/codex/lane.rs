@@ -1,13 +1,14 @@
 //! A thread's ingress lane (x.3.2 X0 items 5, 10, 11, 12.5): the messages
 //! the connection task routed to one registered thread, in decode order,
-//! bounded at 16 messages and [`LANE_BYTES`] inside Wire's 1,024-message
-//! / [`INBOUND`] staging. Each routed message is kept raw with its staging permit until
-//! the driver's normalizer consumes and decodes it, so the lanes count
-//! against the staging; a decline's placeholder keeps the request's own
-//! message, so it is charged one message and its bytes too. A full lane is
-//! not waited on: the connection task never blocks on a driver. The lane
-//! ends `Overflow` (the generation is quarantined) and later messages for
-//! it are counted and dropped.
+//! bounded at [`LANE_MESSAGES`] (256) messages and [`LANE_BYTES`] inside
+//! Wire's 1,024-message / [`INBOUND`] staging. Each routed message is kept
+//! raw with its staging permit until the driver's normalizer consumes and
+//! decodes it, so the lanes count against the staging; a decline's
+//! placeholder keeps the request's own message, so it is charged one
+//! message and its bytes too. A full lane is not waited on: the
+//! connection task never blocks on a driver. The lane ends `Overflow` (the
+//! generation is quarantined) and later messages for it are counted and
+//! dropped.
 
 use std::any::Any;
 use std::collections::VecDeque;
@@ -20,8 +21,14 @@ use via_wire::{ExitReport, InboundBounds, TurnNumber, VendorMessage, WireCleanup
 
 use crate::DecodeWatermark;
 
-/// The most messages a lane holds.
-pub const LANE_MESSAGES: usize = 16;
+/// The most messages a lane holds: a quarter of Wire's 1,024-message
+/// staging, so a lane at its bound leaves three quarters to Wire's queue
+/// and the other lanes (bead via-u6h). It is sized for bursts: a long
+/// answer streams as thousands of ~200 B deltas, and the connection task
+/// routes what one stdout read holds, up to tokio's 128-step budget per
+/// poll, before the thread's consumer runs. At 16 such a burst overflowed
+/// a healthy turn (dogfood D5); 256 is twice that budget.
+pub const LANE_MESSAGES: usize = 256;
 
 /// The largest Codex stdout message VIA admits, LF included (via-5lr.3.5;
 /// codex-server.md item 9.3). Codex cuts a command's output to about
@@ -52,7 +59,7 @@ pub const ENTRY_BYTES: usize = 64;
 /// cfix-1 #1): each of its [`LANE_MESSAGES`] entries at a marker's largest
 /// charge plus a retention's growth, so a maximal early message, retained
 /// with its 64 B and followed by its turn's markers, is never refused for
-/// them. 5 KiB.
+/// them. 80 KiB.
 pub const LANE_OVERHEAD: usize = LANE_MESSAGES * (START_BYTES + ENTRY_BYTES);
 
 /// The most bytes a lane holds: one maximal message and its bookkeeping.
@@ -674,10 +681,10 @@ mod tests {
         }
     }
 
-    /// Sixteen messages fit; the seventeenth ends the lane `Overflow`
-    /// without waiting, after the sixteen, and is dropped and counted.
+    /// [`LANE_MESSAGES`] messages fit; one more ends the lane `Overflow`
+    /// without waiting, after them, and is dropped and counted.
     #[test]
-    fn lane_overflows_past_sixteen_messages() {
+    fn lane_overflows_past_its_messages() {
         let lane = lane();
         for index in 0..LANE_MESSAGES {
             assert!(lane.push(item(&index.to_string()), 10), "{index}");
@@ -740,7 +747,7 @@ mod tests {
 
     /// x.3.2 X3 §2.3 (owner's r10 ruling): a taken item keeps its charge
     /// against the lane's bounds until the charge drops, so retained items,
-    /// queued items and markers share the lane's 16 messages.
+    /// queued items and markers share the lane's [`LANE_MESSAGES`].
     #[test]
     fn a_kept_charge_counts_against_the_lane() {
         let lane = lane();
@@ -753,10 +760,7 @@ mod tests {
             kept.push(charge);
         }
         assert_eq!(lane.charged(), (LANE_MESSAGES, LANE_MESSAGES * 10));
-        assert!(
-            !lane.push(item("seventeenth"), 10),
-            "the kept charges fill it"
-        );
+        assert!(!lane.push(item("one more"), 10), "the kept charges fill it");
         assert_eq!(lane.ended(), Some(LaneEnd::Overflow));
         drop(kept);
         assert_eq!(lane.charged(), (0, 0));
@@ -859,9 +863,9 @@ mod tests {
         assert!(!lane.push_start(turn(4), DecodeWatermark::default(), Box::new(())));
     }
 
-    /// x.3.2 X3 §2.3, r7 #8, r8 #8: with 16 data items queued a `Start` is
-    /// refused (no launch) and the lane lives; with 15 it takes the 16th
-    /// slot and its `Reply` overflows the lane.
+    /// x.3.2 X3 §2.3, r7 #8, r8 #8: with a full lane of data items queued
+    /// a `Start` is refused (no launch) and the lane lives; with one slot
+    /// free it takes the last slot and its `Reply` overflows the lane.
     #[test]
     fn markers_count_against_the_lane() {
         let lane = lane();

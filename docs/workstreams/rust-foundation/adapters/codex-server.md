@@ -1156,8 +1156,8 @@ struct Registration { lease: LeaseId, generation: u64, lane: IngressLane }
 **Route side.**
 - Driver close posts `Close { lease }` to the connection task, applied in
   decode order: the cutoff. Items decoded before it are the admitted
-  prefix, already in the registration's lane (≤ 16 messages / 8 MiB,
-  item 9.3).
+  prefix, already in the registration's lane (≤ 256 messages / 8 MiB,
+  item 9.3; 16 before via-u6h).
 - **Route delivery barrier:** the normalizer hands the prefix to the C2
   observation sink, bounded by `close_deadline − 500 ms`. The C2 10 s
   no-drain timer stays in force during close as everywhere (F14); the
@@ -1412,9 +1412,9 @@ failed the shared connection `protocol`, every session on it.
   connection (`via_wire::InboundBounds`, set through `WireSignals`).
 - **What the line must also fit through.** Each per-thread lane holds one
   maximal message and its bookkeeping (`LANE_BYTES` = 8 MiB +
-  `LANE_OVERHEAD`, 16 messages; the 5 KiB is 16 entries at a `Start`
-  marker's 256 B plus a retention's 64 B, so a maximal early message is
-  retained and its turn's markers still fit; review cfix-1 #1); the connection's
+  `LANE_OVERHEAD`, 256 messages since via-u6h, 16 before; the 80 KiB is
+  256 entries at a `Start` marker's 256 B plus a retention's 64 B, so a
+  maximal early message is retained and its turn's markers still fit; review cfix-1 #1); the connection's
   staging keeps runtime §8's 4 MiB for ordinary traffic plus one maximal
   message: **12 MiB** (`codex::INBOUND`). The lanes still count against
   that staging, so the server's memory is bounded by it, not by the sum
