@@ -14,6 +14,7 @@ use via_routes::codex::{
 };
 
 use super::plan::CHECKED;
+use crate::failure_text;
 use crate::observation::{
     Charge, ClassHint, Decline, Denial, DenialKind, Observation, ProgressMarks, SessionCap,
     StopReason, UsageSample, VendorTerminal,
@@ -23,9 +24,6 @@ use crate::{TurnNumber, VendorTerminalStatus, final_text_pieces_owned};
 
 /// The prefix VIA's own `clientInfo.name` puts on `userAgent`.
 const USER_AGENT_PREFIX: &str = "via/";
-
-/// A failure detail's bound, in bytes.
-const DETAIL_MAX: usize = 1024;
 
 /// The only agent-message phase whose text is the turn's answer.
 const FINAL_ANSWER: &str = "final_answer";
@@ -833,7 +831,9 @@ pub(crate) fn vendor_terminal(
         status,
         stop_reason,
         vendor_stop_reason: vendor_stop_reason.to_owned(),
-        vendor_code: info.map(|info| info.kind.clone()),
+        vendor_code: info
+            .and_then(|info| failure_text::token(&info.kind))
+            .map(str::to_owned),
         class_hint: failed.then(|| class_hint(info)),
         detail: error.map(detail),
         structured_output: None,
@@ -875,12 +875,19 @@ fn class_hint(info: Option<&CodexErrorInfo>) -> ClassHint {
     }
 }
 
-/// The error's message, bounded at a character boundary.
+/// The error's detail (C2 §2 failure text, via-8w4): VIA's text with the
+/// status (`codexErrorInfo`'s, else the message body's), the body's
+/// provider `type` and the safe code. The message and additional details
+/// are vendor text and never copied.
 fn detail(error: &TurnError) -> String {
-    let message = &error.message;
-    let mut end = message.len().min(DETAIL_MAX);
-    while !message.is_char_boundary(end) {
-        end -= 1;
-    }
-    message[..end].to_owned()
+    let info = error.codex_error_info.as_ref();
+    let (status, kind) = failure_text::body_facts(&error.message);
+    failure_text::text(
+        "Codex reported a failed turn",
+        &failure_text::ErrorFacts {
+            status: info.and_then(|info| info.http_status).or(status),
+            kind,
+            code: info.and_then(|info| failure_text::token(&info.kind)),
+        },
+    )
 }

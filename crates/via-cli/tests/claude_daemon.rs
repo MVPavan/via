@@ -1022,6 +1022,77 @@ fn ask(text: &str) -> String {
     format!("Reply {text}.")
 }
 
+// ------------------------------------------------------- failure text
+
+/// A key-like fragment a provider's error text can echo (via-8w4).
+const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+
+/// via-8w4 (C2 §2 failure text) through the daemon: a 401 whose
+/// synthetic message, result text, error lines and stderr echo a key
+/// fragment fails `auth`; the fragment reaches neither the envelope, the
+/// session's events nor the daemon log, and stays in the turn's private
+/// `stderr.log`.
+#[test]
+fn claude_vendor_error_text_stays_private_through_daemon() -> TestResult {
+    scenario("claude_vendor_error_text_stays_private", |d, evidence| {
+        let leak = format!("API Error: 401 Incorrect API key provided: {KEY_FRAGMENT}");
+        let id = sid(Launch::New);
+        let synthetic = emit(
+            &json!({"type": "assistant", "message": {"model": "<synthetic>",
+            "id": "00000000-0000-4000-8000-000000000002", "type": "message",
+            "role": "assistant", "content": [{"type": "text", "text": leak}]},
+            "parent_tool_use_id": null, "session_id": id,
+            "error": "authentication_failed", "is_api_error_message": true}),
+        );
+        let failed = emit(
+            &json!({"type": "result", "subtype": "success", "is_error": true,
+            "session_id": id, "stop_reason": "stop_sequence", "terminal_reason": "api_error",
+            "api_error_status": 401, "num_turns": 1, "total_cost_usd": 0,
+            "permission_denials": [], "result": leak, "errors": [leak]}),
+        );
+        d.replay(&[lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("ONE")),
+                init(id),
+                synthetic,
+                failed,
+                await_eof(),
+                json!({"exit": {"code": 1, "stderr": format!("{leak}\n")}}),
+            ],
+        )])?;
+        let daemon = Daemon::start(d, evidence, "final")?;
+        let session = session_of(&d.spawn(evidence, "spawn", &ask("ONE"), &[])?)?;
+        let envelope = d.wait(evidence, &format!("{session}/1"))?;
+        let events = Value::Array(d.events(&session)?).to_string();
+        daemon.shutdown()?;
+        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
+        let log = read(&d.state.join("via.log"));
+        let stderr = envelope["evidence"]["folder"]
+            .as_str()
+            .map(|folder| read(&Path::new(folder).join("stderr.log")))
+            .unwrap_or_default();
+        check(
+            envelope["state"] == "failed"
+                && envelope["failure"]["class"] == "auth"
+                && envelope["failure"]["vendor_code"] == "authentication_failed",
+            || format!("envelope: {envelope}"),
+        )?;
+        for (what, text) in [
+            ("envelope", envelope.to_string()),
+            ("events", events),
+            ("via.log", log),
+        ] {
+            check(!text.contains(KEY_FRAGMENT), || {
+                format!("{what} leaked: {text}")
+            })?;
+        }
+        check(stderr.contains(KEY_FRAGMENT), || {
+            format!("the private stderr.log lacks the vendor text: {stderr:?}")
+        })
+    })
+}
+
 // ---------------------------------------------------------- F10 identity
 
 /// F10 (packet §9 `claude_identity_resume`), the Core half through the

@@ -188,6 +188,7 @@ mod codex;
 mod config;
 mod discovery;
 mod driver;
+mod failure_text;
 mod fake;
 mod harness;
 mod instance;

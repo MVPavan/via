@@ -625,6 +625,17 @@ best-effort (C2 §7 item 9): a slow denial is a failed item, but a fast denial
 emits no item, and code-mode `exec` can act with no item at all, so no item
 history proves complete denial reporting or complete tool tracking.
 
+Failure text (C2 §2, via-8w4): a failed turn's `error.message` and
+`additionalDetails`, and a request's JSON-RPC error `message`, are vendor
+text and are never copied. `vendor_code` is the `codexErrorInfo` code when
+it is a safe token; `detail` is VIA's `Codex reported a failed turn` with
+the status (`httpStatusCode`, else a JSON message body's `status`), the
+body's `error.type` and that code, for example `(status 400, type
+invalid_request_error, code other)`. A refused `thread/start`,
+`thread/resume` or `turn/start` is a vendor rejection whose text is
+`Codex refused the thread request` or `Codex refused the turn/start
+request` with the JSON-RPC code.
+
 The qualification runner disables the owner's MCP servers and plugins and
 records the limit: "shell_snapshot disabled for test isolation; the snapshot
 exec path is not qualified". Its empty-home feature preflight and owner-home

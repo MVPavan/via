@@ -232,7 +232,7 @@ pub struct VendorIdentity {
 | `AnchorRecovery` | `anchor_id`, `generation`, `owner: ProcessOwner` (`Turn { session_id, turn }` or `Server { server_id }`), `cleanup`, `forced`: Host's passive facts for one committed anchor. A server anchor's facts reach a turn only through the turn → server-anchor link (runtime §6), and only as cleanup |
 | `ConnectionPin` | `Generation(u64)` (the fake's persistent profile) or `Server(ServerPin)` (a shared-server holder, keeping the server from idle retirement until the turn becomes a lease or the pin drops) |
 | `ObservationLoss` | the driver's sticky loss record for one thread generation: original triggering turn (once the thread's ingress lane overflowed, the turn the item whose refusal overflowed it was routed under, mapped at routing without a decode, a predecessor's late message included, whichever observer records the loss first; otherwise, for an item naming no turn, a retention overflow before any refusal or another loss source, the lost item's turn where known, else the session's latest turn), generation, first unqueued message sequence (a lower bound: no earlier message of the generation was lost), saturating omitted count (`u64::MAX`: unknown or saturated). Recorded even when no turn of the driver is running. A turn's `TurnEnd.loss` carries it when a loss was noted while that turn ran, and Core adds the `observations_lost` warning to that turn's envelope (C1 §5); a loss noted after every turn ended stays in the driver's record (owner simplification, 2026-10-05) |
-| `VendorTerminal` | `at`, `status: Completed\|Interrupted\|Failed`, `stop_reason: StopReason`, `vendor_stop_reason`, `vendor_code?`, `class_hint: Option<ClassHint>`, `detail?`, `structured_output: Option<RawValue>` (a JSON value) and `structured_output_unparsed: Option<UnparsedOutput>` (`NotJson` when the route's structured output is text that does not parse as JSON, which Core treats as present and invalid with `reason: invalid`; `OverLimit` when a route that assembles it from text exceeds its 4 MiB retention bound, which Core treats as present and invalid with `reason: validation_limit`, C1 §5; the two are never both set, and both absent means no output), `steps?`, `usage?` (turn aggregate), `cost?`, `vendor?` (bounded 16 KiB). A route with native input cancellation reports it as `status: Interrupted`, `stop_reason: Other`, `vendor_stop_reason: "input_cancelled"`, no usage, cleanup `Quiescent` (C1 §7.6) |
+| `VendorTerminal` | `at`, `status: Completed\|Interrupted\|Failed`, `stop_reason: StopReason`, `vendor_stop_reason`, `vendor_code?`, `class_hint: Option<ClassHint>`, `detail?` (`vendor_code` and `detail` follow the failure text rule below), `structured_output: Option<RawValue>` (a JSON value) and `structured_output_unparsed: Option<UnparsedOutput>` (`NotJson` when the route's structured output is text that does not parse as JSON, which Core treats as present and invalid with `reason: invalid`; `OverLimit` when a route that assembles it from text exceeds its 4 MiB retention bound, which Core treats as present and invalid with `reason: validation_limit`, C1 §5; the two are never both set, and both absent means no output), `steps?`, `usage?` (turn aggregate), `cost?`, `vendor?` (bounded 16 KiB). A route with native input cancellation reports it as `status: Interrupted`, `stop_reason: Other`, `vendor_stop_reason: "input_cancelled"`, no usage, cleanup `Quiescent` (C1 §7.6) |
 | `InstanceReport` | `vendor_version: Option<String>`, `version_status: Tested\|Untested` |
 | `ClassHint` | `Auth`, `RateLimit`, `ContextExceeded`, `BudgetExceeded`, `VendorError`, `Protocol`, `ResumeMismatch` |
 | `StopReason` | `EndTurn`, `MaxSteps`, `Budget`, `Refusal`, `Interrupted`, `Error`, `Other` |
@@ -271,14 +271,21 @@ Contract points:
   before model output is a `Failed` terminal with vendor code, class hint and
   `detail`. `submit_failed` is only for a definite rejection before
   acceptance (AD5).
-- **Failure text (Pi; other routes after via-8w4).** The Pi route
-  ([Pi packet](vendors/pi.md) §5.4) copies no raw vendor error text into any
-  failure text it returns (terminal `detail`, `vendor_code`, rejection text,
-  handshake diagnostics): it keeps only parsed status, `type` and `code`
-  fields that match a safe token grammar, in VIA-owned text, and names the
-  vendor's own transcript for raw evidence. Every failure mapping of the
-  Claude, Codex and OpenCode routes stays as their packets specify until the
-  via-8w4 audit applies this rule to them.
+- **Failure text (via-8w4).** A vendor's error text can echo a secret (a
+  provider 401 quoting a masked key fragment, [Pi packet](vendors/pi.md)
+  E53), so no route copies vendor free text into any failure text it
+  returns: terminal `detail` and `vendor_code`, `StartRejected` text,
+  handshake diagnostics. It keeps only the error's status, provider `type`
+  and code, each a token matching `^[A-Za-z0-9_.-]{1,64}$` (Pi's packet
+  §5.4 keeps its lowercase grammar), parsed from a structured field or a
+  bounded JSON body (at most 16 KiB; any other shape gives status only, or
+  nothing, and never fails the turn), inside VIA's own wording, for example
+  `Codex reported a failed turn (status 401, type invalid_request_error,
+  code httpConnectionFailed)`. A code that is no token is dropped. Class
+  hints come from status and code, never text. Raw vendor text stays where
+  vendor output already lives: the turn's private evidence folder
+  (`stderr.log`, `undecoded.bin`, 0700/0600) and the vendor's own
+  transcript; Core, C1 events and the daemon log receive only the above.
 - **Delayed vendor identity.** `open_session` is logical: it performs no
   vendor I/O. Vendor session creation or reopening (Codex
   `thread/start`/`thread/resume`, OpenCode `POST /api/session` or the `GET /api/session/{id}` readback, Claude

@@ -390,6 +390,52 @@ fn oc11_vendor_error_class_hints_never_return_vendor_text() {
     }
 }
 
+/// via-8w4 (C2 §2 failure text): a failed execution whose error `type`
+/// and an interrupted execution whose `reason` are free text echoing a key
+/// fragment reach neither the envelope nor the turn's events; only VIA's
+/// text and a safe code do, and the class still comes from the status.
+#[test]
+fn oc11_vendor_error_tokens_never_return_vendor_text() {
+    const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+    let leak = format!("Incorrect API key provided: {KEY_FRAGMENT}");
+    for (ending, expected, code) in [
+        (
+            event(
+                "session.execution.failed",
+                json!({"error": {"type": leak, "status": 401, "message": leak}}),
+            ),
+            "auth",
+            Value::Null,
+        ),
+        (
+            event("session.execution.interrupted", json!({"reason": leak})),
+            "vendor_error",
+            json!("interrupted"),
+        ),
+    ] {
+        let mut events = begin_events();
+        events.push(ending);
+        let case = Case::new(&json!({}));
+        let cwd = case.cwd("a");
+        case.fixture(&with_route(server(&cwd, None), prompt_route(events)));
+        let (envelope, records) = run(async {
+            let daemon = case.daemon();
+            let (session, _) = daemon.spawn(&cwd, &json!({})).await;
+            let envelope = daemon.wait_result(&session, 1).await;
+            let records = daemon.events(&session, 1).await;
+            daemon.stop().await;
+            (envelope, records)
+        });
+        run(case.all_gone());
+        let envelope = envelope.unwrap();
+        assert_eq!(class(&envelope), expected, "{envelope}");
+        assert_eq!(envelope["failure"]["vendor_code"], code, "{envelope}");
+        for text in [envelope.to_string(), records.to_string()] {
+            assert!(!text.contains(KEY_FRAGMENT), "{text}");
+        }
+    }
+}
+
 /// Setup observations precede this turn's admission window (`OpenCode` §7.2).
 #[test]
 fn oc11_session_creation_events_do_not_taint_the_first_turn_usage() {

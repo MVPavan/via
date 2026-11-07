@@ -368,6 +368,48 @@ fn oc04_a_missing_session_is_resume_mismatch() {
     run(case.all_gone());
 }
 
+/// via-8w4 (C2 §2 failure text, §8 setup): a reopen readback refused with
+/// another status whose `_tag` is free text echoing a key fragment is a
+/// vendor rejection naming the status, never the tag.
+#[test]
+fn oc04_a_free_text_error_tag_never_returns() {
+    const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+    let case = Case::new(&json!({}));
+    let cwd = case.cwd("a");
+    case.fixture(&server(&cwd, None));
+    let session = run(async {
+        let daemon = case.daemon();
+        let (session, _) = daemon.spawn(&cwd, &json!({})).await;
+        setup_succeeded(&daemon.wait(&session, 1).await);
+        daemon.stop().await;
+        session
+    });
+    run(case.all_gone());
+    case.fixture(&with_route(
+        server(&cwd, None),
+        route(
+            "GET",
+            &format!("/api/session/{SES}"),
+            json!([{"status": 500,
+                "json": {"_tag": format!("Incorrect API key provided: {KEY_FRAGMENT}")}}]),
+        ),
+    ));
+    run(async {
+        let daemon = case.daemon();
+        daemon.try_resume(&session, &json!({})).await.unwrap();
+        let envelope = daemon.wait(&session, 2).await;
+        let records = daemon.events(&session, 2).await;
+        assert_eq!(envelope["state"], "failed", "{envelope}");
+        assert_eq!(class(&envelope), "submit_failed", "{envelope}");
+        assert_eq!(envelope["failure"]["vendor_code"], "http_500", "{envelope}");
+        for text in [envelope.to_string(), records.to_string()] {
+            assert!(!text.contains(KEY_FRAGMENT), "{text}");
+        }
+        daemon.stop().await;
+    });
+    run(case.all_gone());
+}
+
 /// OC04 (§5 readback rules): a creation whose permission readback differs
 /// from what VIA just sent (skills off, read back without the skill rule)
 /// is `handshake_refused` for that turn, cached under the session refusal

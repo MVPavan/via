@@ -33,6 +33,7 @@ use via_routes::claude::{
 
 use super::launch::TOOLS;
 use super::plan::CHECKED;
+use crate::failure_text;
 use crate::instance::Incompatibility;
 use crate::observation::{Acceptance, Identity};
 use crate::plan::VersionStatus;
@@ -58,9 +59,6 @@ const TARGET_MAX: usize = 1024;
 
 /// The longest `vendor.request_declined` summary (C1's entry cut).
 const SUMMARY_MAX: usize = 256;
-
-/// The longest failure detail (C1 `failure.message`).
-const DETAIL_MAX: usize = 2048;
 
 /// C2 `VendorTerminal.vendor`'s bound.
 const VENDOR_MAX: usize = 16 * 1024;
@@ -604,14 +602,11 @@ impl Normalizer {
         if self.launch.resume && result.errors.contains(&missing) {
             return StartRejected::SessionGone;
         }
+        let code =
+            failure_text::token(result.terminal_reason.as_deref().unwrap_or(&result.subtype));
         StartRejected::VendorError(
-            Some(VendorCode::from(
-                result
-                    .terminal_reason
-                    .clone()
-                    .unwrap_or_else(|| result.subtype.clone()),
-            )),
-            detail(result),
+            code.map(|code| VendorCode::from(code.to_owned())),
+            detail("Claude rejected the turn before accepting it", result, code),
         )
     }
 
@@ -632,6 +627,7 @@ impl Normalizer {
             .clone()
             .or_else(|| result.terminal_reason.clone())
             .unwrap_or_else(|| result.subtype.clone());
+        let code = failure_text::token(&code).map(str::to_owned);
         let (status, stop_reason, class_hint, vendor_code) = if !result.is_error {
             let stop = match result.stop_reason.as_deref() {
                 Some("end_turn") => StopReason::EndTurn,
@@ -658,7 +654,7 @@ impl Normalizer {
                 VendorTerminalStatus::Failed,
                 StopReason::Error,
                 Some(ClassHint::Auth),
-                Some(code),
+                code,
             )
         } else if self.synthetic_error.as_deref() == Some("rate_limit")
             || result.api_error_status == Some(429)
@@ -668,14 +664,14 @@ impl Normalizer {
                 VendorTerminalStatus::Failed,
                 StopReason::Error,
                 Some(ClassHint::RateLimit),
-                Some(code),
+                code,
             )
         } else if result.subtype == "error_max_turns" && reason == Some("max_turns") {
             (
                 VendorTerminalStatus::Failed,
                 StopReason::MaxSteps,
                 Some(ClassHint::BudgetExceeded),
-                Some(result.subtype.clone()),
+                failure_text::token(&result.subtype).map(str::to_owned),
             )
         } else if result.stop_reason.as_deref() == Some("refusal") {
             // An explicit model refusal (live probe sC): still a failure,
@@ -684,14 +680,14 @@ impl Normalizer {
                 VendorTerminalStatus::Failed,
                 StopReason::Refusal,
                 Some(ClassHint::VendorError),
-                Some(code),
+                code,
             )
         } else {
             (
                 VendorTerminalStatus::Failed,
                 StopReason::Error,
                 Some(ClassHint::VendorError),
-                Some(code),
+                code,
             )
         };
         let terminal = VendorTerminal {
@@ -699,9 +695,15 @@ impl Normalizer {
             status,
             stop_reason,
             vendor_stop_reason: result.stop_reason.clone().unwrap_or_default(),
+            detail: result.is_error.then(|| {
+                detail(
+                    "Claude reported a failed turn",
+                    result,
+                    vendor_code.as_deref(),
+                )
+            }),
             vendor_code,
             class_hint,
-            detail: result.is_error.then(|| detail(result)),
             structured_output: result.structured_output.clone(),
             structured_output_unparsed: None,
             steps: result.num_turns,
@@ -934,13 +936,20 @@ fn cut(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
-/// A failure's bounded detail: the result text, else the error lines.
-fn detail(result: &ResultMessage) -> String {
-    let text = match result.result.as_deref() {
-        Some(text) if !text.is_empty() => text.to_owned(),
-        _ => result.errors.join("; "),
-    };
-    cut(&text, DETAIL_MAX)
+/// A failure's detail (C2 §2 failure text, via-8w4): VIA's `lead` with
+/// the result's API status and the safe `code`; the result text and error
+/// lines are vendor text and never copied.
+fn detail(lead: &str, result: &ResultMessage, code: Option<&str>) -> String {
+    failure_text::text(
+        lead,
+        &failure_text::ErrorFacts {
+            status: result
+                .api_error_status
+                .and_then(|status| u16::try_from(status).ok()),
+            kind: None,
+            code,
+        },
+    )
 }
 
 /// Packet §5 usage: all input processed (uncached, cache writes and cache
