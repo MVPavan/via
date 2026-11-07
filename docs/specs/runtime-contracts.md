@@ -971,8 +971,10 @@ record which kind of proof it was: its basis is derived from the row's boot ID
 against the current one (the same boot: a group query; another: the boot
 change). It proves only that the processes are gone, never anything of the
 vendor-side work, which may have had effects; a recovered turn stays
-`unknown`. The same boot in another PID namespace, a failed read, an empty or
-malformed boot ID on either side and an incomplete identity stay `Uncertain`.
+`unknown`. No earlier-boot proof comes from the same boot in another PID
+namespace, a failed read, an empty or malformed boot ID on either side, or an
+incomplete identity: those stay `Uncertain` unless a group query proves the
+group absent.
 
 The rule assumes that VIA's state directory belongs to one host and one
 boot-ID domain. Sharing or copying a state directory that still has unresolved
