@@ -170,10 +170,11 @@ fn protocol_detail(end: &TurnEnd) -> &'static str {
     detail
 }
 
-/// via-gaz r3 #10 (X0 item 5): a malformed steer reply's evidence, as the
-/// turn's failure reports it: the note names the reply's correlation and
-/// the turn's `undecoded.bin`, which holds the reply as decoded.
-fn kept_malformed_reply(end: &TurnEnd, line: &Value) {
+/// via-gaz r3 #10, r4 #10 (X0 item 5): a malformed steer reply's
+/// evidence, as the turn's failure reports it: the note names the reply's
+/// correlation and the turn's `undecoded.bin`, which holds the first
+/// 64 KiB of the line `received`, exactly.
+fn kept_malformed_reply(end: &TurnEnd, line: &Value, received: &[u8]) {
     let Err(AdapterError::Route(failure)) = &end.outcome else {
         panic!("not the generation's failure: {:?}", end.outcome);
     };
@@ -181,7 +182,7 @@ fn kept_malformed_reply(end: &TurnEnd, line: &Value) {
         .undecoded
         .as_deref()
         .unwrap_or_else(|| panic!("the reply's evidence is noted: {failure:?}"));
-    let expected = format!("{{\"id\":{},\"result\":{{\"turnId\":7}}}}", line["id"]);
+    let expected = &received[..received.len().min(UNDECODED_BYTES)];
     let prefix = format!(
         "the turn/steer reply to request {}; first {} in ",
         line["id"],
@@ -191,8 +192,23 @@ fn kept_malformed_reply(end: &TurnEnd, line: &Value) {
         .strip_prefix(&prefix)
         .unwrap_or_else(|| panic!("{note}"));
     assert!(path.ends_with("undecoded.bin"), "{note}");
-    assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+    assert_eq!(std::fs::read(path).unwrap(), expected);
 }
+
+/// A malformed steer success reply to request line `line` (its result's
+/// `turnId` no string), as the vendor might write it: its members
+/// reordered and spaced, and `padding` bytes of an extra member.
+fn malformed_reply(line: &Value, padding: usize) -> Vec<u8> {
+    format!(
+        "{{ \"result\" : {{\"turnId\":7,\"pad\":\"{}\"}}, \"id\" : {} }}\n",
+        "x".repeat(padding),
+        line["id"]
+    )
+    .into_bytes()
+}
+
+/// What of a malformed message is kept (X0 item 5).
+const UNDECODED_BYTES: usize = 64 * 1024;
 
 /// The detail of a reply naming another turn.
 const CONTRADICTED: &str = "the turn/steer reply names another turn";
@@ -418,21 +434,21 @@ async fn steer_reply_naming_another_turn_fails_the_generation() {
 /// via-gaz r2 #10 (C2 §1 rule 6): a success reply that is no `{turnId}`
 /// is a malformed known message: the generation fails `protocol` with a
 /// bounded detail, the steer is `NotDelivered` (uncertain), and its later
-/// record delivers nothing.
+/// record delivers nothing. Its evidence is the line as received (r4
+/// #10), reordered and spaced.
 #[tokio::test]
 async fn steer_malformed_reply_fails_the_generation() {
     let rig = Rig::new();
     let mut turn = steering(&rig, Duration::from_secs(600)).await;
     let steered = steer(&turn.driver, 1, None);
     let (line, client) = steer_written(&mut turn.vendor).await;
-    turn.vendor
-        .emit(&json!({"id": line["id"], "result": {"turnId": 7}}))
-        .await;
+    let received = malformed_reply(&line, 0);
+    turn.vendor.emit_raw(&received).await;
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     turn.vendor.emit(&user_message(&client)).await;
     let end = ended(turn.running).await;
     assert_eq!(protocol_detail(&end), MALFORMED);
-    kept_malformed_reply(&end, &line);
+    kept_malformed_reply(&end, &line, &received);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
@@ -564,7 +580,8 @@ async fn steer_recorded_then_a_reply_naming_another_turn_is_not_delivered() {
 /// via-gaz r1 #2, r2 #10: the vendor records the input, then its reply is
 /// no `{turnId}`: nothing proves it queued, so `NotDelivered`, no
 /// `steer.delivered`; the malformed reply fails the generation
-/// `protocol`.
+/// `protocol`. Its evidence is the first 64 KiB of the line as received
+/// (r4 #10), the line over them.
 #[tokio::test]
 async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
     let rig = Rig::new();
@@ -572,13 +589,12 @@ async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
     let steered = steer(&turn.driver, 1, None);
     let (line, client) = steer_written(&mut turn.vendor).await;
     turn.vendor.emit(&user_message(&client)).await;
-    turn.vendor
-        .emit(&json!({"id": line["id"], "result": {"turnId": 7}}))
-        .await;
+    let received = malformed_reply(&line, UNDECODED_BYTES);
+    turn.vendor.emit_raw(&received).await;
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     let end = ended(turn.running).await;
     assert_eq!(protocol_detail(&end), MALFORMED);
-    kept_malformed_reply(&end, &line);
+    kept_malformed_reply(&end, &line, &received);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 

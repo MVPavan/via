@@ -27,8 +27,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio::time::Instant;
 use via_wire::{
     Admitted, CloseMode, CloseRequest, CommitOutcome, Deadline, OutboundMessage, SendOutcome,
-    ServerId, SessionId, TurnNumber, VendorMessage, WireCleanup, WireCloseReport, WireError,
-    WireFailure, WireMessages, WireSender, WriteBounds, WriteState, WriteTicket,
+    ServerId, SessionId, TurnNumber, UNDECODED_BYTES, VendorMessage, WireCleanup, WireCloseReport,
+    WireError, WireFailure, WireMessages, WireSender, WriteBounds, WriteState, WriteTicket,
 };
 
 use super::feeder::{Answer, Done, Feeder, Item, PumpEnd, Queue, StartMarker, WriteCancel};
@@ -111,6 +111,10 @@ pub enum RequestError {
 pub enum Purpose<'a> {
     /// Nothing beyond its waiter.
     Plain,
+    /// A `turn/steer`: its reply carries the first [`UNDECODED_BYTES`] of
+    /// its line as received, the evidence of a reply the steer cannot
+    /// decode (X0 item 5; via-gaz r4 #10).
+    Steers,
     /// A `thread/start` or `thread/resume`: its reply registers `lane`
     /// under the returned thread, but only while its waiter still waits
     /// (item 9.1); otherwise the thread is kept as closed. A resume
@@ -197,6 +201,8 @@ impl Handed {
 /// How a record's reply is paired.
 enum Pairing {
     Plain,
+    /// A `turn/steer`'s: its reply carries its received prefix.
+    Steers,
     Opens {
         lane: u64,
         /// A resume's thread, fenced while the record lives (x.3.2 X4 D3).
@@ -237,7 +243,10 @@ impl Pairing {
                 ..
             }
             | Self::Unsubscribes { thread } => Some(thread),
-            Self::Plain | Self::Opens { reserved: None, .. } | Self::Starts { .. } => None,
+            Self::Plain
+            | Self::Steers
+            | Self::Opens { reserved: None, .. }
+            | Self::Starts { .. } => None,
         }
     }
 }
@@ -715,7 +724,10 @@ impl Connection {
         // (and takes the lock) only after it is released.
         let mut reservation = match &mut purpose {
             Purpose::Opens { reservation, .. } => reservation.take(),
-            Purpose::Plain | Purpose::Unsubscribes { .. } | Purpose::Starts { .. } => None,
+            Purpose::Plain
+            | Purpose::Steers
+            | Purpose::Unsubscribes { .. }
+            | Purpose::Starts { .. } => None,
         };
         let (id, message, reply, start) = {
             let mut state = self.state();
@@ -730,6 +742,7 @@ impl Connection {
             let message = encode(id).map_err(RequestError::Encode)?;
             let (pairing, start) = match purpose {
                 Purpose::Plain => (Pairing::Plain, None),
+                Purpose::Steers => (Pairing::Steers, None),
                 Purpose::Opens { lane, .. } => (
                     Pairing::Opens {
                         lane: lane.id,
@@ -765,7 +778,7 @@ impl Connection {
                     reserved: Some(thread),
                     ..
                 } => thread.len(),
-                Pairing::Plain | Pairing::Opens { reserved: None, .. } => 0,
+                Pairing::Plain | Pairing::Steers | Pairing::Opens { reserved: None, .. } => 0,
             };
             // x.3.2 X4 D3: a resume's record takes over its reservation's
             // entry and charge under this lock, so the thread stays fenced
@@ -1026,7 +1039,10 @@ impl Connection {
                 Pairing::Starts { lane, turn, .. } => {
                     state.threads.lane(lane).map(|(lane, _)| (lane, turn))
                 }
-                Pairing::Plain | Pairing::Opens { .. } | Pairing::Unsubscribes { .. } => None,
+                Pairing::Plain
+                | Pairing::Steers
+                | Pairing::Opens { .. }
+                | Pairing::Unsubscribes { .. } => None,
             };
             (unwritten, fenced)
         };
@@ -1060,9 +1076,15 @@ impl Connection {
     /// turn's `Reply` marker, read at `at`, into its lane (x.3.2 X3 §2.1):
     /// an error reply tells its waiter whether the lane took an item
     /// naming an unmapped turn while the start was open (the refusal
-    /// check).
-    fn pair(&self, id: i64, mut response: Response, at: Instant) -> Result<(), ConnectionFailure> {
-        let (waiter, interrupt, marker, fenced) = {
+    /// check). A `turn/steer` reply carries the first 64 KiB of its
+    /// `line` as received.
+    fn pair(
+        &self,
+        (id, line): (i64, &[u8]),
+        mut response: Response,
+        at: Instant,
+    ) -> Result<(), ConnectionFailure> {
+        let (waiter, interrupt, marker, fenced, steers) = {
             let mut state = self.state();
             let state = &mut *state;
             let Some(record) = state.requests.remove(&id) else {
@@ -1074,6 +1096,7 @@ impl Connection {
                 .waiter
                 .as_ref()
                 .is_some_and(|waiter| !waiter.is_closed());
+            let steers = matches!(record.pairing, Pairing::Steers);
             let mut interrupt = None;
             let mut marker = None;
             match (record.pairing, &response.outcome) {
@@ -1126,10 +1149,21 @@ impl Connection {
                         .lane(lane)
                         .map(|(lane, signal)| (lane, signal, turn, accepted));
                 }
-                (Pairing::Plain | Pairing::Opens { .. } | Pairing::Unsubscribes { .. }, _) => {}
+                (
+                    Pairing::Plain
+                    | Pairing::Steers
+                    | Pairing::Opens { .. }
+                    | Pairing::Unsubscribes { .. },
+                    _,
+                ) => {}
             }
-            (record.waiter, interrupt, marker, fenced)
+            (record.waiter, interrupt, marker, fenced, steers)
         };
+        // A `turn/steer` reply carries its received prefix, copied with
+        // the lock released.
+        if steers {
+            response.received = Some(line[..line.len().min(UNDECODED_BYTES)].into());
+        }
         // x.3.2 X4 D3: the vendor answered; a registration the reply made
         // fences the thread from here on.
         if fenced {
@@ -1230,7 +1264,9 @@ impl Connection {
         match peek(message.bytes()) {
             Ok(Routing::Response(id)) => {
                 let paired = match decode(message.bytes()) {
-                    Ok(Incoming::Response(response)) => self.pair(id, response, at),
+                    Ok(Incoming::Response(response)) => {
+                        self.pair((id, message.bytes()), response, at)
+                    }
                     Ok(Incoming::Request(_) | Incoming::Notification(_)) | Err(_) => {
                         Err(ConnectionFailure::Protocol)
                     }

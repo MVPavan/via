@@ -21,7 +21,6 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
-use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc, oneshot};
 use via_routes::codex::{
     Connection, RequestId, Response, SteerAck, SteerFlight, TurnSteerResult, TurnWrites,
@@ -415,7 +414,7 @@ impl Steering {
                     } else {
                         Failed {
                             detail: STEER_MALFORMED,
-                            evidence: Some(malformed(&response.id, &raw)),
+                            evidence: Some(malformed(&response.id, response.received)),
                         }
                     })
                 }
@@ -480,12 +479,12 @@ impl Steering {
     }
 }
 
-/// A malformed `turn/steer` success reply's evidence: the reply as
-/// decoded, its request ID and its result, and what it is, naming that
-/// correlation.
-fn malformed(id: &RequestId, raw: &RawValue) -> (Vec<u8>, String) {
+/// A malformed `turn/steer` success reply's evidence: its first 64 KiB
+/// as received, which the pairing kept, and what it is, naming its
+/// request (via-gaz r4 #10).
+fn malformed(id: &RequestId, received: Option<Box<[u8]>>) -> (Vec<u8>, String) {
     let id = serde_json::to_string(id).unwrap_or_default();
-    let bytes = format!("{{\"id\":{id},\"result\":{}}}", raw.get()).into_bytes();
+    let bytes = received.map(Vec::from).unwrap_or_default();
     (bytes, format!("the turn/steer reply to request {id}"))
 }
 

@@ -58,6 +58,10 @@ pub struct Response {
     /// whose lane took an item naming an unmapped turn while the start was
     /// open (`Refused { contradicted }`); set by the pairing.
     pub contradicted: bool,
+    /// A `turn/steer` reply's first 64 KiB as received, the evidence of a
+    /// result the steer cannot decode (X0 item 5; via-gaz r4 #10); set by
+    /// the pairing.
+    pub received: Option<Box<[u8]>>,
 }
 
 /// A JSON-RPC error reply.
@@ -848,6 +852,7 @@ pub fn decode(line: &[u8]) -> Result<Incoming, DecodeError> {
             id,
             outcome: Ok(result),
             contradicted: false,
+            received: None,
         })),
         Envelope {
             id: Some(id),
@@ -859,6 +864,7 @@ pub fn decode(line: &[u8]) -> Result<Incoming, DecodeError> {
             id,
             outcome: Err(error),
             contradicted: false,
+            received: None,
         })),
         Envelope {
             id: Some(id),

@@ -616,18 +616,45 @@ pub(crate) struct Registration {
 
 /// A malformed message's evidence note (x.3.2 X3 fix r1 #4), kept by the
 /// consumer (an undecoded message) or by the driver (a malformed reply to
-/// its turn's own request, via-gaz r3 #10).
+/// its turn's own request, via-gaz r3 #10), whichever holds its [`Claim`].
 enum Note {
     Absent,
-    Keeping(Keeper),
+    Keeping,
     Kept(Option<String>),
 }
 
-/// Who keeps a malformed message's evidence: only it settles the note.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Keeper {
-    Consumer,
-    Driver,
+/// The one right to keep the evidence of the malformed message that
+/// failed the generation, and to note where (X0 item 5: the first message
+/// only; via-gaz r4 (c)): only its holder keeps the bytes, takes the
+/// folder's note and publishes it; a message whose claim was refused keeps
+/// nothing. Dropped unsettled, its holder gone, the note is empty.
+#[must_use]
+pub(crate) struct Claim<'a>(&'a Registration);
+
+impl Claim<'_> {
+    /// Keeps `bytes` in `folder` as `what` (the first 64 KiB) and notes
+    /// where.
+    pub(crate) async fn keep_in(self, folder: &TurnFolder, bytes: &[u8], what: &str) {
+        folder.keep_undecoded(bytes, what).await;
+        self.noted(folder.take_undecoded());
+    }
+
+    /// Publishes `note`.
+    fn noted(self, note: Option<String>) {
+        self.0.undecoded.send_replace(Note::Kept(note));
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.undecoded.send_if_modified(|current| {
+            let keeping = matches!(current, Note::Keeping);
+            if keeping {
+                *current = Note::Kept(None);
+            }
+            keeping
+        });
+    }
 }
 
 impl Registration {
@@ -701,42 +728,21 @@ impl Registration {
         })
     }
 
-    /// Notes that `keeper` keeps the malformed message's evidence, from
-    /// `Absent` only: the first message's stays.
-    fn keeping_by(&self, keeper: Keeper) {
-        self.undecoded.send_if_modified(|current| {
-            let next = matches!(current, Note::Absent);
-            if next {
-                *current = Note::Keeping(keeper);
+    /// Claims the malformed message's evidence note, taken before the
+    /// failure it causes so the turn's end waits for the note: from
+    /// `Absent` only, the first message's; `None` once another's was
+    /// claimed.
+    pub(crate) fn claim(&self) -> Option<Claim<'_>> {
+        let claimed = self.undecoded.send_if_modified(|current| {
+            let absent = matches!(current, Note::Absent);
+            if absent {
+                *current = Note::Keeping;
             }
-            next
+            absent
         });
-    }
-
-    /// Notes where `keeper` kept it, if it is the one keeping: a consumer
-    /// that returns never settles the driver's note.
-    fn kept_by(&self, keeper: Keeper, note: Option<String>) {
-        self.undecoded.send_if_modified(|current| {
-            let next = matches!(current, Note::Keeping(by) if *by == keeper);
-            if next {
-                *current = Note::Kept(note);
-            }
-            next
-        });
-    }
-
-    /// The driver read a malformed reply to its turn's own request
-    /// (via-gaz r3 #10): its evidence is being kept, before the failure
-    /// it causes, so the turn's end waits for its note.
-    pub(crate) fn keeping(&self) {
-        self.keeping_by(Keeper::Driver);
-    }
-
-    /// Keeps that reply's `bytes` in its turn's `folder`, as `what`, and
-    /// notes where (X0 item 5: the first 64 KiB, the first message only).
-    pub(crate) async fn keep_reply(&self, folder: &TurnFolder, bytes: &[u8], what: &str) {
-        folder.keep_undecoded(bytes, what).await;
-        self.kept_by(Keeper::Driver, folder.take_undecoded());
+        // Built only when claimed (never eagerly): a refused token's drop
+        // would settle the holder's note.
+        if claimed { Some(Claim(self)) } else { None }
     }
 
     /// The evidence note of the malformed message that failed the
@@ -744,7 +750,7 @@ impl Registration {
     pub(crate) async fn undecoded(&self) -> Option<String> {
         let mut note = self.undecoded.subscribe();
         match note
-            .wait_for(|note| !matches!(note, Note::Keeping(_)))
+            .wait_for(|note| !matches!(note, Note::Keeping))
             .await
             .as_deref()
         {
@@ -886,7 +892,6 @@ impl Drop for Returned {
     fn drop(&mut self) {
         // Returning is no evidence the prefix was taken (x.3.2 X3 r7 #5).
         self.0.drained(Drained::ConsumerCancelled);
-        self.0.kept_by(Keeper::Consumer, None);
     }
 }
 
@@ -1863,10 +1868,15 @@ impl Normalizing {
     /// X0 item 5 steps 5 and 6, x.3.2 X3 §4.1: the generation fails
     /// `protocol` first, before any await; then the evidence goes to the
     /// turn the message names, else to the server folder, and its note to
-    /// the registration for the failure's report (fix r1 #4).
+    /// the registration for the failure's report (fix r1 #4), if this
+    /// message claimed it (via-gaz r4 (c)).
     async fn malformed(&mut self, owner: Owner, bytes: &[u8]) {
-        self.registration.keeping_by(Keeper::Consumer);
+        let registration = Arc::clone(&self.registration);
+        let claim = registration.claim();
         self.protocol(UNDECODED);
+        let Some(claim) = claim else {
+            return;
+        };
         let named = match owner {
             Owner::This => self
                 .held
@@ -1883,24 +1893,22 @@ impl Normalizing {
                 .unwrap_or_else(PoisonError::into_inner);
             folders.get(&turn).map(|folder| (Arc::clone(folder), what))
         });
-        let undecoded = match (owner, folder) {
+        match (owner, folder) {
             (Owner::This | Owner::Earlier(_), Some((folder, what))) => {
-                folder.keep_undecoded(bytes, what).await;
-                folder.take_undecoded()
+                claim.keep_in(&folder, bytes, what).await;
             }
-            (Owner::This | Owner::Earlier(_), None) => None,
+            (Owner::This | Owner::Earlier(_), None) => claim.noted(None),
             (Owner::Unknown | Owner::Thread, _) => {
                 self.evidence
                     .server
                     .keep(bytes, "the shared connection's message")
                     .await;
-                Some(format!(
+                claim.noted(Some(format!(
                     "{} bytes kept as the shared connection's evidence",
                     bytes.len()
-                ))
+                )));
             }
-        };
-        self.registration.kept_by(Keeper::Consumer, undecoded);
+        }
     }
 
     /// A decoded notification: the running turn's, or thread-level, is

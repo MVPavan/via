@@ -4546,7 +4546,9 @@ fn codex_keyed_steer_recorded_then_contradicted_replays_its_failure() {
 /// generation `protocol` (its cleanup interrupt goes out); the keyed steer
 /// is the uncertain `steer_failed`, no `steer.delivered` exists, and the
 /// key's repeat after settlement replays the failure with no second
-/// `turn/steer`.
+/// `turn/steer`. The reply's evidence is its line as received (r4 #10):
+/// read after the item, a line over 64 KiB; before it, a reordered and
+/// spaced one.
 fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
     const NAME: &str = "c2_steer";
     let Some(root) = child(name, &no_fake(), &[]) else {
@@ -4557,15 +4559,19 @@ fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
         json!({"emit": {"line": "{\"id\":${interrupt},\"result\":{}}"}}),
         json!({"await_eof": {}}),
     ];
-    let reply = "{\"id\":${steer},\"result\":{\"turnId\":7}}";
-    let case = codex_case(&root, NAME, c2_two_facts(recorded_first, reply, then));
+    let padding = if recorded_first { 64 * 1024 } else { 0 };
+    let reply = format!(
+        "{{ \"result\" : {{\"turnId\":7,\"pad\":\"{}\"}}, \"id\" : ${{steer}} }}",
+        "x".repeat(padding)
+    );
+    let case = codex_case(&root, NAME, c2_two_facts(recorded_first, &reply, then));
     run(async {
         let keyed = KeyedCase::open(&root, &case).await;
         let first = uncertain(keyed.steer().await);
         let envelope = keyed.daemon.wait(&keyed.session, 1).await;
         assert_eq!(envelope["state"], "failed", "{envelope}");
         assert_eq!(class(&envelope), "protocol", "{envelope}");
-        kept_steer_reply(&envelope);
+        kept_steer_reply(&envelope, &reply);
         let repeat = uncertain(keyed.steer().await);
         assert_eq!(repeat.message, first.message);
         assert!(
@@ -4580,10 +4586,11 @@ fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
     });
 }
 
-/// via-gaz r3 #10 (X0 item 5, C2 §7 item 7): the failure names the
-/// malformed reply's correlation and where its bytes went, the turn's
-/// `undecoded.bin`, which holds the reply as decoded with its request ID.
-fn kept_steer_reply(envelope: &Value) {
+/// via-gaz r3 #10, r4 #10 (X0 item 5, C2 §7 item 7): the failure names
+/// the malformed reply's correlation and where its bytes went, the turn's
+/// `undecoded.bin`, which holds the first 64 KiB of the line `reply` as
+/// written, its request ID in place and its LF included.
+fn kept_steer_reply(envelope: &Value, reply: &str) {
     let message = envelope["failure"]["message"].as_str().unwrap();
     assert!(
         message.contains("; the turn/steer reply to request "),
@@ -4593,7 +4600,8 @@ fn kept_steer_reply(envelope: &Value) {
         .split_once("; the turn/steer reply to request ")
         .unwrap();
     let (id, rest) = note.split_once("; first ").unwrap();
-    let expected = format!("{{\"id\":{id},\"result\":{{\"turnId\":7}}}}");
+    let line = format!("{}\n", reply.replace("${steer}", id));
+    let expected = &line.as_bytes()[..line.len().min(64 * 1024)];
     let folder = PathBuf::from(envelope["evidence"]["folder"].as_str().unwrap());
     let path = folder.join("undecoded.bin");
     assert_eq!(
@@ -4601,7 +4609,7 @@ fn kept_steer_reply(envelope: &Value) {
         format!("{} in {}", expected.len(), path.display()),
         "{message}"
     );
-    assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    assert_eq!(fs::read(&path).unwrap(), expected);
 }
 
 #[test]

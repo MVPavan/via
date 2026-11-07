@@ -2920,15 +2920,14 @@ async fn serve_steer(
                 };
                 let (lane, registration) = start.registered();
                 // X0 item 5, as the consumer keeps an undecoded message:
-                // noted as being kept before the failure, so the turn's
-                // end waits for its note; kept after it, in the turn's
-                // folder, as its own request's reply.
-                if failed.evidence.is_some() {
-                    registration.keeping();
-                }
+                // its note claimed before the failure, so the turn's end
+                // waits for it; kept after it, in the turn's folder, as
+                // its own request's reply, unless another message's
+                // evidence holds the claim (via-gaz r4 (c)).
+                let claim = failed.evidence.as_ref().and_then(|_| registration.claim());
                 registration.fail(&cause, (&facts.driver.health, lane, &loss));
-                if let Some((bytes, what)) = failed.evidence {
-                    registration.keep_reply(start.folder, &bytes, &what).await;
+                if let (Some(claim), Some((bytes, what))) = (claim, failed.evidence) {
+                    claim.keep_in(start.folder, &bytes, &what).await;
                 }
             }
         }

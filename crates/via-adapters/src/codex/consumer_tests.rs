@@ -118,6 +118,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with(Folders::default())
+    }
+
+    /// A fixture whose consumer keeps a turn's evidence in its folder in
+    /// `earlier`.
+    fn with(earlier: Folders) -> Self {
         let (sink, received) = observation_channel();
         let cap = SessionCap::new(&sink);
         let registration = Registration::new(4, cap.clone());
@@ -135,7 +141,7 @@ impl Fixture {
                 sink,
                 Evidence {
                     server: Arc::new(NoEvidence),
-                    earlier: Folders::default(),
+                    earlier,
                 },
             ),
             (cancel.clone(), Arc::clone(&health)),
@@ -1486,6 +1492,68 @@ async fn r1_4_a_malformed_message_is_named_by_the_failure() {
     );
     let end = with_undecoded(reported(CONTRADICTED), &fixture.registration).await;
     assert_eq!(undecoded(end), None);
+}
+
+/// via-gaz r4 (c), X0 item 5: running B's malformed `turn/steer` reply
+/// (the driver's) and malformed notification (the consumer's) race for
+/// the evidence note, and only the claim's holder keeps the bytes, takes
+/// the folder's note and publishes it. With the driver holding the claim,
+/// as it does before its failure, the consumer fails the generation on its
+/// notification and keeps nothing, the note waiting for the driver; with
+/// the consumer's notification kept first, the driver's claim is refused.
+/// Either way the note names the winner's bytes, intact, in B's folder.
+#[tokio::test]
+async fn r4_c_only_the_evidence_claims_holder_keeps_its_note() {
+    let reply = b"{\"result\":{\"turnId\":7},\"id\":9}\n".to_vec();
+    let line = json!({"undecoded": B});
+    let notification = (line.to_string() + "\n").into_bytes();
+    for driver_first in [true, false] {
+        let runtime = via_routes::codex::testing::TestRuntime::new();
+        let session = crate::SessionId::try_from("s_000000000001").unwrap();
+        let folder = runtime.runtime().turn_folder(&session, turn(2)).await;
+        let folder = Arc::new(folder.unwrap());
+        let folders = Folders::default();
+        folders.lock().unwrap().insert(turn(2), Arc::clone(&folder));
+        let fixture = Fixture::with(folders);
+        let _b = fixture.start(2);
+        fixture.reply(2, Some(B));
+        fixture.settle().await;
+        let claim = driver_first.then(|| fixture.registration.claim().unwrap());
+        fixture.push(message(&line, 6, (Some(B), Some(2))));
+        fixture.settle().await;
+        assert_eq!(
+            fixture.registration.failure(),
+            Some(DriverFailure::Route(RouteError::Protocol {
+                turn: turn(2),
+                detail: UNDECODED
+            })),
+            "driver first: {driver_first}"
+        );
+        let (kept, what) = if let Some(claim) = claim {
+            let waiting =
+                tokio::time::timeout(Duration::from_millis(50), fixture.registration.undecoded());
+            assert!(waiting.await.is_err(), "the note waits for the driver");
+            let what = "the turn/steer reply to request 9";
+            claim.keep_in(&folder, &reply, what).await;
+            (&reply, what)
+        } else {
+            assert!(
+                fixture.registration.claim().is_none(),
+                "the driver's is refused"
+            );
+            (&notification, "the turn's message")
+        };
+        let note = fixture.registration.undecoded().await.unwrap();
+        let prefix = format!("{what}; first {} in ", kept.len());
+        let path = note.strip_prefix(&prefix).unwrap();
+        assert!(path.ends_with("undecoded.bin"), "{note}");
+        assert_eq!(
+            &std::fs::read(path).unwrap(),
+            kept,
+            "driver first: {driver_first}"
+        );
+        assert_eq!(folder.take_undecoded(), None, "the winner took its note");
+    }
 }
 
 /// Takes `items` through the consumer in lane-sized batches, draining

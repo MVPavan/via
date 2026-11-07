@@ -121,7 +121,7 @@ impl Connection {
         let requested = self.request(
             |id| turn_steer(id, (thread, turn), &client, &text).map(OutboundMessage::Control),
             bounds,
-            Purpose::Plain,
+            Purpose::Steers,
             Some(writes),
         );
         let Ok(requested) = requested else {
