@@ -4565,6 +4565,7 @@ fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
         let envelope = keyed.daemon.wait(&keyed.session, 1).await;
         assert_eq!(envelope["state"], "failed", "{envelope}");
         assert_eq!(class(&envelope), "protocol", "{envelope}");
+        kept_steer_reply(&envelope);
         let repeat = uncertain(keyed.steer().await);
         assert_eq!(repeat.message, first.message);
         assert!(
@@ -4577,6 +4578,30 @@ fn keyed_steer_malformed_reply(name: &str, recorded_first: bool) {
         keyed.daemon.shutdown().await;
         let _ = keyed.launch;
     });
+}
+
+/// via-gaz r3 #10 (X0 item 5, C2 §7 item 7): the failure names the
+/// malformed reply's correlation and where its bytes went, the turn's
+/// `undecoded.bin`, which holds the reply as decoded with its request ID.
+fn kept_steer_reply(envelope: &Value) {
+    let message = envelope["failure"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("; the turn/steer reply to request "),
+        "no kept reply named: {message}"
+    );
+    let (_, note) = message
+        .split_once("; the turn/steer reply to request ")
+        .unwrap();
+    let (id, rest) = note.split_once("; first ").unwrap();
+    let expected = format!("{{\"id\":{id},\"result\":{{\"turnId\":7}}}}");
+    let folder = PathBuf::from(envelope["evidence"]["folder"].as_str().unwrap());
+    let path = folder.join("undecoded.bin");
+    assert_eq!(
+        rest,
+        format!("{} in {}", expected.len(), path.display()),
+        "{message}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
 }
 
 #[test]

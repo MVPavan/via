@@ -614,11 +614,20 @@ pub(crate) struct Registration {
     undecoded: watch::Sender<Note>,
 }
 
-/// A malformed message's evidence note (x.3.2 X3 fix r1 #4).
+/// A malformed message's evidence note (x.3.2 X3 fix r1 #4), kept by the
+/// consumer (an undecoded message) or by the driver (a malformed reply to
+/// its turn's own request, via-gaz r3 #10).
 enum Note {
     Absent,
-    Keeping,
+    Keeping(Keeper),
     Kept(Option<String>),
+}
+
+/// Who keeps a malformed message's evidence: only it settles the note.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Keeper {
+    Consumer,
+    Driver,
 }
 
 impl Registration {
@@ -692,19 +701,42 @@ impl Registration {
         })
     }
 
-    /// Notes the malformed message's evidence: `Keeping` from `Absent`,
-    /// then `Kept` from `Keeping`; the first message's stays.
-    fn note(&self, note: Note) {
+    /// Notes that `keeper` keeps the malformed message's evidence, from
+    /// `Absent` only: the first message's stays.
+    fn keeping_by(&self, keeper: Keeper) {
         self.undecoded.send_if_modified(|current| {
-            let next = matches!(
-                (&*current, &note),
-                (Note::Absent, Note::Keeping) | (Note::Keeping, Note::Kept(_))
-            );
+            let next = matches!(current, Note::Absent);
             if next {
-                *current = note;
+                *current = Note::Keeping(keeper);
             }
             next
         });
+    }
+
+    /// Notes where `keeper` kept it, if it is the one keeping: a consumer
+    /// that returns never settles the driver's note.
+    fn kept_by(&self, keeper: Keeper, note: Option<String>) {
+        self.undecoded.send_if_modified(|current| {
+            let next = matches!(current, Note::Keeping(by) if *by == keeper);
+            if next {
+                *current = Note::Kept(note);
+            }
+            next
+        });
+    }
+
+    /// The driver read a malformed reply to its turn's own request
+    /// (via-gaz r3 #10): its evidence is being kept, before the failure
+    /// it causes, so the turn's end waits for its note.
+    pub(crate) fn keeping(&self) {
+        self.keeping_by(Keeper::Driver);
+    }
+
+    /// Keeps that reply's `bytes` in its turn's `folder`, as `what`, and
+    /// notes where (X0 item 5: the first 64 KiB, the first message only).
+    pub(crate) async fn keep_reply(&self, folder: &TurnFolder, bytes: &[u8], what: &str) {
+        folder.keep_undecoded(bytes, what).await;
+        self.kept_by(Keeper::Driver, folder.take_undecoded());
     }
 
     /// The evidence note of the malformed message that failed the
@@ -712,7 +744,7 @@ impl Registration {
     pub(crate) async fn undecoded(&self) -> Option<String> {
         let mut note = self.undecoded.subscribe();
         match note
-            .wait_for(|note| !matches!(note, Note::Keeping))
+            .wait_for(|note| !matches!(note, Note::Keeping(_)))
             .await
             .as_deref()
         {
@@ -854,7 +886,7 @@ impl Drop for Returned {
     fn drop(&mut self) {
         // Returning is no evidence the prefix was taken (x.3.2 X3 r7 #5).
         self.0.drained(Drained::ConsumerCancelled);
-        self.0.note(Note::Kept(None));
+        self.0.kept_by(Keeper::Consumer, None);
     }
 }
 
@@ -1833,7 +1865,7 @@ impl Normalizing {
     /// turn the message names, else to the server folder, and its note to
     /// the registration for the failure's report (fix r1 #4).
     async fn malformed(&mut self, owner: Owner, bytes: &[u8]) {
-        self.registration.note(Note::Keeping);
+        self.registration.keeping_by(Keeper::Consumer);
         self.protocol(UNDECODED);
         let named = match owner {
             Owner::This => self
@@ -1868,7 +1900,7 @@ impl Normalizing {
                 ))
             }
         };
-        self.registration.note(Note::Kept(undecoded));
+        self.registration.kept_by(Keeper::Consumer, undecoded);
     }
 
     /// A decoded notification: the running turn's, or thread-level, is

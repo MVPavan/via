@@ -170,6 +170,30 @@ fn protocol_detail(end: &TurnEnd) -> &'static str {
     detail
 }
 
+/// via-gaz r3 #10 (X0 item 5): a malformed steer reply's evidence, as the
+/// turn's failure reports it: the note names the reply's correlation and
+/// the turn's `undecoded.bin`, which holds the reply as decoded.
+fn kept_malformed_reply(end: &TurnEnd, line: &Value) {
+    let Err(AdapterError::Route(failure)) = &end.outcome else {
+        panic!("not the generation's failure: {:?}", end.outcome);
+    };
+    let note = failure
+        .undecoded
+        .as_deref()
+        .unwrap_or_else(|| panic!("the reply's evidence is noted: {failure:?}"));
+    let expected = format!("{{\"id\":{},\"result\":{{\"turnId\":7}}}}", line["id"]);
+    let prefix = format!(
+        "the turn/steer reply to request {}; first {} in ",
+        line["id"],
+        expected.len()
+    );
+    let path = note
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("{note}"));
+    assert!(path.ends_with("undecoded.bin"), "{note}");
+    assert_eq!(std::fs::read(path).unwrap(), expected.as_bytes());
+}
+
 /// The detail of a reply naming another turn.
 const CONTRADICTED: &str = "the turn/steer reply names another turn";
 
@@ -408,6 +432,7 @@ async fn steer_malformed_reply_fails_the_generation() {
     turn.vendor.emit(&user_message(&client)).await;
     let end = ended(turn.running).await;
     assert_eq!(protocol_detail(&end), MALFORMED);
+    kept_malformed_reply(&end, &line);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
@@ -553,6 +578,7 @@ async fn steer_recorded_then_a_malformed_reply_is_not_delivered() {
     assert_eq!(answered(steered).await, Err(SteerError::NotDelivered));
     let end = ended(turn.running).await;
     assert_eq!(protocol_detail(&end), MALFORMED);
+    kept_malformed_reply(&end, &line);
     assert!(delivered(&mut turn.observations).is_empty());
 }
 
@@ -963,5 +989,74 @@ async fn steer_delivered_into_a_full_observation_channel_is_not_recorded() {
         ),
         other => panic!("not the turn's overflow: {other:?}"),
     }
+    assert!(delivered(&mut turn.observations).is_empty());
+}
+
+/// via-gaz r3 #11: two sessions share one server over a 256-byte pipe the
+/// vendor stops reading. Session 2's `turn/start` (data) starts writing
+/// and holds Wire's writer; session 1's steer is then handed to Wire
+/// behind it, no byte written. The server's stdout ends: the connection
+/// fails with the steer's write unanswered. Its ticket proves no byte
+/// went out, so it is `NoActiveTurn` (nothing applied), not uncertain.
+#[tokio::test]
+async fn a_handed_unwritten_steer_at_connection_failure_is_no_active_turn() {
+    let rig = Rig::new();
+    let (mut vendor, stdio) = rig.set.codex.as_ref().unwrap().servers().script_within(256);
+    let (driver, _observations, _cancel) = rig.session();
+    let running = run(&driver, 1, driver.prepare());
+    vendor.handshake(USER_AGENT, &[model(MODEL)]).await;
+    let resume = read_method(&mut vendor, "thread/resume").await;
+    vendor.emit(&thread_reply(&resume["id"])).await;
+    accept(&mut vendor).await;
+    let (other, _other_observations, _other_cancel) =
+        rig.session_as("s_000000000002", &thread_of(2));
+    let other_running = run(&other, 1, other.prepare());
+    let resume = read_method(&mut vendor, "thread/resume").await;
+    vendor
+        .emit(&thread_reply_of(&resume["id"], &thread_of(2)))
+        .await;
+    // Session 2's turn/start is the next write; the vendor reads no more.
+    let start = stdio.writes() + 1;
+    let by = Instant::now() + Duration::from_secs(5);
+    while stdio.write_state(start) != Some(WriteState::Started) {
+        assert!(Instant::now() < by, "session 2's turn/start never started");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let steered = steer(&driver, 1, None);
+    let by = Instant::now() + Duration::from_secs(5);
+    while stdio.writes() < start + 1 {
+        assert!(Instant::now() < by, "the steer was never handed to Wire");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        matches!(
+            stdio.write_state(start + 1),
+            Some(WriteState::Queued | WriteState::Claimed)
+        ),
+        "{:?}",
+        stdio.write_state(start + 1)
+    );
+    vendor.end_stdout().await;
+    assert_eq!(answered(steered).await, Err(SteerError::NoActiveTurn));
+    assert!(ended(running).await.outcome.is_err());
+    let _other = ended(other_running).await;
+}
+
+/// via-gaz r3 (b): the server's stdout ends while a steer waits in the
+/// feeder behind a started one, never handed to Wire: the started one is
+/// uncertain (`NotDelivered`), the never-handed one `NoActiveTurn`.
+#[tokio::test]
+async fn a_never_handed_steer_at_server_death_is_no_active_turn() {
+    let rig = Rig::new();
+    let (mut turn, stdio) = steering_within(&rig, 256).await;
+    let held = hold_writer(&turn, &stdio).await;
+    turn.vendor.end_stdout().await;
+    let end = tokio::time::timeout(Duration::from_secs(30), turn.running.task)
+        .await
+        .expect("the turn ended")
+        .unwrap()
+        .0;
+    assert!(end.outcome.is_err(), "{:?}", end.outcome);
+    neither_delivered(held).await;
     assert!(delivered(&mut turn.observations).is_empty());
 }

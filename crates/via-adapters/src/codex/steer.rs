@@ -21,10 +21,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::Poll;
 
+use serde_json::value::RawValue;
 use tokio::sync::{Notify, mpsc, oneshot};
 use via_routes::codex::{
-    Connection, Response, SteerAck, SteerFlight, TurnSteerResult, TurnWrites, WriteBounds,
-    WriteCanceller, result, steer_refusal,
+    Connection, RequestId, Response, SteerAck, SteerFlight, TurnSteerResult, TurnWrites,
+    WriteBounds, WriteCanceller, result, steer_refusal,
 };
 use via_routes::{SendOutcome, SteerRefused, SteerRequest};
 
@@ -212,6 +213,14 @@ pub(super) fn latest_booked() -> Option<usize> {
     LATEST.with(|latest| latest.borrow().upgrade().map(|steers| steers.lock().len()))
 }
 
+/// A `turn/steer` reply that fails the generation `protocol`: its fixed
+/// detail and, for a malformed one, its evidence (via-gaz r3 #10): the
+/// reply as decoded, with its correlation, and what it is.
+pub(super) struct Failed {
+    pub(super) detail: &'static str,
+    pub(super) evidence: Option<(Vec<u8>, String)>,
+}
+
 /// The generation's `protocol` failure a `turn/steer` reply naming
 /// another turn than the accepted one is (packet §3 Steer).
 pub(super) const STEER_CONTRADICTED: &str = "the turn/steer reply names another turn";
@@ -358,7 +367,8 @@ impl Steering {
             Some(SendOutcome::Written) => {}
             Some(SendOutcome::NotWritten) => self.resolve(index, Err(SteerRefused::NotActive)),
             Some(SendOutcome::Indeterminate) | None => {
-                self.resolve(index, Err(SteerRefused::NotWritten));
+                let refused = self.unanswered(index);
+                self.resolve(index, Err(refused));
             }
         }
     }
@@ -369,20 +379,21 @@ impl Steering {
     /// `{turnId}`, is the generation's `protocol` failure, and the input is
     /// uncertain either way. A vendor refusal answers it as mapped, unless
     /// the vendor recorded it (then it is uncertain); a reply lost with the
-    /// connection leaves it uncertain. The generation's `protocol` failure
-    /// detail, if the reply is one.
+    /// connection leaves it uncertain. The generation's `protocol` failure,
+    /// if the reply is one.
     #[must_use]
     pub(super) fn replied(
         &mut self,
         index: usize,
         reply: Result<Response, oneshot::error::RecvError>,
         accepted: &str,
-    ) -> Option<&'static str> {
-        let flight = self.flights.get_mut(index)?;
+    ) -> Option<Failed> {
         let Ok(response) = reply else {
-            self.resolve(index, Err(SteerRefused::NotWritten));
+            let refused = self.unanswered(index);
+            self.resolve(index, Err(refused));
             return None;
         };
+        let flight = self.flights.get_mut(index)?;
         let client = flight.steer.client.clone();
         match response.outcome {
             Ok(raw) => match result::<TurnSteerResult>(&raw) {
@@ -397,9 +408,15 @@ impl Steering {
                     self.steers.judge(&client, false);
                     self.resolve(index, Err(SteerRefused::NotWritten));
                     Some(if invalid.is_ok() {
-                        STEER_CONTRADICTED
+                        Failed {
+                            detail: STEER_CONTRADICTED,
+                            evidence: None,
+                        }
                     } else {
-                        STEER_MALFORMED
+                        Failed {
+                            detail: STEER_MALFORMED,
+                            evidence: Some(malformed(&response.id, &raw)),
+                        }
                     })
                 }
             },
@@ -412,6 +429,26 @@ impl Steering {
                 self.resolve(index, Err(refused));
                 None
             }
+        }
+    }
+
+    /// What flight `index` is when its write's or reply's answer was lost
+    /// with the connection (via-gaz r3 #11): the turn's writes are
+    /// cancelled first, as the turn cannot go on, so its ticket is
+    /// definite. One no byte of which was or can be written is `NotActive`
+    /// (nothing applied); any other is uncertain (`NotWritten`).
+    fn unanswered(&self, index: usize) -> SteerRefused {
+        if let Some(canceller) = &self.canceller {
+            canceller.cancel();
+        }
+        if self
+            .flights
+            .get(index)
+            .is_some_and(|flight| flight.steer.handed.never_written())
+        {
+            SteerRefused::NotActive
+        } else {
+            SteerRefused::NotWritten
         }
     }
 
@@ -441,6 +478,15 @@ impl Steering {
         }
         flight.steer.answer(answer);
     }
+}
+
+/// A malformed `turn/steer` success reply's evidence: the reply as
+/// decoded, its request ID and its result, and what it is, naming that
+/// correlation.
+fn malformed(id: &RequestId, raw: &RawValue) -> (Vec<u8>, String) {
+    let id = serde_json::to_string(id).unwrap_or_default();
+    let bytes = format!("{{\"id\":{id},\"result\":{}}}", raw.get()).into_bytes();
+    (bytes, format!("the turn/steer reply to request {id}"))
 }
 
 impl Drop for Steering {

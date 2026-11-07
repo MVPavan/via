@@ -234,8 +234,12 @@ or a reply whose input is never recorded before the turn ends is
 `steer_failed`, `not_delivered`, `delivery: uncertain`: the vendor may
 have applied it. A reply naming another turn, or a success reply that is
 no `{turnId}` (a malformed known message, C2 §1 rule 6), fails the
-generation `protocol` with a fixed detail and no vendor bytes, and its
-steer is `not_delivered`. Delivery needs both facts, in
+generation `protocol` with a fixed detail, and its steer is
+`not_delivered`. A malformed reply's evidence is kept as the consumer
+keeps an undecoded message (X0 item 5, C2 §7 item 7): the reply as
+decoded, `{"id":<request>,"result":<result>}`, first 64 KiB, in the turn's
+`undecoded.bin`, and the failure's message names it as "the turn/steer
+reply to request <id>" with that file. Delivery needs both facts, in
 either order: the tagged `userMessage` item and a valid `{turnId}` reply
 naming the accepted turn. An item followed by an error, a malformed reply
 or a reply naming another turn is `not_delivered` (uncertain), never
@@ -257,7 +261,11 @@ dropped: the feeder publishes each write's Wire ticket under the turn's
 write token, and the steer lane cancels that token before it answers what
 is left, so a write never handed, or withdrawn or expired before its first
 byte, can no longer start. One whose write had begun is `not_delivered`
-(uncertain). Steer never uses the
+(uncertain). The same classification answers a steer whose write or reply
+answer was lost with the connection: the turn's writes are cancelled
+first, and a ticket that proves no byte went out (never handed, or
+withdrawn, expired or answered unwritten before its first byte) gives
+`no_active_turn`; any other is uncertain. Steer never uses the
 control lane's cleanup room: its share is six commands and the control
 budget's bytes less the largest encoded `turn/interrupt` and
 `thread/unsubscribe`, so a cancel's cleanup always fits. Each steer is
@@ -267,8 +275,8 @@ steers wait at once; the next is `admission_refused`
 
 Limitation (via-gaz r1 #3): the evidence of a steer is held in the running
 connection. If the app server exits around delivery, before VIA read both
-facts, the steer is `not_delivered` (uncertain) even if the vendor applied
-it. Revisit if a recovered thread can report the input's item.
+facts, a steer whose write had begun is `not_delivered` (uncertain) even if
+the vendor applied it; one with no byte written is `no_active_turn`. Revisit if a recovered thread can report the input's item.
 
 Limitation (upstream `codex-rs/core/src/tasks/mod.rs` `on_task_finished`):
 input queued while the turn is finishing is recorded as its
@@ -948,7 +956,7 @@ time; retain raw-span evidence for every scenario.
 | `codex_pin_handshake` | One initialize/initialized per shared connection; version parsed from `userAgent`; a version outside `checked` warns and proceeds; malformed handshake or a policy/sandbox echo mismatch refuses the lease; no experimental capability sent by default (K17) and no opt-out. `model/list` pagination: a non-null `nextCursor` left at the page or byte bound fails discovery as `protocol` and caches nothing, so no partial catalog is used. |
 | `codex_start_order` | Notification before response buffers; paired response accepts once; unknown/duplicate/mismatched response IDs fail; lost/partial start yields unknown and exactly one outbound start. A malformed known notification is a `protocol` failure (C2 §4); a second or contradictory `turn/completed` for the same turn never replaces the retained terminal (C2 §4 `turn.late_terminal` revises only a turn whose `TurnEnd` carried none). |
 | `codex_resume_identity` | Persistent thread reopened with exact ID and excludeTurns; fresh/different ID fails resume_mismatch; no fallback start; schema/history-clear fields encode exactly. After a bound change and server retirement, resume the exact stored thread with the current sandbox mode, verify identity/policy and assert the next start carries the current full sandboxPolicy rather than spawn-time defaults. |
-| `codex_steer_precondition` | Active matching ID delivers `queued_after_current_tool` once the reply and the `clientId`-tagged `userMessage` item are both read, in either order (`c2_steer`; the driver's `steer` tests); stale/idle/submitting/raced terminal, cancel and wall handled; non-steerable phase refused; one vendor turn only; mismatched, malformed or error steer reply never succeeds, even after the item; a queued steer is withdrawn when its turn completes, is cancelled, forced or dropped; steers past their share are `over_capacity` while a cancel still goes out; a keyed repeat replays the stored outcome, success or failure, before and after settlement, without a second write (`codex_keyed_steer_replays_its_delivery`, `codex_keyed_steer_recorded_then_contradicted_replays_its_failure`, `codex_keyed_steer_recorded_then_malformed_replays_its_failure`, `codex_keyed_steer_malformed_then_recorded_replays_its_failure`); a malformed success reply fails the generation `protocol` in either order; a withdrawn unstarted steer is `no_active_turn` and a started one uncertain; delivered steers retire their bookings; a `steer.delivered` past a full observation channel is `not_recorded`. |
+| `codex_steer_precondition` | Active matching ID delivers `queued_after_current_tool` once the reply and the `clientId`-tagged `userMessage` item are both read, in either order (`c2_steer`; the driver's `steer` tests); stale/idle/submitting/raced terminal, cancel and wall handled; non-steerable phase refused; one vendor turn only; mismatched, malformed or error steer reply never succeeds, even after the item; a queued steer is withdrawn when its turn completes, is cancelled, forced or dropped; steers past their share are `over_capacity` while a cancel still goes out; a keyed repeat replays the stored outcome, success or failure, before and after settlement, without a second write (`codex_keyed_steer_replays_its_delivery`, `codex_keyed_steer_recorded_then_contradicted_replays_its_failure`, `codex_keyed_steer_recorded_then_malformed_replays_its_failure`, `codex_keyed_steer_malformed_then_recorded_replays_its_failure`); a malformed success reply fails the generation `protocol` in either order and keeps its bytes in the turn's `undecoded.bin`, named in the failure; a withdrawn unstarted steer is `no_active_turn` and a started one uncertain, at the turn's end and when the connection fails (a handed write with no byte, a never-handed one); delivered steers retire their bookings; a `steer.delivered` past a full observation channel is `not_recorded`. |
 | `codex_never_ask` | Each six-body reply validates against its pinned schema; legacy/unknown/auth requests get -32601; no grants; 5 s deadline holds while data lane full; failed write never recorded as successful decline. |
 | `codex_bound_gate` | Every admitted start contains never, user reviewer and explicit current bound; inheritance/reset and reserved-key refusal; limited bounds admitted with `network:false` only (qualified by `via-5lr.3.4`); full+network:false always refused. Frozen non-null `instructions` are sent byte for byte as `developerInstructions` on `thread/start` and in the canonical thread settings of every `thread/resume`; null instructions send none. |
 | `codex_two_threads` | Interleave A/B IDs and repeated item IDs; each observation stays in its owner; A cancel/unsubscribe leaves B running; unknown thread never leaks; equal-key acquisition launches one owned process. Deliver an A completion after uncertain settlement with A's driver open: it keeps A's original TurnNo and late:true; queue an A durable item when A's driver closes: it is committed late:true before A's lane ends; deliver another A completion after the close cutoff while B is active: it is dropped and counted, never session-level/B; reopen A on the same thread: it waits for the old unsubscribe's reply, and an old-turn item never reaches the new generation; tombstone count/byte exhaustion causes explicit connection overflow, no eviction or reassignment. |

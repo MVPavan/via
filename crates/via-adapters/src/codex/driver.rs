@@ -66,7 +66,7 @@ use super::delivery::{
 };
 use super::normalize::{self, DiscoveredModel, StructuredOutput};
 use super::plan::{self as codex_plan, Echoed, Sandbox};
-use super::steer::{Read, SteerEvent, Steering, Steers};
+use super::steer::{Read, STEER_MALFORMED, SteerEvent, Steering, Steers};
 use super::{ADAPTER_VERSION, CodexAdapter, HARNESS, PerTurn, refusals};
 use crate::driver::turn::{CLEANUP_ALLOWANCE, end_active, unaccounted};
 use crate::driver::{
@@ -1399,6 +1399,7 @@ async fn turn(
     let start = Started {
         thread: &thread,
         connection: &connection,
+        folder: &folder,
         generation: generation.number,
         signal: &generation.signal,
         sandbox: &sandbox,
@@ -1472,7 +1473,7 @@ pub(super) async fn with_undecoded(mut end: TurnEnd, registration: &Registration
         && matches!(
             failure.cause,
             RouteError::Protocol {
-                detail: UNDECODED,
+                detail: UNDECODED | STEER_MALFORMED,
                 ..
             }
         )
@@ -2361,6 +2362,9 @@ impl Started<'_> {
 struct Started<'a> {
     thread: &'a Arc<Thread>,
     connection: &'a Arc<Connection>,
+    /// The turn's evidence folder: a malformed reply to its own request
+    /// keeps its bytes here.
+    folder: &'a TurnFolder,
     generation: u64,
     /// The generation's abnormal-end signal: its decode positions.
     signal: &'a LeaseSignal,
@@ -2849,7 +2853,7 @@ async fn wait(
             () = sleep_until(loss_at), if loss_at.is_some() => return Cut::LossDeadline,
             event = steering.next() => {
                 let stopping = ending.is_some();
-                serve_steer(facts, (start, accepted), (orders.wall, stopping), (steering, writes), event);
+                serve_steer(facts, (start, accepted), (orders.wall, stopping), (steering, writes), event).await;
             }
         }
     }
@@ -2873,7 +2877,7 @@ pub(super) const STEER_SHARE: (usize, usize) = (
 /// `turn/steer` of the running turn under its client message ID, by the
 /// turn's wall, among the turn's `writes`. A reply naming another turn
 /// fails the generation `protocol`, as a contradicted start does.
-fn serve_steer(
+async fn serve_steer(
     facts: &Turn<'_>,
     (start, accepted): (&Started<'_>, &Accepted<'_>),
     (wall, stopping): (Deadline, bool),
@@ -2905,17 +2909,27 @@ fn serve_steer(
         }
         SteerEvent::Read(index, Read::Written(outcome)) => steering.written(index, outcome.ok()),
         SteerEvent::Read(index, Read::Replied(reply)) => {
-            if let Some(detail) = steering.replied(index, reply, &accepted.id) {
+            if let Some(failed) = steering.replied(index, reply, &accepted.id) {
                 let cause = DriverFailure::Route(RouteError::Protocol {
                     turn: facts.number,
-                    detail,
+                    detail: failed.detail,
                 });
                 let loss = LossRecord {
                     losses: Arc::clone(&facts.session.losses),
                     generation: start.generation,
                 };
                 let (lane, registration) = start.registered();
+                // X0 item 5, as the consumer keeps an undecoded message:
+                // noted as being kept before the failure, so the turn's
+                // end waits for its note; kept after it, in the turn's
+                // folder, as its own request's reply.
+                if failed.evidence.is_some() {
+                    registration.keeping();
+                }
                 registration.fail(&cause, (&facts.driver.health, lane, &loss));
+                if let Some((bytes, what)) = failed.evidence {
+                    registration.keep_reply(start.folder, &bytes, &what).await;
+                }
             }
         }
         SteerEvent::Recorded => steering.on_recorded(),

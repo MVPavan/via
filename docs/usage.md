@@ -410,8 +410,9 @@ Per route:
   `no_active_turn`, or be `not_delivered` (uncertain). A steer still queued,
   no byte written, when its turn ends or is cancelled is never sent and
   fails `no_active_turn`; one whose write had begun is `not_delivered`
-  (uncertain). If the Codex app server exits around delivery, the steer is
-  `not_delivered` (uncertain) even if Codex applied it. At most three steers
+  (uncertain). If the Codex app server exits around delivery, a steer whose
+  write had begun is `not_delivered` (uncertain) even if Codex applied it;
+  one with no byte written fails `no_active_turn`. At most three steers
   wait at once per turn; the next is `admission_refused`, and a cancel
   always gets through.
 
