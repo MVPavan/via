@@ -54,7 +54,7 @@ abort during a real tool. This revision made no live calls and ran no probes.
 | PI-5 trust | `--no-approve` always | E33 |
 | PI-6 effort | `--thinking`; equality check only when effort is requested | E41, E58 |
 | PI-7 inventory | Instruction paths from the system patch's `project_context`, per turn, evidence only (§4.7) | E05, E36, E51, E62 |
-| PI-8 steer | Unsupported (owner deferral, as Codex) | owner, 2026-10-04 |
+| PI-8 steer | Partial `queued_after_current_tool`: one RPC `steer` while the run is on, at most one in Pi's queue; delivered when Pi injects it (§2.3). Was deferred (owner, 2026-10-04) | E19–E23, E55; fake-provider fixtures (§8), 2026-11-07 |
 | PI-9 interrupt | `Acknowledged` needs the paired abort reply **and** a current-run cancellation marker (§7) | E15–E18, E54 |
 | PI-10 output schema | Unsupported | E42 |
 | PI-11 bound | `full` with `network:true` only | E35 |
@@ -94,7 +94,7 @@ private per-turn process (glossary fix, §10 G7).
 | `describe` | Pure plan; no process or file write; the last version read for this program path, else `null`/`untested` |
 | `models` | Bundled catalog, provider-qualified with no bare-ID alias (a bare ID such as `gpt-6-luna` is Codex's, and model-only routing must stay unique); the live list is the handshake's `get_available_models`. C1 `models` reads that list on demand (owner 2026-10-12): after §4.3's directory and profile checks, one private process `pi --mode rpc --no-session --no-approve -ne -np --offline` with §4.1's environment and cwd `<vendor_state_dir>/pi`, holding a harness-process slot, is sent only `get_available_models` (never a prompt) and closed: stdin EOF and Host's graceful close once it answered, Host's force close otherwise. A failure falls back to the bundled catalog |
 | `spawn`, `resume` | Core receipt, then one launch per turn (§2.1) |
-| `steer` | `unsupported_verb` naming `pi-rpc`; nothing written (PI-8) |
+| `steer` | One `steer` command into the running run, `queued_after_current_tool`; never a follow-up or a new run (§2.3, PI-8) |
 | `cancel` | Queued: Core-local. Running: §7 |
 | `close` | As Claude: graceful drains permitted work; force requests anchor-owned cleanup |
 | `status`, `wait`, `result`, `list`, `events`, `logs` | Core/Store; no vendor readback or transcript scraping |
@@ -193,12 +193,60 @@ the adapter creates the session directory before launch.
     contrast, would silently create a session (E12), so VIA never resumes by
     path.
 
+### 2.3 Steer (PI-8)
+
+Checked against Pi 1.0.2's docs (`rpc-commands.md` "steer" and "prompt",
+`rpc.md` "Run lifecycle", `json.md` "Queue and state events") and the
+fake-provider and live evidence (E19–E23, E55).
+
+- **Pi's semantics.** RPC `steer` queues a user message that Pi injects
+  "after the current assistant turn finishes executing its tool calls,
+  before the next LLM call". It never interrupts a running tool (E20,
+  E55). Queued while the model streams its last answer, it continues the
+  same run as a new inner turn; the run settles only at `agent_settled`
+  (E21). That is C1's input into the active turn, at the next step:
+  declared `partial`, `queued_after_current_tool` (C2 §5's fixed string),
+  never `native`.
+- **When VIA writes.** The driver checks the canonical turn under its state
+  lock first (C2 `SteerInput`). Route then writes only once the prompt's
+  `started` reply was read, before `agent_settled`, with no abort sent and
+  no stall; otherwise `no_active_turn`, nothing written. A steer naming
+  another vendor turn than the prompt's request ID (`via-N-prompt`) is
+  `turn_mismatch`, nothing written. The line is
+  `{"id":"via-N-steer-T","type":"steer","message":TEXT}` (T is Core's steer
+  token), written whole on the control lane, so at most 64 KiB encoded.
+  VIA never writes `follow_up`, a `prompt` with `streamingBehavior`, or a
+  steer outside the run: an idle steer is queued and leaks into the next
+  run (E22), and a busy `prompt` is refused (E23). A steer therefore never
+  starts a run or becomes a follow-up.
+- **One steer in Pi's queue.** Route takes the next steer request only once
+  the last is answered. Pi's default `steeringMode` (`one-at-a-time`)
+  injects one steer per step anyway, so this costs no step, and VIA does not
+  set the mode (no handshake change). It makes every queue change and
+  injection name that one steer: two steers of one text, or a steer of the
+  prompt's text, are never confused.
+- **Delivered** means Pi injected it into the run: a `queue_update` lists
+  its text, a later one drops it, and the next user `message_end` carries
+  exactly that text (E20, E55). Route then hands `steer.delivered` on, and
+  C1 answers after its commit. The `queued` reply alone is not delivery.
+- **Not delivered** (`steer_failed`, `not_delivered`, `delivery:"uncertain"`)
+  when the turn ends with the steer still in Pi's queue: settled first,
+  cancelled, the wall, a failure. Queues live in Pi's memory only (E11) and
+  die with the per-turn process. On abort Pi dequeues a queued steer into
+  the session's history, but the aborted model call never answers it (E19):
+  not delivery, though a later turn's model may read the text. Also when
+  the next user message carries other text (Pi expands a `/skill:name`
+  steer, so such a steer is never reported delivered), or Pi refuses the
+  command or reports it `handled` (unreachable under `-ne`). A request still
+  waiting behind the open steer when the turn ends was never written:
+  `no_active_turn`.
+
 ## 3. Capabilities, version and handshake checks
 
 | Surface | Declaration | Basis |
 |---|---|---|
 | spawn, resume, close | native | E04, E12; live continuity E51 |
-| steer | unsupported: "steer is deferred past the first release" | Owner deferral (as Codex). Core refuses by name; `require:["steer…"]` fails `missing_capability`; no `steer` or `follow_up` command is written. E19–E22 and E55 stay historical evidence |
+| steer | partial: `queued_after_current_tool` | §2.3; E20, E21, E55. `require:["steer"]` fails `missing_capability`; `steer:partial` passes |
 | cancel | native | Reply plus marker (§7); live E54 |
 | instructions | native | `--append-system-prompt <file>` (E38) |
 | output_schema | unsupported | No schema input (E42) |
@@ -494,7 +542,9 @@ and stay unreachable.
 | `message_update` | `assistantMessageEvent.type` | §5.2; its cumulative `usage` is ignored |
 | `tool_execution_start`, `tool_execution_end` | `toolCallId`, `toolName` | Progress marks; no per-tool state (cleanup is group-based, §7) |
 | `extension_ui_request` | `method` | §6 |
-| `compaction_*`, `auto_retry_*`, `summarization_retry_*`, `entry_appended`, `queue_update`, other known types | `type` | Activity; compaction usage, and `summarization_retry_scheduled` as an all-`null` sample, per §5.5 |
+| `queue_update` | `steering`, an array of strings | Activity; the steer lane's queue (§2.3) |
+| `message_end` `role:"user"` | `message.role` | Activity; its `content` text (a string, or each `text` block's) is read only to recognize a steer's injection, and content VIA cannot read is no text (§2.3) |
+| `compaction_*`, `auto_retry_*`, `summarization_retry_*`, `entry_appended`, other known types | `type` | Activity; compaction usage, and `summarization_retry_scheduled` as an all-`null` sample, per §5.5 |
 | unknown `type` | — | Activity; no observation |
 
 - Before the `started` reply, a lifecycle or `message_*` record is protocol
@@ -805,7 +855,7 @@ hostile profiles only in scratch agent directories. Selection as Claude's:
 
 | Test | Decisive assertion |
 |---|---|
-| `pi_plan_pure` | `describe` starts nothing; unchecked or unreadable version → `untested` with the warning; steer refused by name; `max_steps`, `output_schema`, limited bounds, `network:false`, nonempty `extra_write_dirs`, a prompt over 524,288 or instructions over 262,144 JSON-encoded bytes are refused before receipt |
+| `pi_plan_pure` | `describe` starts nothing; unchecked or unreadable version → `untested` with the warning; steer `partial` (`require:steer` refused, `steer:partial` passes); `max_steps`, `output_schema`, limited bounds, `network:false`, nonempty `extra_write_dirs`, a prompt over 524,288 or instructions over 262,144 JSON-encoded bytes are refused before receipt |
 | `pi_version_read` | The Pi package's `version` from `package.json` through a symlinked entry and the `dist` rule, reported even when Pi exits before the handshake; a missing, oversize, non-object or non-string file → `null`/`untested`, the turn proceeds; no process starts. `pi_version_survives_a_state_failure`: a launch-state failure after the read (a failed write, `store`; a session directory that is not one, `handshake_refused`) still reports the version |
 | `pi_stage_outlived_by_its_task` | A turn ends at its wall while its staging task is held before the instructions sync; the next turn's launch-state write waits for that task, then launches and completes (unserialized, it failed `store`) |
 | `pi_profile_policy` | Accepted: the allowed set, with and without Pi-created files (E59). Refused by name, no launch and no value in the message: `shellCommandPrefix`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `models.json`, `defaultThinkingLevel`, an unknown key, missing or non-`off` `cacheWarming`, a malformed value, a symlink, wrong owner, a group-writable entry, `auth.json` with group bits, an oversize file, 65 entries, and a 0755 agent, `pi` or `vendor` directory (§4.4, named, left 0755). `pi-profile.json` holds no `deviceId` or credential bytes and records the check the launch passed, even when the profile changes while the turn executes (`pi_profile_record_is_pre_launch`); refusals are not cached. `pi_records_blocked`: the records' write held while delivery after the wall uses most of the allowance → the turn returns by the wall plus 3 s, the profile record skipped and named in `pi-records-skipped.json`. `pi_records_close`: a graceful close with a 500 ms deadline while the records' write is held ends the wait by its deadline, not the allowance. The writer's bound is set before it starts: an expired cutoff or a daemon force already raised skips every record (unit test `the_writer_skips_records_past_the_cutoff`) |
@@ -827,6 +877,11 @@ hostile profiles only in scratch agent directories. Selection as Claude's:
 | `pi_inventory_patch` | Add, change and remove the last instruction file (`null` → `none`); unchanged resume → `not_reported`; tag-like file contents → `unparsed`; contents never stored |
 | `pi_detail_redaction` | A fixture 401 body with a key-like fragment never reaches `detail`, `vendor_code`, `failure.message`, warnings, observations or VIA's own `pi-profile.json`/`pi-inventory.json` (vendor bytes elsewhere in the evidence folder, such as `undecoded.bin`, are not checked); an unsafe `code` is dropped; the transcript hint names the session file |
 | `pi_record_ceiling` | A prompt at the admitted maximum, all control characters, runs to completion; a fixture record over 1 MiB fails `overflow`, never a short result |
+| `pi_steer_delivered` | A steer during a tool is one `steer` line; `queued` is not delivery; the queue's drop and the user message deliver it, `steer.delivered` before the final text. Two steers of one text: the second is written only after the first's injection, each delivered at its own step; naming `via-1-prompt` passes |
+| `pi_steer_races_the_end` | Queued while the last answer streams: the run continues and delivers it, and the prompt's echo of the same text is not its delivery. Queued after the last turn ended: the run settles with it queued → `not_delivered`; a steer after the turn → `no_active_turn`, nothing written |
+| `pi_steer_wrong_turn` | `expected_vendor_turn` of another turn → `turn_mismatch`, nothing written; the running turn's ID is delivered |
+| `pi_steer_turn_stopped` | Cancel while the steer is queued: Pi dequeues it into history on the abort (E19) → `not_delivered`, no `steer.delivered`; the wall while it is queued → `not_delivered` |
+| `s_launch_pi_keyed_steer_replays_its_outcome` | Through the binary, daemon and Store: `{turn, delivery:"queued_after_current_tool"}`; a keyed repeat while the turn runs replays it and writes nothing; one `steer.delivered`; a steer after the turn → `no_active_turn` |
 
 ## 9. Live qualification (L-list)
 
@@ -847,6 +902,7 @@ private profile with `cacheWarming:"off"`.
 | L10 Claude parity | Whether Claude's private route has the same lazy-persistence or concurrent-writer hazard as PI-3 and R1; not observed, Claude unchanged | Two concurrent Claude writers on one UUID; lost-reply resume |
 | L11 version drift | Evidence spans 1.0.0 and, probably, 1.0.2 | Re-run the fixture evidence on the version added to `checked` |
 | L12 profile drift | A new Pi may write new agent-directory entries or settings keys, which the policy then refuses | At each pin review, re-run E59 in a scratch directory and update the allow-list |
+| L13 steer through the adapter | §2.3 rests on E20, E21 and E55 (Pi alone, not through VIA); the injection's shape after a real tool and during a real final answer | A live turn running a ~20 s shell command, steered 5 s in: `steer.delivered` and the model acting on it; a steer during the final answer: delivered as a new inner turn, or `not_delivered` once the run settled |
 
 ## 10. Shared-contract amendments (record)
 

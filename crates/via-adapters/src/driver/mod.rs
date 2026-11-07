@@ -471,7 +471,8 @@ impl DriverKind {
     fn steer(&self) -> Option<&Support> {
         match self {
             Self::Fake(fake) => Some(&fake.profile().capabilities.verbs.steer),
-            Self::Claude(_) | Self::Codex(_) | Self::Pi(_) | Self::OpenCode(_) => None,
+            Self::Pi(_) => Some(crate::pi::steer_support()),
+            Self::Claude(_) | Self::Codex(_) | Self::OpenCode(_) => None,
         }
     }
 

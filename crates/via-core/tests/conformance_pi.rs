@@ -637,7 +637,8 @@ fn evidence(pure: &Pure, turn: u64) -> PathBuf {
 // ---------------------------------------------------------------------
 
 /// `pi_plan_pure`: `describe` starts nothing and reports the unread
-/// version `null`/`untested`; steer is refused by name (`require`); the
+/// version `null`/`untested`; steer is partial (`require:steer` refused,
+/// `steer:partial` passes); the
 /// per-turn values the route cannot honour (`max_steps`, `output_schema`,
 /// the limited bounds, `network:false`, nonempty `extra_write_dirs`), an
 /// effort Pi does not take, a prompt over 524,288 or instructions over
@@ -3894,6 +3895,379 @@ fn pi_record_ceiling() {
 /// [`echo`], under a name that does not shadow a local.
 fn echo_steps(text: &str) -> Vec<Value> {
     echo(text)
+}
+
+// ---------------------------------------------------------------------
+// Steer (PI-8, packet §2.3).
+// ---------------------------------------------------------------------
+
+/// The declared partial semantics of a Pi steer (C2 §5's fixed string).
+const STEER_SEMANTICS: &str = "queued_after_current_tool";
+
+/// The prompt of a turn whose steer arrives during a tool.
+const TOOL_PROMPT: &str = "Run sleep 30 with bash.";
+
+/// VIA's steer line for `text`, its `id` captured as `name`.
+fn expect_steer(text: &str, name: &str) -> Value {
+    expect_id(json!({"type": "steer", "message": text}), name)
+}
+
+/// Pi's steering queue after a change (`queue_update`, E20): the whole
+/// queue, steering entries `steering`, no follow-up.
+fn queue(steering: &[&str]) -> Value {
+    emit(&json!({"type": "queue_update", "steering": steering, "followUp": []}))
+}
+
+/// Pi queueing steer `name` of `text` (E20, E55): the queue update, then
+/// the `queued` reply, which is not delivery.
+fn queued(text: &str, name: &str) -> Vec<Value> {
+    vec![
+        queue(&[text]),
+        emit_line(&reply(
+            name,
+            "steer",
+            true,
+            &json!({"disposition": "queued"}),
+        )),
+    ]
+}
+
+/// Pi injecting the queued steer `text` before its next model call (E20,
+/// E55): the queue drops it, then its user message.
+fn injected(text: &str) -> Vec<Value> {
+    let user = json!({"role": "user", "content": [{"type": "text", "text": text}],
+        "timestamp": 4});
+    vec![
+        queue(&[]),
+        emit(&json!({"type": "message_start", "message": user})),
+        emit(&json!({"type": "message_end", "message": user})),
+    ]
+}
+
+/// One steer attempt of a turn: `text` once `after` was seen, answered
+/// `result`.
+fn steer_attempt(after: &str, text: &str, result: &str) -> Value {
+    json!({"after": after, "text": text, "result": result})
+}
+
+/// `steer.delivered` with the route's partial semantics.
+fn steer_delivered() -> Value {
+    json!({"kind": "steer.delivered", "delivery": STEER_SEMANTICS})
+}
+
+/// A completed answer `text`, its settlement and EOF.
+fn finish(text: &str) -> Vec<Value> {
+    let done = assistant(
+        json!([{"type": "text", "text": text}]),
+        "stop",
+        &canonical_usage(),
+        None,
+    );
+    let mut steps = answer(text, "stop", &canonical_usage());
+    steps.extend(settle(&done));
+    steps.push(eof());
+    steps
+}
+
+/// A completed turn of `calls` canonical model calls ending in `text`,
+/// with `delivered` steer reports.
+fn completed_steered(text: &str, calls: u64, delivered: u64) -> Value {
+    let mut wanted = completed(1, text);
+    wanted["usage"] = canonical_turn_usage(calls);
+    // Whole dollars compare as JSON integers, as the terminal states them.
+    wanted["terminal"]["cost"] = if calls.is_multiple_of(2) {
+        json!({"usd": calls / 2, "scope": "turn", "provenance": "estimated"})
+    } else {
+        estimated(0.5 * f64::from(u32::try_from(calls).unwrap_or(u32::MAX)))
+    };
+    wanted["observation_counts"]["steer.delivered"] = json!(delivered);
+    if delivered > 0 {
+        if let Some(include) = wanted["observations_include"].as_array_mut() {
+            include.push(steer_delivered());
+        }
+    } else {
+        wanted["observations_exclude"] = json!(["steer.delivered"]);
+    }
+    wanted
+}
+
+/// Runs the one-turn steer case `name`: `steps` after the prompt (whose
+/// text is `prompt`) and `attempts`, expecting `wanted`.
+fn steer_case(
+    name: &str,
+    (prompt_text, steps): (&str, Vec<Value>),
+    attempts: Vec<Value>,
+    configure: impl FnOnce(&mut Value),
+    wanted: Value,
+) -> Result<Outcome, String> {
+    let mut all = handshake(&State::default());
+    all.extend(prompt(prompt_text));
+    all.extend(steps);
+    let replay = single(
+        "synthetic (PI-8): steer into the running turn (E19-E22, E55)",
+        argv(Argv::default()),
+        all,
+    );
+    let mut turn = turn(prompt_text, wanted);
+    turn["steer"] = Value::Array(attempts);
+    configure(&mut turn);
+    let expect = case(name, 1, vec![turn]);
+    check_built(name, &replay, &expect, Knobs::default())
+}
+
+/// `pi_steer_delivered` (PI-8; E20, E55): a steer during a tool is written
+/// as one `steer` command; Pi's `queued` reply is not delivery. It is
+/// delivered when Pi's queue drops it and its user message follows,
+/// before the next model call: `steer.delivered` then carries the partial
+/// semantics, and the turn runs on to its natural end. A second steer of
+/// the same text is written only after the first was delivered (one steer
+/// in Pi's queue at a time, so a delivery names its own steer), and is
+/// delivered at the next step; a steer naming the turn's own vendor turn
+/// (the prompt's request ID) is accepted.
+#[test]
+fn pi_steer_delivered() {
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("STEER-ONE", "s1"));
+    steps.extend(queued("STEER-ONE", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("STEER-ONE"));
+    steps.extend(finish("ok:STEER-ONE"));
+    let mut wanted = completed_steered("ok:STEER-ONE", 2, 1);
+    wanted["observations_order"] = json!([
+        "session.vendor_identity_confirmed",
+        "turn.accepted",
+        steer_delivered(),
+        "final_text",
+    ]);
+    steer_case(
+        "pi_steer_delivered",
+        (TOOL_PROMPT, steps),
+        vec![steer_attempt("tool_started", "STEER-ONE", STEER_SEMANTICS)],
+        |_| {},
+        wanted,
+    )
+    .unwrap();
+
+    // Two steers of one text: the second is written after the first's
+    // user message (causal arrival), queued while the model streams, and
+    // delivered as the run's next turn (E21).
+    let done = |text: &str| {
+        assistant(
+            json!([{"type": "text", "text": text}]),
+            "stop",
+            &canonical_usage(),
+            None,
+        )
+    };
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("AGAIN", "s1"));
+    steps.extend(queued("AGAIN", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("AGAIN"));
+    steps.push(expect_steer("AGAIN", "s2"));
+    steps.extend(queued("AGAIN", "s2"));
+    steps.extend(answer("first", "stop", &canonical_usage()));
+    steps.push(emit(
+        &json!({"type": "turn_end", "message": done("first"), "toolResults": []}),
+    ));
+    steps.push(emit(&json!({"type": "turn_start"})));
+    steps.extend(injected("AGAIN"));
+    steps.extend(finish("second"));
+    let mut second = steer_attempt("tool_started", "AGAIN", STEER_SEMANTICS);
+    second["expected_vendor_turn"] = json!("via-1-prompt");
+    steer_case(
+        "pi_steer_delivered_twice",
+        (TOOL_PROMPT, steps),
+        vec![
+            steer_attempt("tool_started", "AGAIN", STEER_SEMANTICS),
+            second,
+        ],
+        |_| {},
+        completed_steered("second", 3, 2),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_races_the_end` (PI-8; E21): the orders of a steer and the
+/// run's end. (1) Queued while the model streams its last answer, the
+/// steer continues the run as a new turn and is delivered; the prompt's
+/// echo of the same text, read while the steer waits in the queue, is
+/// not its delivery. (2) Queued after the run's last turn ended, it is
+/// never injected: the run settles with it queued, and it is
+/// `not_delivered` (Pi had it; it was not applied, and it dies with the
+/// per-turn process instead of leaking into a later run, E22). (3) A
+/// steer after the turn ended is `no_active_turn`, and nothing is written.
+#[test]
+fn pi_steer_races_the_end() {
+    // (1) The prompt and the steer share one text.
+    let first = assistant(
+        json!([{"type": "text", "text": "first"}]),
+        "stop",
+        &canonical_usage(),
+        None,
+    );
+    let mut steps = vec![expect_steer("SAME", "s1")];
+    steps.extend(queued("SAME", "s1"));
+    steps.extend(echo("SAME"));
+    steps.extend(answer("first", "stop", &canonical_usage()));
+    steps.push(emit(
+        &json!({"type": "turn_end", "message": first, "toolResults": []}),
+    ));
+    steps.push(emit(&json!({"type": "turn_start"})));
+    steps.extend(injected("SAME"));
+    steps.extend(finish("ok"));
+    let mut wanted = completed_steered("ok", 2, 1);
+    // An acknowledgement at the echo would come before any progress.
+    wanted["observations_order"] = json!([
+        "session.vendor_identity_confirmed",
+        "turn.accepted",
+        "progress",
+        steer_delivered(),
+    ]);
+    steer_case(
+        "pi_steer_during_last_answer",
+        ("SAME", steps),
+        vec![steer_attempt("accepted", "SAME", STEER_SEMANTICS)],
+        |_| {},
+        wanted,
+    )
+    .unwrap();
+
+    // (2) and (3): the steer reaches Pi after the last turn's end. VIA
+    // writes it at acceptance; the fake reads it once that turn ended.
+    let done = assistant(
+        json!([{"type": "text", "text": "READY"}]),
+        "stop",
+        &canonical_usage(),
+        None,
+    );
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt("Say READY."));
+    let started_at = steps.len();
+    steps.extend(echo("Say READY."));
+    steps.extend(answer("READY", "stop", &canonical_usage()));
+    steps.push(emit(
+        &json!({"type": "turn_end", "message": done, "toolResults": []}),
+    ));
+    let mut late = expect_steer("LATE", "s1");
+    late["expect"]["after_emit"] = json!(started_at);
+    steps.push(late);
+    steps.extend(queued("LATE", "s1"));
+    steps.push(emit(
+        &json!({"type": "agent_end", "messages": [done], "willRetry": false}),
+    ));
+    steps.push(emit(&json!({"type": "agent_settled"})));
+    steps.push(eof());
+    let replay = single(
+        "synthetic (PI-8): a steer queued after the run's last turn (E21, E22)",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut turn = turn("Say READY.", completed_steered("READY", 1, 0));
+    turn["steer"] = json!([
+        steer_attempt("accepted", "LATE", "not_delivered"),
+        steer_attempt("accepted", "AFTER", "no_active_turn"),
+    ]);
+    let expect = case("pi_steer_queued_at_settlement", 1, vec![turn]);
+    check_built(
+        "pi_steer_queued_at_settlement",
+        &replay,
+        &expect,
+        Knobs::default(),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_wrong_turn` (PI-8, C2 `SteerInput`): a steer naming another
+/// vendor turn than the running one (the prompt's request ID) is
+/// `turn_mismatch`, and nothing is written; the next steer, naming the
+/// running turn, is delivered.
+#[test]
+fn pi_steer_wrong_turn() {
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("RIGHT", "s1"));
+    steps.extend(queued("RIGHT", "s1"));
+    steps.extend(tool_end(false));
+    steps.extend(injected("RIGHT"));
+    steps.extend(finish("ok:RIGHT"));
+    let mut wrong = steer_attempt("tool_started", "WRONG", "turn_mismatch");
+    wrong["expected_vendor_turn"] = json!("via-2-prompt");
+    let mut right = steer_attempt("tool_started", "RIGHT", STEER_SEMANTICS);
+    right["expected_vendor_turn"] = json!("via-1-prompt");
+    steer_case(
+        "pi_steer_wrong_turn",
+        (TOOL_PROMPT, steps),
+        vec![wrong, right],
+        |_| {},
+        completed_steered("ok:RIGHT", 2, 1),
+    )
+    .unwrap();
+}
+
+/// `pi_steer_turn_stopped` (PI-8; E19): a steer still queued when the turn
+/// ends is answered with it. Cancelled during the tool, Pi dequeues the
+/// steer as a user message on its way out, but the aborted model call
+/// never answers it: that is not delivery, and the steer is
+/// `not_delivered`. The wall ending the turn while the steer waits in the
+/// queue answers it `not_delivered` too.
+#[test]
+fn pi_steer_turn_stopped() {
+    let marker = assistant(
+        json!([]),
+        "error",
+        &zero_usage(),
+        Some("This operation was aborted"),
+    );
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("STEER-PENDING", "s1"));
+    steps.extend(queued("STEER-PENDING", "s1"));
+    steps.push(expect_id(json!({"type": "abort"}), "ab"));
+    steps.extend(tool_end(true));
+    steps.extend(injected("STEER-PENDING"));
+    steps.push(message_end(&marker));
+    steps.extend(settle(&marker));
+    steps.push(abort_reply());
+    steps.push(eof());
+    let mut wanted = interrupted(true, "error");
+    wanted["observations_exclude"] = json!(["final_text", "steer.delivered"]);
+    steer_case(
+        "pi_steer_cancelled",
+        (TOOL_PROMPT, steps),
+        vec![steer_attempt(
+            "tool_started",
+            "STEER-PENDING",
+            "not_delivered",
+        )],
+        // Well after the steer, which goes out at the tool's start.
+        |turn| turn["stop"] = json!({"kind": "interrupt", "at_ms": 1_500}),
+        wanted,
+    )
+    .unwrap();
+
+    let mut steps = echo(TOOL_PROMPT);
+    steps.extend(tool_call(&canonical_usage()));
+    steps.push(expect_steer("STEER-WALL", "s1"));
+    steps.extend(queued("STEER-WALL", "s1"));
+    steps.extend(terminated());
+    let mut wanted = completed(1, "");
+    wanted["terminal"] = Value::Null;
+    wanted["final_text"] = Value::Null;
+    wanted["error"] = json!("deadline");
+    wanted["exit"] = json!({"code": 143, "signal": null});
+    wanted["observations_exclude"] = json!(["steer.delivered"]);
+    unset(&mut wanted, "usage");
+    steer_case(
+        "pi_steer_wall",
+        (TOOL_PROMPT, steps),
+        vec![steer_attempt("tool_started", "STEER-WALL", "not_delivered")],
+        |turn| turn["deadlines"] = json!({"wall_ms": 1_500, "idle_ms": 60_000}),
+        wanted,
+    )
+    .unwrap();
 }
 
 // ---------------------------------------------------------------------
