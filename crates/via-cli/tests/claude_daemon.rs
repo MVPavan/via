@@ -1030,8 +1030,9 @@ const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
 /// via-8w4 (C2 §2 failure text) through the daemon: a 401 whose
 /// synthetic message, result text, error lines and stderr echo a key
 /// fragment fails `auth`; the fragment reaches neither the envelope, the
-/// session's events nor the daemon log, and stays in the turn's private
-/// `stderr.log`.
+/// session's events nor the daemon log (which must be readable), nor does
+/// an unknown `errorMessage` result member; the fragment stays in the
+/// turn's private `stderr.log` (0600, in a 0700 folder).
 #[test]
 fn claude_vendor_error_text_stays_private_through_daemon() -> TestResult {
     scenario("claude_vendor_error_text_stays_private", |d, evidence| {
@@ -1048,7 +1049,8 @@ fn claude_vendor_error_text_stays_private_through_daemon() -> TestResult {
             &json!({"type": "result", "subtype": "success", "is_error": true,
             "session_id": id, "stop_reason": "stop_sequence", "terminal_reason": "api_error",
             "api_error_status": 401, "num_turns": 1, "total_cost_usd": 0,
-            "permission_denials": [], "result": leak, "errors": [leak]}),
+            "permission_denials": [], "result": leak, "errors": [leak],
+            "errorMessage": leak}),
         );
         d.replay(&[lifetime(
             &argv(Launch::New, false),
@@ -1066,12 +1068,22 @@ fn claude_vendor_error_text_stays_private_through_daemon() -> TestResult {
         let envelope = d.wait(evidence, &format!("{session}/1"))?;
         let events = Value::Array(d.events(&session)?).to_string();
         daemon.shutdown()?;
-        let read = |path: &Path| fs::read_to_string(path).unwrap_or_default();
-        let log = read(&d.state.join("via.log"));
-        let stderr = envelope["evidence"]["folder"]
-            .as_str()
-            .map(|folder| read(&Path::new(folder).join("stderr.log")))
-            .unwrap_or_default();
+        let mode = |path: &Path| {
+            fs::metadata(path)
+                .map(|meta| meta.permissions().mode() & 0o777)
+                .map_err(infra)
+        };
+        let log = fs::read_to_string(d.state.join("via.log")).map_err(infra)?;
+        let folder = PathBuf::from(
+            envelope["evidence"]["folder"]
+                .as_str()
+                .ok_or_else(|| fail("the envelope names no evidence folder"))?,
+        );
+        let stderr = fs::read_to_string(folder.join("stderr.log")).map_err(infra)?;
+        check(
+            mode(&folder)? == 0o700 && mode(&folder.join("stderr.log"))? == 0o600,
+            || format!("evidence modes of {}", folder.display()),
+        )?;
         check(
             envelope["state"] == "failed"
                 && envelope["failure"]["class"] == "auth"

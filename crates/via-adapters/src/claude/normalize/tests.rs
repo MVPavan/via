@@ -1347,3 +1347,33 @@ fn rejection_detail_carries_no_vendor_text() {
         other => panic!("not a vendor rejection: {other:?}"),
     }
 }
+
+/// via-8w4 (C2 §2 failure text): a failed result's unread members never
+/// reach the outward vendor data, and its stop reason only as a safe
+/// token; a successful result keeps both as before.
+#[test]
+fn failed_result_keeps_only_typed_metadata() {
+    let leak = format!("Incorrect API key provided: {KEY_FRAGMENT}");
+    let failed = result_line(&json!({"is_error":true,"terminal_reason":"api_error",
+        "stop_reason":leak,"errorMessage":leak,"result":null}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), failed]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.vendor_stop_reason, "unknown");
+    let vendor = terminal
+        .vendor
+        .as_ref()
+        .map(|raw| raw.get().to_owned())
+        .unwrap_or_default();
+    assert!(!vendor.contains(KEY_FRAGMENT), "{vendor}");
+    assert!(vendor.contains("cache_creation_input_tokens"), "{vendor}");
+    let completed = result_line(&json!({"stop_reason":"end_turn","errorMessage":"kept"}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), completed]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.vendor_stop_reason, "end_turn");
+    let vendor = terminal
+        .vendor
+        .as_ref()
+        .map(|raw| raw.get().to_owned())
+        .unwrap_or_default();
+    assert!(vendor.contains("\"errorMessage\":\"kept\""), "{vendor}");
+}

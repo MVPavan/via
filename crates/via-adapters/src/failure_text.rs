@@ -7,6 +7,9 @@
 
 use serde_json::Value;
 
+/// The value that replaces a vendor stop reason that is no token.
+pub(crate) const UNKNOWN: &str = "unknown";
+
 /// The longest token VIA copies.
 const TOKEN_MAX: usize = 64;
 

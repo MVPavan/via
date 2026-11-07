@@ -454,13 +454,11 @@ impl Normalizer {
                 reason
                     .as_deref()
                     .and_then(failure_text::token)
-                    .unwrap_or("unknown")
+                    .unwrap_or(failure_text::UNKNOWN)
                     .to_owned(),
-                // C2 §2 failure text (via-8w4): only a safe reason token.
-                Some(match reason.as_deref().and_then(failure_text::token) {
-                    Some(reason) => format!("interrupted:{reason}"),
-                    None => "interrupted".to_owned(),
-                }),
+                // C2 §2 failure text (via-8w4): one fixed code; the reason,
+                // as a safe token, is the vendor stop reason.
+                Some("interrupted".to_owned()),
                 Some(ClassHint::VendorError),
                 Some("OpenCode execution was interrupted".into()),
             ),

@@ -836,7 +836,7 @@ and delivery still waits for the execution rule above.
 | `failed{error}` | `Failed`; `vendor_code` = `error.type` when it is a C2 §2 safe token (else none), class hint §12; no vendor message text, which can echo project provider configuration (§4.3) | E29, E33 |
 | `interrupted{reason:"user"}` after VIA's interrupt for this turn | `Interrupted` (acknowledgement, §7.4) | E24 |
 | `interrupted{reason:"shutdown"}` after VIA's successful decline of a **permission** request correlated to this turn by `callID` | `Completed`, `Other`, decline recorded (VO1 b parity; owner Q5) | E27 |
-| any other `interrupted`, including `shutdown` after only a form decline | `Failed`, `vendor_error`, `vendor_code:"interrupted:<reason>"`, `vendor_stop_reason:<reason>`; a reason that is no C2 §2 safe token gives `vendor_code:"interrupted"` and `vendor_stop_reason:"unknown"` | E28 |
+| any other `interrupted`, including `shutdown` after only a form decline | `Failed`, `vendor_error`, `vendor_code:"interrupted"`, `vendor_stop_reason:<reason>` when it is a C2 §2 safe token, else `"unknown"` | E28 |
 | `session.inbox.cancelled` of the turn's caller ID, never delivered | input-cancellation terminal (§7.4) | E49 |
 
 A cancel racing a natural `succeeded` or `failed` keeps the natural

@@ -718,10 +718,7 @@ async fn oc07_deferred_shutdown_survives_loss_without_decline_proof() {
     assert!(consumer.await.unwrap());
     let terminal = sealed.terminal.unwrap();
     assert_eq!(terminal.status, VendorTerminalStatus::Failed);
-    assert_eq!(
-        terminal.vendor_code.as_deref(),
-        Some("interrupted:shutdown")
-    );
+    assert_eq!(terminal.vendor_code.as_deref(), Some("interrupted"));
     let mut denied = 0;
     while let Ok(item) = receiver.try_recv() {
         if matches!(item.item.observation, Observation::ActionDenied(_)) {

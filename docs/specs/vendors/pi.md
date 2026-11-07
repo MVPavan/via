@@ -540,7 +540,7 @@ auto-retried errors before a later success are superseded (E28).
 | `aborted`, or `error` with `errorMessage` exactly `"This operation was aborted"` | With VIA's abort and its paired successful reply: `Interrupted` (§7). Without VIA's abort: `Failed`, `vendor_error` |
 | `error`, otherwise | `Failed`; class hint below; `detail` per §5.4 |
 | `toolUse` | Protocol: no terminating tool exists in this recipe |
-| `deferred`, `pending`, anything else | `Failed`, canonical `stop_reason: other`, class hint `vendor_error`, `vendor_stop_reason` kept |
+| `deferred`, `pending`, anything else | `Failed`, canonical `stop_reason: other`, class hint `vendor_error`, `vendor_stop_reason` kept when it is a C2 §2 safe token, else `unknown` |
 
 **Final text** is the text blocks of the terminal message when `stopReason`
 is `stop` or `length`, sent as completed C2 `final_text` pieces (as

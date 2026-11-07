@@ -694,7 +694,7 @@ impl Normalizer {
             at,
             status,
             stop_reason,
-            vendor_stop_reason: result.stop_reason.clone().unwrap_or_default(),
+            vendor_stop_reason: stop_reason_of(result),
             detail: result.is_error.then(|| {
                 detail(
                     "Claude reported a failed turn",
@@ -936,6 +936,18 @@ fn cut(text: &str, max: usize) -> String {
     text[..end].to_owned()
 }
 
+/// The result's vendor stop reason: on a failed result only a safe token,
+/// else `unknown` (C2 §2 failure text, via-8w4).
+fn stop_reason_of(result: &ResultMessage) -> String {
+    let reason = result.stop_reason.as_deref().unwrap_or_default();
+    if !result.is_error || reason.is_empty() {
+        return reason.to_owned();
+    }
+    failure_text::token(reason)
+        .unwrap_or(failure_text::UNKNOWN)
+        .to_owned()
+}
+
 /// A failure's detail (C2 §2 failure text, via-8w4): VIA's `lead` with
 /// the result's API status and the safe `code`; the result text and error
 /// lines are vendor text and never copied.
@@ -993,7 +1005,8 @@ fn usage(usage: &ResultUsage) -> Result<UsageSample, &'static str> {
 /// Packet §5 vendor data, within [`VENDOR_MAX`] encoded: a synthetic
 /// refusal's category (`refusal_category`), the cache-creation
 /// count, a non-null `fallback_credit`, each model's `costBasis`, then
-/// the result's unread members under `extra` (the first [`EXTRA_MAX`]).
+/// the result's unread members under `extra` (the first [`EXTRA_MAX`];
+/// none on a failed result, C2 §2 failure text).
 /// Each member is kept only if it still fits, so one oversized member
 /// drops alone (review r1 #12). Raw values are copied verbatim, never
 /// parsed (review r2 #3); `None` when nothing is kept.
@@ -1034,7 +1047,11 @@ fn vendor_data(result: &ResultMessage, refusal_category: Option<&str>) -> Option
             known.pop();
         }
     }
-    for (name, value) in result.extra.iter().take(EXTRA_MAX) {
+    // C2 §2 failure text (via-8w4): a failed result's unread members are
+    // where a vendor would put error text, so they stay private; only the
+    // typed metadata above is published.
+    let unread = if result.is_error { 0 } else { EXTRA_MAX };
+    for (name, value) in result.extra.iter().take(unread) {
         let Some(name) = key(name) else { continue };
         extra.push((name, value.get().to_owned()));
         if !fits(&known, &extra) {

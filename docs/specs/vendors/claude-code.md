@@ -553,8 +553,14 @@ via-8w4). `detail` is VIA's `Claude reported a failed turn`, and a
 pre-init rejection's text `Claude rejected the turn before accepting it`,
 each with `api_error_status` and the vendor code when it is a safe token
 (for example `Claude reported a failed turn (status 401, code
-authentication_failed)`); a code that is no token is dropped. The vendor's
-text stays in its transcript and the turn's `stderr.log`. The synthetic
+authentication_failed)`); a code that is no token is dropped. A failed
+result's `stop_reason` reaches `vendor_stop_reason` only as a safe token
+(else `unknown`), and its unread members never reach `vendor` data; only
+the typed metadata above does. This text arrives on stdout, which VIA
+parses and does not keep: it stays in Claude's own session transcript
+(the `transcript` hint). VIA keeps the vendor's stderr in the turn's
+private `stderr.log`, which holds error text only when Claude also writes
+it there. The synthetic
 assistant message stays excluded from final text and progress. Other
 errors → Failed `vendor_error`, except exact fixture-backed auth/rate-limit/
 context/budget codes; never infer classes from free-text substrings. Host exit

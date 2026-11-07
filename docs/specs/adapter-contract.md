@@ -281,11 +281,21 @@ Contract points:
   bounded JSON body (at most 16 KiB; any other shape gives status only, or
   nothing, and never fails the turn), inside VIA's own wording, for example
   `Codex reported a failed turn (status 401, type invalid_request_error,
-  code httpConnectionFailed)`. A code that is no token is dropped. Class
-  hints come from status and code, never text. Raw vendor text stays where
-  vendor output already lives: the turn's private evidence folder
+  code httpConnectionFailed)`. A code that is no token is dropped. A failed
+  turn's `vendor_stop_reason` passes the same grammar, else `unknown`; a
+  failed result's unread vendor members stay out of `vendor` data (Claude).
+  Class hints come from status and code, never text. Raw vendor text stays
+  where vendor output already lives: the turn's private evidence folder
   (`stderr.log`, `undecoded.bin`, 0700/0600) and the vendor's own
   transcript; Core, C1 events and the daemon log receive only the above.
+  Stated limits (owner triage, via-8w4 r1): the grammar proves a value is a
+  token, not that it is no secret; vendors send enumerated codes, and an
+  allowlist would drop real codes across many providers. The rule covers
+  vendor error text only: version-probe output and integration IDs
+  (OpenCode handshake and credential diagnostics) and `action.denied`
+  records, which name the denied action by contract, are separate
+  concerns. Route message types' derived `Debug` prints vendor text, and no
+  production sink formats them.
 - **Delayed vendor identity.** `open_session` is logical: it performs no
   vendor I/O. Vendor session creation or reopening (Codex
   `thread/start`/`thread/resume`, OpenCode `POST /api/session` or the `GET /api/session/{id}` readback, Claude
