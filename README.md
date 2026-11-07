@@ -74,6 +74,14 @@ via close "$SESSION" --handle-file handle
 Use `via describe --harness <h> --model <m> --bound full --network` to see
 what a route supports before running anything; it starts no agent.
 
+## Coordinating agents
+
+[`skills/via-coordinator`](skills/via-coordinator/SKILL.md) is an agent skill
+for a coding agent that delegates work to other agents through VIA: worker
+briefs, parallel launches, reading the envelope, review rounds on the same
+session, and cleanup. Copy the folder into your harness's skills directory
+(for Claude Code, `~/.claude/skills/`).
+
 ## Roadmap
 
 In the pipeline, not yet released:
@@ -95,6 +103,8 @@ In the pipeline, not yet released:
   warnings, errors and known limitations.
 - [Public API (C1)](docs/specs/via-api-v1.md): the JSON-RPC contract the CLI
   speaks.
+- [Coordinator skill](skills/via-coordinator/SKILL.md): delegating to agents
+  through VIA.
 - [Design record](docs/brainstorms/README.md).
 
 ## License
