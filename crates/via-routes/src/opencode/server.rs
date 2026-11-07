@@ -35,6 +35,14 @@ const LOSS_STOP: Duration = Duration::from_secs(5);
 /// The bound on the stdout reader's join once the generation ended.
 const FINISH: Duration = Duration::from_secs(2);
 
+/// §9: the events the read loop dispatches before it yields to the runtime
+/// once (bead via-u6h). The event stream returns the events a read already
+/// holds without waiting, so a streamed answer (thousands of small deltas)
+/// would otherwise be dispatched into a session's lane in one run, before
+/// its consumer is scheduled. Yielding waits on no consumer: it gives the
+/// woken consumers a scheduling opportunity, not a guarantee.
+const DISPATCH_QUANTUM: usize = 16;
+
 /// How a generation ended.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GenerationEnd {
@@ -356,6 +364,7 @@ async fn read(
     tasks: &mut JoinSet<()>,
 ) -> LossCause {
     let mut stdout_open = true;
+    let mut dispatched = 0;
     loop {
         let activity = server.activity.notified();
         tokio::pin!(activity);
@@ -395,7 +404,14 @@ async fn read(
                     server.events.fetch_add(1, Ordering::Relaxed);
                     let at = Instant::now();
                     match events::decode(event.data()) {
-                        Ok(event) => server.routing().dispatch(event, at),
+                        Ok(event) => {
+                            server.routing().dispatch(event, at);
+                            dispatched += 1;
+                            if dispatched == DISPATCH_QUANTUM {
+                                dispatched = 0;
+                                tokio::task::yield_now().await;
+                            }
+                        }
                         Err(error) => {
                             let generation = matches!(error, DecodeError::Generation);
                             let failed = server.routing().malformed(error).is_err();

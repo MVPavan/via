@@ -1156,8 +1156,9 @@ struct Registration { lease: LeaseId, generation: u64, lane: IngressLane }
 **Route side.**
 - Driver close posts `Close { lease }` to the connection task, applied in
   decode order: the cutoff. Items decoded before it are the admitted
-  prefix, already in the registration's lane (≤ 16 messages / 8 MiB,
-  item 9.3).
+  prefix, already in the registration's lane (≤ `LANE_MESSAGES`, 128
+  messages, and `LANE_BYTES`, 8 MiB + `LANE_OVERHEAD`; item 9.3; 16
+  messages before via-u6h).
 - **Route delivery barrier:** the normalizer hands the prefix to the C2
   observation sink, bounded by `close_deadline − 500 ms`. The C2 10 s
   no-drain timer stays in force during close as everywhere (F14); the
@@ -1412,9 +1413,10 @@ failed the shared connection `protocol`, every session on it.
   connection (`via_wire::InboundBounds`, set through `WireSignals`).
 - **What the line must also fit through.** Each per-thread lane holds one
   maximal message and its bookkeeping (`LANE_BYTES` = 8 MiB +
-  `LANE_OVERHEAD`, 16 messages; the 5 KiB is 16 entries at a `Start`
-  marker's 256 B plus a retention's 64 B, so a maximal early message is
-  retained and its turn's markers still fit; review cfix-1 #1); the connection's
+  `LANE_OVERHEAD`, 128 messages since via-u6h, 16 before; the 40 KiB is
+  128 entries at a `Start` marker's 256 B plus a retention's 64 B, so a
+  maximal early message is retained and its turn's markers still fit; it
+  is an accounting allowance, never allocated; review cfix-1 #1); the connection's
   staging keeps runtime §8's 4 MiB for ordinary traffic plus one maximal
   message: **12 MiB** (`codex::INBOUND`). The lanes still count against
   that staging, so the server's memory is bounded by it, not by the sum
@@ -1728,6 +1730,18 @@ server-request replies.
 - **Route (X3):** the demux peeks the routing fields, drops that parse,
   and enqueues the raw message with its permit into the ingress lane; the
   normalizer decodes it when it consumes it and drops the permit after.
+- **Bursts and the trade-off (via-u6h).** The connection task routes what
+  Wire has already read without waiting and yields to the runtime every
+  `ROUTE_QUANTUM` (16) routed messages, so the woken consumers can run
+  between quanta; a lane holds `LANE_MESSAGES` (128) to absorb what still
+  accumulates before its consumer is scheduled (at most 73 measured under
+  heavy CPU contention). Since lane messages keep their permits, a stuck
+  consumer has two outcomes. Its lane passing 128 fails only its own
+  generation (lane `Overflow`). Lanes holding the whole staging between
+  them, eight at 128 or many each holding fewer, fail the connection
+  `overflow` at the next message, every session on it ending `Lost`.
+  `blocked_lanes_fail_only_their_own_sessions` and
+  `blocked_lanes_holding_the_staging_fail_the_connection` pin both.
 
 **Tests that fail first.**
 - X2 (Wire, harness-free): `withdraw_queued_keeps_stdin_open`;

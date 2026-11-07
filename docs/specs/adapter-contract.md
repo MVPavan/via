@@ -572,9 +572,18 @@ cannot commit a terminal envelope ahead of earlier data. Sticky health failure
 and cleanup evidence remain deliverable when observations are saturated.
 
 For shared-server routes (Codex threads over stdio, OpenCode sessions over
-SSE), Route partitions its existing 1,024-message/4 MiB message staging into
-per-thread or per-session ingress lanes capped at 16 messages/1 MiB, before
-C2 observations. This adds no extra buffer tier. The first full lane
+SSE), Route partitions its existing message staging (Codex 1,024 messages/12 MiB
+per connection, OpenCode 1,024 messages/4 MiB per server generation) into
+per-thread or per-session ingress lanes (Codex 128 messages/8 MiB + 40 KiB,
+`vendors/codex.md` §5; OpenCode 128 messages/1 MiB, `vendors/opencode.md` §9),
+before C2 observations. This adds no extra buffer tier. A lane is sized for a
+streamed answer's bursts, and the routing loop yields to the runtime every
+16 routed messages so the woken consumers can run (via-u6h). A lane's
+messages keep their staging permits until consumed, so the two failures
+trade off: a lane whose consumer stops taking fails only its own generation
+when it passes its bound, but lanes holding the staging between them (eight
+stuck at 128, or many each holding fewer) exhaust it, and the next message
+fails the connection, every session on it, `overflow`. The first full lane
 immediately quarantines that thread generation and latches the driver's sticky
 `ObservationOverflow` health. The lane generation, the original triggering
 turn, the first unqueued message reference and the saturating omitted count

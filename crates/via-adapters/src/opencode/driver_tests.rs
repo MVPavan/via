@@ -779,3 +779,82 @@ fn oc05_c2_settled_input_first_late_delivery_admits_successor_without_resend() {
 fn oc05_c2_settled_input_late_cancel_admits_successor_without_resend() {
     run(settled_before_first_delivery(true));
 }
+
+/// Bead via-u6h (`OpenCode`; review r1 #4): a healthy turn streams a long
+/// answer as thousands of small SSE events. The event stream returns every
+/// event a read already holds without waiting, so they are dispatched into
+/// the session's lane in a batch before its consumer is scheduled. Here
+/// 2,000 deltas (a quarter of them reasoning) come in one emission, then
+/// a 68 KiB final text and the success. The turn completes with every
+/// delta and its whole final text, nothing lost. On the base (a
+/// 16-message lane, no dispatch yield) the lane overflowed.
+#[test]
+fn oc_a_healthy_sse_delta_burst_completes() {
+    run(async {
+        const DELTAS: usize = 2_000;
+        let rig = Rig::new(&json!({}));
+        let cwd = rig.root().to_str().unwrap().to_owned();
+        let answer = "x".repeat(68 * 1024);
+        let mut emit = success();
+        let terminal = emit.pop().unwrap();
+        emit.push(event(
+            "session.step.started",
+            &json!({"sessionID":"$SESSION","assistantMessageID":"$INPUT:a"}),
+        ));
+        for n in 0..DELTAS {
+            let kind = if n % 4 == 3 {
+                "session.reasoning.delta"
+            } else {
+                "session.text.delta"
+            };
+            emit.push(event(
+                kind,
+                &json!({"sessionID":"$SESSION","assistantMessageID":"$INPUT:a",
+                    "delta":format!(" tok{n}")}),
+            ));
+        }
+        emit.extend([
+            event(
+                "session.text.ended",
+                &json!({"sessionID":"$SESSION","assistantMessageID":"$INPUT:a",
+                    "ordinal":0,"text":answer}),
+            ),
+            event(
+                "session.step.ended",
+                &json!({"sessionID":"$SESSION","assistantMessageID":"$INPUT:a",
+                    "finish":"stop","tokens":{"input":11,"output":7,"reasoning":0,
+                        "cache":{"read":2,"write":0}},"cost":0.25}),
+            ),
+            terminal,
+        ]);
+        rig.fixture(&fixture(&cwd, emit));
+        row(&rig, 1, "running");
+        let mut lane = Lane::open(&rig, false);
+        let (end, seen) = lane.turn(1, None, Duration::from_secs(30)).await;
+        lane.close().await;
+        rig.finish().await;
+        assert!(end.outcome.is_ok(), "{:?}, {:?}", end.outcome, end.loss);
+        assert_eq!(end.loss, None, "nothing lost");
+        assert_eq!(
+            end.terminal.as_ref().map(|terminal| terminal.status),
+            Some(VendorTerminalStatus::Completed)
+        );
+        let model = seen
+            .iter()
+            .filter(|item| matches!(&item.observation, Observation::Progress(marks) if marks.model))
+            .count();
+        let text: String = seen
+            .iter()
+            .filter_map(|item| {
+                if let Observation::FinalText(piece) = &item.observation {
+                    Some(piece.as_str())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(model, DELTAS, "every delta observed");
+        assert_eq!(text.len(), answer.len());
+        assert!(text == answer, "the whole final text");
+    });
+}

@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use via_routes::opencode::router::LANE_MESSAGES;
 
 async fn until(mut predicate: impl FnMut() -> bool, bound: Duration) -> bool {
     let by = tokio::time::Instant::now() + bound;
@@ -1085,7 +1086,7 @@ fn overflow_fixture(cwd: &str, input: OverflowInput) -> Value {
         ]);
     }
     events.push(json!({"pause_ms":500}));
-    for _ in 0..20 {
+    for _ in 0..LANE_MESSAGES + 4 {
         events.push(if input == OverflowInput::Delivered {
             event(
                 "session.text.delta",

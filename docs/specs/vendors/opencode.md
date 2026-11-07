@@ -957,7 +957,7 @@ keep the lane-order outcome below.
 |---|---|---|
 | SSE line and assembled event | 1 MiB | server generation `overflow` |
 | Route staging | 1,024 messages / 4 MiB per server | server generation `overflow` |
-| Per-session ingress lane | 16 messages / 1 MiB, within staging | lane overflow (below) |
+| Per-session ingress lane | 128 messages / 1 MiB, within staging; the read loop yields every 16 dispatched events (via-u6h) | lane overflow (below) |
 | C2 observations | 1,024 items / 4 MiB per session, 10 s stall | lane overflow |
 | Prompt admission (`check_turn`, `plan`) | `json_len(prompt) + json_len(cwd) ≤ 1,048,576 − 8,192` | `invalid_params` naming `prompt` |
 | Instruction entry | 262,144 encoded value bytes (§5) | `invalid_params` naming `instructions` |
@@ -1008,6 +1008,24 @@ aggregate, not per turn. Retained memory is therefore at most the 9,344
 counted items above times 1 KiB plus the 8 MiB correlation bound, about
 17 MiB per server before allocator overhead. Long-run memory is a
 qualification item (§13).
+
+**Ingress bursts (via-u6h).** A streamed answer arrives as thousands of
+small SSE events, and the event stream returns what a read already holds
+without waiting, so the read loop dispatches every 16 events
+(`DISPATCH_QUANTUM`) and then yields to the runtime, giving the woken
+consumers a chance to run; the 128-message lane absorbs what accumulates
+while a consumer lags (measured high-water 16 on a current-thread
+runtime, up to 61 on four workers). At 16 messages without the yield a
+healthy 2,000-delta burst overflowed the lane (the scripted regression
+`oc_a_healthy_sse_delta_burst_completes`). A burst larger than the lane,
+already read while its consumer is starved (every CPU busy), still
+overflows it and fails honestly. The trade-off is Codex's: lane
+items keep their staging permits, so a lane whose consumer stops taking
+fails only its own session when it passes 128 messages or 1 MiB, while
+lanes holding the staging between them (eight at 128 messages, or four at
+1 MiB) exhaust it and fail the generation, every session on it,
+`overflow`. The adapter's pre-acceptance and deferred-permission bounds
+reuse the lane count, so they are 128 as well.
 
 **Lane overflow** is exactly Codex's rule (C2 §4): sticky driver overflow
 with `ObservationLoss`; a terminal admitted before the overflow is kept;

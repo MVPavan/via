@@ -3845,6 +3845,11 @@ fn codex_interrupt_settles_at_terminal() {
     variant(name, &replay, &expect).unwrap();
 }
 
+/// The messages a Codex thread's ingress lane holds
+/// (`via_routes::codex::LANE_MESSAGES`, bead via-u6h): a burst past it
+/// overflows the lane.
+const LANE_MESSAGES: usize = 128;
+
 /// `count` deltas naming the turn's vendor ID, as before its start's
 /// reply maps it.
 fn early_burst(count: usize) -> Vec<Value> {
@@ -3883,7 +3888,7 @@ fn codex_idle_overflow_latches_health() {
     let reopen = step_with(&missing, "\"method\":\"thread/resume\"").unwrap();
     let completed = step_with(&replay, "\"method\":\"turn/completed\"").unwrap();
     let mut inserted = vec![missing["steps"][reopen].clone()];
-    inserted.extend(status_burst(20));
+    inserted.extend(status_burst(LANE_MESSAGES + 4));
     inserted.push(missing["steps"][reopen + 1].clone());
     for (offset, step) in inserted.into_iter().enumerate() {
         steps(&mut replay)
@@ -3925,7 +3930,7 @@ fn codex_overflow_interrupts_and_is_uncertain() {
         json!({"await_signal": {"signal": "SIGUSR1"}}),
         replay["steps"][delta].clone(),
     ];
-    tail.extend(status_burst(20));
+    tail.extend(status_burst(LANE_MESSAGES + 4));
     tail.push(json!({"expect": {
         "line": {"method": "turn/interrupt", "params": {"threadId": THREAD, "turnId": TURN}},
         "within_ms": 2000,
@@ -4085,9 +4090,13 @@ fn codex_rejected_sample_after_the_terminal() {
     turn["usage"] = json!({"from": "samples", "input_tokens": 100, "cached_input_tokens": 0,
         "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 100,
         "scope": "turn"});
-    expect["sessions"]["main"]["close"] = json!({
-        "mode": "graceful", "vendor_closed": false, "cleanup": "uncertain",
-    });
+    // No stated close: the connection's routing quantum (via-u6h) can let
+    // the turn settle between the burst's two lines, as two reads would,
+    // so whether a close follows the rejection's connection failure is
+    // scheduling. The close after that failure is
+    // `codex_uncorrelated_usage_fails_the_connection`'s and
+    // `codex_terminal_after_a_rejected_sample`'s.
+    expect["sessions"]["main"]["close"] = Value::Null;
     variant(name, &replay, &expect).unwrap();
 }
 
@@ -4224,7 +4233,7 @@ fn codex_overflow_before_the_second_sample() {
         json!({"await_signal": {"signal": "SIGUSR1"}}),
         replay["steps"][delta].clone(),
     ];
-    tail.extend(status_burst(20));
+    tail.extend(status_burst(LANE_MESSAGES + 4));
     tail.push(token_usage(50));
     tail.push(json!({"expect": {
         "line": {"method": "turn/interrupt", "params": {"threadId": THREAD, "turnId": TURN}},
@@ -4489,7 +4498,7 @@ fn codex_overflow_before_acceptance() {
     let answer = replay["steps"][start + 1].clone();
     let mut resumed = missing["steps"][reopen].clone();
     resumed["expect"]["within_ms"] = json!(2000);
-    let mut tail = early_burst(20);
+    let mut tail = early_burst(LANE_MESSAGES + 4);
     tail.push(resumed);
     tail.push(answer);
     tail.push(json!({"expect": {
@@ -4520,9 +4529,9 @@ fn codex_overflow_before_acceptance() {
 }
 
 /// x.3.2 X3 fix r3 #2, through the driver: the turn's normalizer is held
-/// delivering a delta while `turn/completed` and sixteen thread messages
-/// arrive, so the lane overflows and the turn's wait cuts at the overflow;
-/// its settlement is held (a failpoint) until the normalizer retained the
+/// delivering a delta while `turn/completed` and a lane's worth of thread
+/// messages arrive, so the lane overflows and the turn's wait cuts at the
+/// overflow; its settlement is held (a failpoint) until the normalizer retained the
 /// terminal. The terminal stands (C1 §7.6), but the overflow still makes
 /// the cleanup uncertain and writes the generation's cleanup interrupt
 /// (the fake expects it).
@@ -4551,7 +4560,7 @@ fn codex_overflow_beside_a_retained_terminal() {
         replay["steps"][delta].clone(),
         replay["steps"][completed].clone(),
     ];
-    tail.extend(status_burst(16));
+    tail.extend(status_burst(LANE_MESSAGES));
     tail.push(json!({"expect": {
         "line": {"method": "turn/interrupt", "params": {"threadId": THREAD, "turnId": TURN}},
         "within_ms": 6000,

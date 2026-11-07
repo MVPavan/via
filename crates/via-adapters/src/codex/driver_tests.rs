@@ -87,8 +87,22 @@ impl Rig {
         tokio::sync::mpsc::Receiver<Admitted>,
         CancellationToken,
     ) {
+        self.session_as("s_000000000001", THREAD)
+    }
+
+    /// [`Self::session`] of session `id`, whose identity confirmed
+    /// `thread`.
+    fn session_as(
+        &self,
+        id: &str,
+        thread: &str,
+    ) -> (
+        Arc<SessionDriver>,
+        tokio::sync::mpsc::Receiver<Admitted>,
+        CancellationToken,
+    ) {
         let spec = SessionSpec {
-            session_id: SessionId::try_from("s_000000000001").unwrap(),
+            session_id: SessionId::try_from(id).unwrap(),
             model: MODEL.to_owned(),
             instructions: None,
             initial_bound: Some(full()),
@@ -99,7 +113,7 @@ impl Rig {
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },
-            confirmed_vendor_session_id: Some(THREAD.to_owned()),
+            confirmed_vendor_session_id: Some(thread.to_owned()),
             allow_untested: false,
         };
         let session = SessionRef {
@@ -198,7 +212,12 @@ fn run_timed(
 
 /// The vendor's reply opening [`THREAD`] with the session's settings.
 fn thread_reply(id: &Value) -> Value {
-    json!({"id": id, "result": {"thread": {"id": THREAD}, "model": MODEL, "cwd": CWD,
+    thread_reply_of(id, THREAD)
+}
+
+/// The vendor's reply opening `thread` with the session's settings.
+fn thread_reply_of(id: &Value, thread: &str) -> Value {
+    json!({"id": id, "result": {"thread": {"id": thread}, "model": MODEL, "cwd": CWD,
         "approvalPolicy": "never", "approvalsReviewer": "user",
         "sandbox": {"type": "dangerFullAccess"}}})
 }
@@ -1679,4 +1698,339 @@ async fn a_clean_acquisition_closes_quiescent() {
     let (driver, _observations) = rig.driver();
     stopped_acquisition(&driver, 1, None).await;
     assert_eq!(closed(&driver).await.cleanup, crate::Cleanup::Quiescent);
+}
+
+/// Session `k`'s thread (from 1; session 1's is [`THREAD`]).
+fn thread_of(k: usize) -> String {
+    format!("019a0000-0000-7000-8000-{:012}", 100_000 + k)
+}
+
+/// Session `k`'s vendor ID of its turn `t` (from 0; session 1's first is
+/// [`TURN_A`]).
+fn turn_of(k: usize, t: usize) -> String {
+    format!("019a0000-0000-7000-8000-{:012}", 200_000 + 100 * t + k)
+}
+
+/// What one session's Core side saw, by vendor turn: its model-progress
+/// observations (one per delta) and its final text.
+#[derive(Default)]
+struct Streamed {
+    model: std::collections::HashMap<String, usize>,
+    text: std::collections::HashMap<String, String>,
+}
+
+type Seen = Arc<std::sync::Mutex<Streamed>>;
+
+/// Reads the session's observations as they come, counting its model
+/// progress and joining its final text, by vendor turn.
+fn streamed(mut receiver: tokio::sync::mpsc::Receiver<Admitted>) -> (JoinHandle<()>, Seen) {
+    let seen = Seen::default();
+    let kept = Arc::clone(&seen);
+    let task = tokio::spawn(async move {
+        while let Some(admitted) = receiver.recv().await {
+            let turn = admitted
+                .item
+                .vendor_turn
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default();
+            let mut kept = kept.lock().unwrap();
+            if let crate::Observation::Progress(marks) = &admitted.item.observation {
+                if marks.model {
+                    *kept.model.entry(turn).or_default() += 1;
+                }
+            } else if let crate::Observation::FinalText(piece) = admitted.item.observation {
+                kept.text.entry(turn).or_default().push_str(&piece);
+            }
+        }
+    });
+    (task, seen)
+}
+
+/// How many deltas of vendor turn `turn` `seen` counted.
+fn deltas_seen(seen: &Seen, turn: &str) -> usize {
+    seen.lock().unwrap().model.get(turn).copied().unwrap_or(0)
+}
+
+/// How many bytes of vendor turn `turn`'s final text `seen` joined.
+fn text_seen(seen: &Seen, turn: &str) -> usize {
+    seen.lock().unwrap().text.get(turn).map_or(0, String::len)
+}
+
+/// Waits until `done`, or `running` ended, or 10 s passed.
+async fn until(mut done: impl FnMut() -> bool, running: &Running) {
+    let by = Instant::now() + Duration::from_secs(10);
+    while !done() && !running.task.is_finished() && Instant::now() < by {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+/// One model-output delta of `thread`'s `turn`, at Codex's realistic size
+/// (about 200 B: two UUIDs, an item ID and a token); every fourth is a
+/// reasoning delta.
+fn stream_delta(thread: &str, turn: &str, n: usize) -> Vec<u8> {
+    let method = if n % 4 == 3 {
+        "item/reasoning/summaryTextDelta"
+    } else {
+        "item/agentMessage/delta"
+    };
+    let line = json!({"method": method, "params": {"threadId": thread, "turnId": turn,
+        "itemId": format!("msg_{turn}"), "delta": format!(" tok{n}")}});
+    let mut bytes = serde_json::to_vec(&line).unwrap();
+    bytes.push(b'\n');
+    bytes
+}
+
+/// A final answer of exactly `bytes` bytes, naming `who`.
+fn answer_of(who: &str, bytes: usize) -> String {
+    let mut answer = format!("{who}:");
+    answer.push_str(&"x".repeat(bytes - answer.len()));
+    answer
+}
+
+/// The siblings' final answers in D5 were about 68 KB.
+const ANSWER_BYTES: usize = 68 * 1024;
+
+/// One streaming session on the shared server.
+struct Streaming {
+    k: usize,
+    driver: Arc<SessionDriver>,
+    seen: Seen,
+    _collector: JoinHandle<()>,
+    _cancel: CancellationToken,
+}
+
+impl Streaming {
+    /// Session `k`: its driver over the rig, its first turn run and its
+    /// thread resumed and the turn accepted on `vendor`; the server is
+    /// launched (handshake) for session 1, joined for any other.
+    async fn open(rig: &Rig, vendor: &mut VendorEnds, k: usize) -> (Self, Running) {
+        let (driver, observations, cancel) = rig.session_as(&format!("s_{k:012}"), &thread_of(k));
+        let (collector, seen) = streamed(observations);
+        let prepared = driver.prepare();
+        if k > 1 {
+            assert!(
+                matches!(prepared, Prepared::Pinned(_)),
+                "{k} joins the server"
+            );
+        }
+        let running = run(&driver, 1, prepared);
+        if k == 1 {
+            vendor.handshake(USER_AGENT, &[model(MODEL)]).await;
+        }
+        let resume = read_method(vendor, "thread/resume").await;
+        assert_eq!(resume["params"]["threadId"], thread_of(k));
+        vendor
+            .emit(&thread_reply_of(&resume["id"], &thread_of(k)))
+            .await;
+        let session = Self {
+            k,
+            driver,
+            seen,
+            _collector: collector,
+            _cancel: cancel,
+        };
+        session.accept(vendor, 0).await;
+        (session, running)
+    }
+
+    /// Accepts the session's next `turn/start` as its turn `t`.
+    async fn accept(&self, vendor: &mut VendorEnds, t: usize) {
+        let start = read_method(vendor, "turn/start").await;
+        assert_eq!(start["params"]["threadId"], thread_of(self.k));
+        vendor
+            .emit(&json!({"id": start["id"],
+                "result": {"turn": {"id": turn_of(self.k, t), "status": "inProgress"}}}))
+            .await;
+    }
+
+    /// Delta `n` of the session's turn `t`.
+    fn delta(&self, t: usize, n: usize) -> Vec<u8> {
+        stream_delta(&thread_of(self.k), &turn_of(self.k, t), n)
+    }
+
+    /// Ends the session's turn `t` with its final answer `answer` and its
+    /// terminal.
+    async fn finish(&self, vendor: &mut VendorEnds, t: usize, answer: &str) {
+        let (thread, turn) = (thread_of(self.k), turn_of(self.k, t));
+        vendor
+            .emit(
+                &json!({"method": "item/completed", "params": {"threadId": thread,
+                "turnId": turn, "item": {"type": "agentMessage", "id": format!("msg_{turn}"),
+                    "text": answer, "phase": "final_answer"}}}),
+            )
+            .await;
+        vendor
+            .emit(
+                &json!({"method": "turn/completed", "params": {"threadId": thread,
+                "turn": {"id": turn, "items": [], "status": "completed"}}}),
+            )
+            .await;
+    }
+
+    /// The session's turn `t` (run as `running`) completed with nothing
+    /// lost: exactly `deltas` deltas observed and its whole final text
+    /// `answer`, once the collector took it.
+    async fn completed(&self, running: Running, t: usize, (deltas, answer): (usize, &str)) {
+        let turn = turn_of(self.k, t);
+        let end = ended(running).await;
+        let who = format!("session {} turn {t}", self.k);
+        assert!(
+            end.outcome.is_ok(),
+            "{who}: {:?}, {:?}",
+            end.outcome,
+            end.loss
+        );
+        assert_eq!(end.loss, None, "{who}: nothing lost");
+        assert_eq!(
+            end.terminal.map(|terminal| terminal.status),
+            Some(crate::VendorTerminalStatus::Completed),
+            "{who}"
+        );
+        let by = Instant::now() + Duration::from_secs(10);
+        while text_seen(&self.seen, &turn) < answer.len() && Instant::now() < by {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(deltas_seen(&self.seen, &turn), deltas, "{who}: every delta");
+        let seen = self.seen.lock().unwrap();
+        assert!(
+            seen.text.get(&turn).is_some_and(|text| text == answer),
+            "{who}: the whole final text"
+        );
+    }
+}
+
+/// Bead via-u6h (dogfood D5): a long final answer is streamed as thousands
+/// of small deltas, and the shared server's stdout reaches the connection
+/// task in bursts: one read holds a burst of one thread's deltas beside a
+/// sibling thread's, routed into the lanes before the thread's consumer is
+/// scheduled (the consumer is briefly slower than the producer). Each
+/// burst here is one write of 150 deltas of session 1's turn, a quarter of
+/// them reasoning, and 50 of session 2's turn on the same connection, 20
+/// bursts in all, each written once the last was consumed; then each turn
+/// ends with a 68 KiB final answer. Both turns complete with every delta
+/// and their whole final text, nothing lost. On the base (a 16-message
+/// lane, no routing yield) the first burst failed session 1 `overflow`.
+#[tokio::test]
+async fn a_long_streaming_turn_survives_delta_bursts() {
+    const BURSTS: usize = 20;
+    const A_PER_BURST: usize = 150;
+    const B_PER_BURST: usize = 50;
+    let rig = Rig::new();
+    let mut vendor = rig.script();
+    let (a, a_running) = Streaming::open(&rig, &mut vendor, 1).await;
+    let (b, b_running) = Streaming::open(&rig, &mut vendor, 2).await;
+    for burst in 0..BURSTS {
+        let mut bytes = Vec::new();
+        for n in 0..A_PER_BURST {
+            bytes.extend(a.delta(0, burst * A_PER_BURST + n));
+            if n % 3 == 2 {
+                bytes.extend(b.delta(0, burst * B_PER_BURST + n / 3));
+            }
+        }
+        assert!(bytes.len() < 64 * 1024, "one pipe read");
+        vendor.emit_raw(&bytes).await;
+        let (a_turn, b_turn) = (turn_of(1, 0), turn_of(2, 0));
+        until(
+            || deltas_seen(&a.seen, &a_turn) >= (burst + 1) * A_PER_BURST,
+            &a_running,
+        )
+        .await;
+        until(
+            || deltas_seen(&b.seen, &b_turn) >= (burst + 1) * B_PER_BURST,
+            &b_running,
+        )
+        .await;
+        if a_running.task.is_finished() || b_running.task.is_finished() {
+            break;
+        }
+    }
+    let answers = [answer_of("A", ANSWER_BYTES), answer_of("B", ANSWER_BYTES)];
+    assert!(answers.iter().all(|answer| answer.len() == ANSWER_BYTES));
+    a.finish(&mut vendor, 0, &answers[0]).await;
+    b.finish(&mut vendor, 0, &answers[1]).await;
+    a.completed(a_running, 0, (BURSTS * A_PER_BURST, &answers[0]))
+        .await;
+    b.completed(b_running, 0, (BURSTS * B_PER_BURST, &answers[1]))
+        .await;
+}
+
+/// Bead via-u6h (dogfood D5b: a resumed later turn on one thread; D5:
+/// competing sessions): session 1's first turn completes; then, beside the
+/// first turns of sessions 2 to 4 on the same server, its second turn on
+/// the same thread streams in waves of three consecutive writes, each
+/// about one read's worth, with no catch-up between them: 360 deltas of
+/// session 1 and 120 of each sibling per wave, 720 lines, within the
+/// connection's 1,024-message staging, so the lanes, not the staging, are
+/// what the waves test. Eight waves, then 68 KiB final answers. Every turn
+/// completes with every delta and its whole final text. On the base (a
+/// 16-message lane, no routing yield) the first wave failed session 1's
+/// turn `overflow`.
+#[tokio::test]
+async fn streaming_waves_without_catch_up_survive() {
+    const WAVES: usize = 8;
+    const WRITES: usize = 3;
+    const A_PER_WRITE: usize = 120;
+    const SIBLING_PER_WRITE: usize = 40;
+    let rig = Rig::new();
+    let mut vendor = rig.script();
+    let (a, first) = Streaming::open(&rig, &mut vendor, 1).await;
+    let short = answer_of("A1", 2048);
+    for n in 0..10 {
+        vendor.emit_raw(&a.delta(0, n)).await;
+    }
+    a.finish(&mut vendor, 0, &short).await;
+    a.completed(first, 0, (10, &short)).await;
+
+    let mut siblings = Vec::new();
+    for k in 2..=4 {
+        siblings.push(Streaming::open(&rig, &mut vendor, k).await);
+    }
+    let a_running = run(&a.driver, 2, a.driver.prepare());
+    a.accept(&mut vendor, 1).await;
+
+    let mut sent = 0;
+    for wave in 0..WAVES {
+        for write in 0..WRITES {
+            let mut bytes = Vec::new();
+            for n in 0..A_PER_WRITE {
+                bytes.extend(a.delta(1, sent + write * A_PER_WRITE + n));
+                if n % 3 == 2 {
+                    let m = (wave * WRITES + write) * SIBLING_PER_WRITE + n / 3;
+                    for (sibling, _) in &siblings {
+                        bytes.extend(sibling.delta(0, m));
+                    }
+                }
+            }
+            assert!(bytes.len() < 64 * 1024, "about one read");
+            vendor.emit_raw(&bytes).await;
+        }
+        sent += WRITES * A_PER_WRITE;
+        let a_turn = turn_of(1, 1);
+        until(|| deltas_seen(&a.seen, &a_turn) >= sent, &a_running).await;
+        let wanted = (wave + 1) * WRITES * SIBLING_PER_WRITE;
+        for (sibling, running) in &siblings {
+            let turn = turn_of(sibling.k, 0);
+            until(|| deltas_seen(&sibling.seen, &turn) >= wanted, running).await;
+        }
+        if a_running.task.is_finished() || siblings.iter().any(|(_, r)| r.task.is_finished()) {
+            break;
+        }
+    }
+
+    let answer = answer_of("A2", ANSWER_BYTES);
+    a.finish(&mut vendor, 1, &answer).await;
+    let sibling_answers: Vec<String> = siblings
+        .iter()
+        .map(|(sibling, _)| answer_of(&format!("S{}", sibling.k), ANSWER_BYTES))
+        .collect();
+    for ((sibling, _), answer) in siblings.iter().zip(&sibling_answers) {
+        sibling.finish(&mut vendor, 0, answer).await;
+    }
+    a.completed(a_running, 1, (WAVES * WRITES * A_PER_WRITE, &answer))
+        .await;
+    for ((sibling, running), answer) in siblings.into_iter().zip(&sibling_answers) {
+        sibling
+            .completed(running, 0, (WAVES * WRITES * SIBLING_PER_WRITE, answer))
+            .await;
+    }
 }

@@ -1889,8 +1889,9 @@ fn the_start_gate_has_no_stall_arm() {
     });
 }
 
-/// Sol code r1 #2, x.3.2 X3 §4.3: 15 thread messages are queued and B's
-/// `Start` fills the 16th slot, so B's reply cannot queue its `Reply`
+/// Sol code r1 #2, x.3.2 X3 §4.3: a lane's worth less one of thread
+/// messages are queued and B's `Start` fills the last slot, so B's reply
+/// cannot queue its `Reply`
 /// (the lane overflows), though the response is paired; the consumer
 /// failed the generation before the driver polls. A paired refusal then
 /// ends through the failure, launched (cleanup uncertain), never
@@ -1906,7 +1907,8 @@ async fn a_paired_reply_under_a_failed_generation() {
     use tokio_util::sync::CancellationToken;
     use via_routes::SendOutcome;
     use via_routes::codex::{
-        BoundedBytes, Lane, LaneItem, RequestId, Response, Routed, RpcError, VendorMessage,
+        BoundedBytes, LANE_MESSAGES, Lane, LaneItem, RequestId, Response, Routed, RpcError,
+        VendorMessage,
     };
 
     use super::delivery::{LossRecord, Losses, Registration};
@@ -1919,7 +1921,7 @@ async fn a_paired_reply_under_a_failed_generation() {
         let registration = Registration::new(4, SessionCap::new(&sink));
         let lane = Arc::new(Lane::default());
         let b = TurnNumber::try_from(2).unwrap();
-        for seq in 0..15 {
+        for seq in 0..LANE_MESSAGES as u64 - 1 {
             let status = b"{\"method\":\"thread/status/changed\",\"params\":{}}\n".to_vec();
             let routed = Routed {
                 staged: VendorMessage::new(BoundedBytes::try_from_message(status).unwrap()),

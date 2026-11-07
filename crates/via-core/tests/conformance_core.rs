@@ -4356,7 +4356,7 @@ fn overflow_copy(burst_line: &str) -> OverflowCopy {
     let held = gate(&mut steps);
     steps.push(original[33].clone());
     let burst = gate(&mut steps);
-    for _ in 0..20 {
+    for _ in 0..BURST {
         steps.push(json!({"emit":{"line":burst_line}}));
     }
     let after = gate(&mut steps);
@@ -4426,33 +4426,42 @@ const TAKES_AT_C1_GATE: usize = 13;
 #[cfg(feature = "test-failpoints")]
 const TAKES_BEFORE_X: usize = 18;
 
+/// The messages a Codex thread's ingress lane holds
+/// (`via_routes::codex::LANE_MESSAGES`, bead via-u6h).
+#[cfg(feature = "test-failpoints")]
+const LANE_MESSAGES: usize = 128;
+
+/// The burst lines of [`overflow_copy`]: four past the lane's bound.
+#[cfg(feature = "test-failpoints")]
+const BURST: usize = LANE_MESSAGES + 4;
+
 /// The messages the connection routes in turn 2 of [`overflow_copy`]
 /// through its burst: the `turn/start` reply, the status line,
-/// `turn/started`, `X` and the twenty burst lines.
+/// `turn/started`, `X` and the [`BURST`] lines.
 #[cfg(feature = "test-failpoints")]
-const ROUTED_THROUGH_BURST: usize = 24;
+const ROUTED_THROUGH_BURST: usize = 4 + BURST;
 
 /// `codex_bounds_overflow` (x.3.2 X5, X0 item 10 as the owner simplified
 /// it): turn 1 completes; turn 2 starts; its consumer is paused at its
-/// take of the user message's `item/started` while twenty `burst_line`s
-/// arrive, so the thread's lane drops the seventeenth and turn 2 fails
-/// `overflow`. Turn 2's envelope carries exactly one `observations_lost`
-/// warning, of generation 1, with an unknown count (`omitted: null`) and
+/// take of the user message's `item/started` while [`BURST`]
+/// `burst_line`s arrive, so the thread's lane drops the first past its
+/// bound and turn 2 fails `overflow`. Turn 2's envelope carries exactly
+/// one `observations_lost` warning, of generation 1, with an unknown count (`omitted: null`) and
 /// `first_unqueued` 1: the record merges by the earliest position (X0
 /// item 10), and the generation's quarantine notes its registration's
 /// seal, whose idle delivery took no message, so position 1 (the lane's
-/// own note is the first dropped line's decode sequence, 44, and the
-/// turn's settlement notes 27). Turn 1's envelope, the unaffected turn's,
-/// carries none and is unchanged. Returns the session and the warning's
+/// own note is the first dropped line's decode sequence, 28 plus the
+/// lane's bound, and the turn's settlement notes 27). Turn 1's envelope,
+/// the unaffected turn's, carries none and is unchanged. Returns the session and the warning's
 /// data.
 ///
 /// Turn 1's gate is released only once its consumer took every message
-/// before it: turn 1 puts eighteen items in the sixteen-message lane (its
-/// `Start` and `Reply` markers and sixteen messages), so a consumer that
-/// had taken none of its messages by the time the last three arrived
-/// overflowed the lane in turn 1 (the 0.1 s flake, reproduced under CPU
-/// load: the lane held the `Reply` and fifteen messages and dropped
-/// `turn/completed`). Every wait is an exact count, not a quiet period.
+/// before it: turn 1 puts eighteen items in its lane (its `Start` and
+/// `Reply` markers and sixteen messages), and while the lane held sixteen
+/// (before via-u6h) a consumer that had taken none of its messages by the
+/// time the last three arrived overflowed the lane in turn 1 (the 0.1 s
+/// flake, reproduced under CPU load: the lane held the `Reply` and
+/// fifteen messages and dropped `turn/completed`). Every wait is an exact count, not a quiet period.
 #[cfg(feature = "test-failpoints")]
 async fn lane_overflow(root: &Path, name: &str, burst_line: &str) -> (SessionId, Value) {
     let copy = overflow_copy(burst_line);
@@ -4481,9 +4490,9 @@ async fn lane_overflow(root: &Path, name: &str, burst_line: &str) -> (SessionId,
     assert_eq!(case.at(copy.burst).await, launch);
     case.signal(launch);
     assert_eq!(case.at(copy.after).await, launch);
-    // The connection reached the last burst line, so it routed the
-    // nineteen before it, the dropped one among them, before the
-    // consumer goes on.
+    // The connection reached the last burst line, so it routed every
+    // one before it, the dropped one among them, before the consumer
+    // goes on.
     until_counted(root, ROUTED, ROUTED_THROUGH_BURST).await;
     release_point(root, TAKE, take);
     case.signal(launch);
@@ -4578,9 +4587,9 @@ const ECHO_GATE: usize = C1_GATE - 1;
 /// two `thread/tokenUsage/updated` lines (one-based steps 22 and 27): its
 /// `turn/start` expects it and its two `userMessage` echoes carry it; the
 /// close's unsubscribe and the stdin close follow the turn's end. Without
-/// them the turn puts sixteen items in its thread's sixteen-message lane
-/// (its `Start` and `Reply` markers and fourteen messages), so it never
-/// passes the lane's message bound however far its consumer lags; with
+/// them the turn puts sixteen items in its thread's lane (its `Start` and
+/// `Reply` markers and fourteen messages), which held sixteen before
+/// via-u6h, so it never passes the lane's message bound however far its consumer lags; with
 /// them, eighteen did under CPU load. (A maximal prompt's two echoes
 /// together pass the lane's 1 MiB: they fit only while the consumer takes
 /// the first before the second is routed.)

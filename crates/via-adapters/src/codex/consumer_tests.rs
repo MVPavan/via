@@ -14,8 +14,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use via_routes::WireCleanup;
 use via_routes::codex::{
-    BoundedBytes, LANE_BYTES, Lane, LaneEnd, LaneItem, MESSAGE_BYTES, RequestId, Routed,
-    ServerRequest, VendorMessage,
+    BoundedBytes, LANE_BYTES, LANE_MESSAGES, Lane, LaneEnd, LaneItem, MESSAGE_BYTES, RequestId,
+    Routed, ServerRequest, VendorMessage,
 };
 
 use super::super::driver::{RetireGuard, with_undecoded};
@@ -747,31 +747,36 @@ async fn s9_an_early_terminal_is_the_turns_first() {
     assert!(fixture.observed().is_empty(), "the second gives nothing");
 }
 
-/// The 16 unmapped items of B the lane takes before its reply.
-fn sixteen(fixture: &Fixture) {
-    for n in 0..16 {
+/// The [`LANE_MESSAGES`] unmapped items of B the lane takes before its
+/// reply, from position 5.
+fn a_lane_full(fixture: &Fixture) {
+    for n in 0..LANE_MESSAGES {
         fixture.push(message(
             &tool_started(B, &format!("tool-{n}")),
-            5 + n,
+            5 + n as u64,
             (Some(B), None),
         ));
     }
 }
 
 /// x.3.2 X3 S12 (owner's r10 ruling): retained items keep their lane
-/// charges. After `Start(B)` was taken, 16 B items are retained and still
-/// charged; the 17th overflows the lane and the generation fails
-/// `overflow`, with no acceptance, continuity unproven, the loss from the
-/// first retained position and B's frontier never there.
+/// charges. After `Start(B)` was taken, a lane's worth of B items are
+/// retained and still charged; one more overflows the lane and the
+/// generation fails `overflow`, with no acceptance, continuity unproven,
+/// the loss from the first retained position and B's frontier never there.
 #[tokio::test]
 async fn s12_retention_overflows_the_lane() {
     for reply in [false, true] {
         let mut fixture = Fixture::new();
         let b = fixture.start(2);
         fixture.settle().await;
-        sixteen(&fixture);
+        a_lane_full(&fixture);
         fixture.settle().await;
-        assert_eq!(fixture.lane.charged().0, 16, "retained, still charged");
+        assert_eq!(
+            fixture.lane.charged().0,
+            LANE_MESSAGES,
+            "retained, still charged"
+        );
         if reply {
             // The variant: `Reply(B)` does not fit.
             let (_, pushed) = fixture
@@ -779,8 +784,9 @@ async fn s12_retention_overflows_the_lane() {
                 .push_reply(turn(2), Instant::now(), Some(B.into()));
             assert!(!pushed);
         } else {
-            let item = message(&tool_started(B, "tool-16"), 21, (Some(B), None));
-            assert!(!fixture.lane.push(item, 64), "the 17th overflows");
+            let seq = 5 + LANE_MESSAGES as u64;
+            let item = message(&tool_started(B, "tool-last"), seq, (Some(B), None));
+            assert!(!fixture.lane.push(item, 64), "one more overflows");
         }
         fixture.settle().await;
         assert_eq!(
@@ -804,31 +810,33 @@ async fn s12_retention_overflows_the_lane() {
 }
 
 /// x.3.2 X3 S12 (c) (r11 #3): an overflow beside a retained terminal. B's
-/// terminal and 14 more items are retained; the reply fits; the terminal
-/// is released and retained, the 14 frozen behind it, still charged. Two
-/// more items fit, the third overflows: B keeps its result, and the tail
-/// is the loss, from its first position.
+/// terminal and a lane's worth less two more items are retained; the
+/// reply fits; the terminal is released and retained, the tail frozen
+/// behind it, still charged. Two more items fit, the third overflows: B
+/// keeps its result, and the tail is the loss, from its first position.
 #[tokio::test]
 async fn s12c_an_overflow_beside_a_retained_terminal() {
     let fixture = Fixture::new();
     let b = fixture.start(2);
     fixture.settle().await;
     fixture.push(message(&completed(B, "completed"), 5, (Some(B), None)));
-    for n in 0..14 {
+    let tail = LANE_MESSAGES - 2;
+    for n in 0..tail {
         fixture.push(message(
             &tool_started(B, &format!("tool-{n}")),
-            6 + n,
+            6 + n as u64,
             (Some(B), None),
         ));
     }
     fixture.reply(2, Some(B));
     fixture.settle().await;
     assert!(b.delivery.decided());
-    assert_eq!(fixture.lane.charged().0, 14, "the frozen tail");
-    for seq in [20, 21] {
+    assert_eq!(fixture.lane.charged().0, tail, "the frozen tail");
+    let next = 6 + tail as u64;
+    for seq in [next, next + 1] {
         fixture.push(message(&delta(B), seq, (Some(B), Some(2))));
     }
-    let third = message(&delta(B), 22, (Some(B), Some(2)));
+    let third = message(&delta(B), next + 2, (Some(B), Some(2)));
     assert!(!fixture.lane.push(third, 64));
     fixture.settle().await;
     assert!(fixture.lane.overflowed_now());

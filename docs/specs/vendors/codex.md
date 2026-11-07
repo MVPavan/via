@@ -690,8 +690,25 @@ cut to about 1 MiB raw, and its escaped `item/completed` line can pass
 
 One blocked session normalizer must not stop dispatch to other threads or
 the decline/control paths. Partition the existing Route message staging
-into per-thread ingress lanes, each capped at 16 messages/8 MiB + 5 KiB (one
-maximal message and its markers) within the 1,024-message/12 MiB connection aggregate; this adds no buffer tier.
+into per-thread ingress lanes, each capped at 128 messages/8 MiB + 40 KiB (one
+maximal message and an accounting allowance for its markers, never
+allocated) within the 1,024-message/12 MiB connection aggregate; this adds no buffer tier.
+The count is sized for bursts. A long answer streams as thousands of
+~200 B deltas, Wire reads up to 64 KiB at once, and the connection task
+routes everything already read without waiting, so a thread's lane grows
+until its consumer is scheduled. The task therefore yields to the runtime
+every 16 routed messages (`ROUTE_QUANTUM`), which gives the woken
+consumers a chance to run but no guarantee; with it, a lane's high-water
+was at most 73 under heavy CPU contention in the scripted reproduction. A
+burst larger than the lane, already read while its consumer is starved,
+still overflows it and fails honestly.
+At 16 messages and without the yield such a burst overflowed a healthy
+turn: that is verified code behaviour, and it is the supported, not
+proven, explanation of dogfood D5 and D5b (via-u6h).
+The trade-off: lane messages keep their staging permits, so one lane whose
+consumer stops taking fails only its own generation when it passes 128,
+while eight such lanes at the bound, or many each holding fewer, exhaust
+the staging, and the next message fails the whole connection `overflow`.
 These ingress lanes precede the existing C2 observation channel. The shared
 receiver uses nonblocking ingress admission: **the first full ingress-lane
 result immediately quarantines that thread's data lane**, without waiting
