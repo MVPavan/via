@@ -50,7 +50,7 @@
           "vendor_stop_reason": "stop_sequence",
           "class_hint": "auth",
           "vendor_code": "authentication_failed",
-          "detail": "Not logged in · Please run /login",
+          "detail": "Claude reported a failed turn (code authentication_failed)",
           "cost": {
             "usd": 0,
             "scope": "session_cumulative",

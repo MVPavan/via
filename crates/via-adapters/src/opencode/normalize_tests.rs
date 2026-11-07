@@ -738,10 +738,8 @@ fn oc03_terminal_finish_and_oc11_class_hints_never_use_vendor_messages() {
         )
         .unwrap();
     assert_eq!(interrupted.status, VendorTerminalStatus::Failed);
-    assert_eq!(
-        interrupted.vendor_code.as_deref(),
-        Some("interrupted:shutdown")
-    );
+    assert_eq!(interrupted.vendor_code.as_deref(), Some("interrupted"));
+    assert_eq!(interrupted.vendor_stop_reason, "shutdown");
 }
 
 #[test]

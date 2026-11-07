@@ -242,7 +242,7 @@ fn c0_synthetic_message_is_excluded() {
     assert_eq!(terminal.vendor_stop_reason, "stop_sequence");
     assert_eq!(
         terminal.detail.as_deref(),
-        Some("Not logged in · Please run /login")
+        Some("Claude reported a failed turn (code authentication_failed)")
     );
     assert_eq!(usage_of(terminal), (Some(0), Some(0), Some(0)));
 }
@@ -275,11 +275,9 @@ fn model_refusal_keeps_its_canonical_reason() {
     assert_eq!(terminal.vendor_stop_reason, "refusal");
     assert_eq!(terminal.class_hint, Some(ClassHint::VendorError));
     assert_eq!(terminal.vendor_code.as_deref(), Some("invalid_request"));
-    assert!(
-        terminal
-            .detail
-            .as_deref()
-            .is_some_and(|detail| detail.starts_with("API Error: "))
+    assert_eq!(
+        terminal.detail.as_deref(),
+        Some("Claude reported a failed turn (code invalid_request)")
     );
     let vendor: Value = serde_json::from_str(terminal.vendor.as_ref().unwrap().get()).unwrap();
     assert_eq!(vendor["refusal_category"], "cyber");
@@ -504,11 +502,14 @@ fn terminal_classes() {
         "api_error_status":401,"result":"denied"}));
     let (_, run) = run_lines(&facts, &[init_line(NEW_SID), unauthorized]);
     assert_eq!(run.terminal().class_hint, Some(ClassHint::Auth));
-    assert_eq!(run.terminal().detail.as_deref(), Some("denied"));
+    assert_eq!(
+        run.terminal().detail.as_deref(),
+        Some("Claude reported a failed turn (status 401, code api_error)")
+    );
     assert_eq!(
         run.final_text(),
         "",
-        "an error's text is detail, never final text"
+        "an error's text is neither detail nor final text"
     );
 }
 
@@ -1292,4 +1293,87 @@ fn denial_target_reads_its_member_only() {
         })
         .collect();
     assert_eq!(targets, ["/f"]);
+}
+
+/// A key-like fragment a provider's error text can echo (via-8w4).
+const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+
+/// via-8w4 (C2 §2 failure text): a failed result whose text and error
+/// lines echo a key fragment keeps only VIA's text, with the status and
+/// the safe code; the class still comes from status and code.
+#[test]
+fn failure_detail_carries_no_vendor_text() {
+    let leak = format!("API Error: 401 Incorrect API key provided: {KEY_FRAGMENT}");
+    let failed = result_line(&json!({"subtype":"success","is_error":true,
+        "terminal_reason":"api_error","api_error_status":401,"result":leak,
+        "errors":[leak]}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), failed]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.class_hint, Some(ClassHint::Auth));
+    assert_eq!(terminal.vendor_code.as_deref(), Some("api_error"));
+    assert_eq!(
+        terminal.detail.as_deref(),
+        Some("Claude reported a failed turn (status 401, code api_error)")
+    );
+    let unsafe_code = result_line(&json!({"subtype":"success","is_error":true,
+        "terminal_reason":format!("bad key {KEY_FRAGMENT}"),"result":leak}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), unsafe_code]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.vendor_code, None);
+    assert_eq!(
+        terminal.detail.as_deref(),
+        Some("Claude reported a failed turn")
+    );
+}
+
+/// via-8w4: a pre-init rejection's text is VIA's, never the vendor's
+/// error lines.
+#[test]
+fn rejection_detail_carries_no_vendor_text() {
+    let rejected = result_line(&json!({"subtype":"error_during_execution","is_error":true,
+        "result":null,"errors":[format!("Incorrect API key provided: {KEY_FRAGMENT}")]}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[rejected]);
+    match run.end() {
+        Some(End::Rejected(StartRejected::VendorError(code, detail))) => {
+            assert_eq!(
+                code.as_ref().map(VendorCode::as_str),
+                Some("error_during_execution")
+            );
+            assert_eq!(
+                detail,
+                "Claude rejected the turn before accepting it (code error_during_execution)"
+            );
+        }
+        other => panic!("not a vendor rejection: {other:?}"),
+    }
+}
+
+/// via-8w4 (C2 §2 failure text): a failed result's unread members never
+/// reach the outward vendor data, and its stop reason only as a safe
+/// token; a successful result keeps both as before.
+#[test]
+fn failed_result_keeps_only_typed_metadata() {
+    let leak = format!("Incorrect API key provided: {KEY_FRAGMENT}");
+    let failed = result_line(&json!({"is_error":true,"terminal_reason":"api_error",
+        "stop_reason":leak,"errorMessage":leak,"result":null}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), failed]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.vendor_stop_reason, "unknown");
+    let vendor = terminal
+        .vendor
+        .as_ref()
+        .map(|raw| raw.get().to_owned())
+        .unwrap_or_default();
+    assert!(!vendor.contains(KEY_FRAGMENT), "{vendor}");
+    assert!(vendor.contains("cache_creation_input_tokens"), "{vendor}");
+    let completed = result_line(&json!({"stop_reason":"end_turn","errorMessage":"kept"}));
+    let (_, run) = run_lines(&facts(NEW_SID, false), &[init_line(NEW_SID), completed]);
+    let terminal = run.terminal();
+    assert_eq!(terminal.vendor_stop_reason, "end_turn");
+    let vendor = terminal
+        .vendor
+        .as_ref()
+        .map(|raw| raw.get().to_owned())
+        .unwrap_or_default();
+    assert!(vendor.contains("\"errorMessage\":\"kept\""), "{vendor}");
 }

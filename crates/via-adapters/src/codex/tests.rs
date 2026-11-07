@@ -590,7 +590,10 @@ fn failed_and_interrupted_terminals_map() {
     let model = terminal("c7_bad_model", "019a0000-0000-7000-8000-000000200001");
     assert_eq!(model.class_hint, Some(ClassHint::VendorError));
     assert_eq!(model.vendor_code.as_deref(), Some("other"));
-    assert!(model.detail.unwrap().contains("via-nonexistent-model"));
+    assert_eq!(
+        model.detail.as_deref(),
+        Some("Codex reported a failed turn (status 400, type invalid_request_error, code other)")
+    );
     let interrupted = terminal(
         "c3_interrupt_uncertain",
         "019a0000-0000-7000-8000-000000200001",
@@ -2166,5 +2169,59 @@ fn refusal_key_covers_vendor_args_and_each_echoed_input() {
     assert_eq!(
         key(&["--strict-config"], "gpt-5", "/work", &full),
         key(&["--strict-config"], "gpt-5", "/work", &full)
+    );
+}
+
+/// via-8w4 (C2 §2 failure text): a failed turn whose message and
+/// additional details echo a key fragment keeps only VIA's text, with the
+/// status, the body's safe `type` and the safe code; an unsafe code is
+/// dropped; the class still comes from status and code.
+#[test]
+fn failure_detail_carries_no_vendor_text() {
+    const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+    let terminal = |info: Value, message: String| {
+        let line = json!({"method": "turn/completed", "params": {"threadId": "t",
+            "turn": {"id": "u", "status": "failed",
+                "error": {"message": message, "codexErrorInfo": info,
+                    "additionalDetails": format!("key {KEY_FRAGMENT}")}}}});
+        let Incoming::Notification(mut notification) = decode(line.to_string().as_bytes()).unwrap()
+        else {
+            panic!("a notification");
+        };
+        match TurnNormalizer::new(false)
+            .observe(&mut notification, Instant::now())
+            .unwrap()
+        {
+            Step::Terminal { terminal, .. } => terminal,
+            Step::Observations(_) | Step::Activity => panic!("no terminal"),
+        }
+    };
+    let body = json!({"type": "error", "status": 401, "error": {"type": "invalid_request_error",
+        "code": "invalid_api_key",
+        "message": format!("Incorrect API key provided: {KEY_FRAGMENT}")}});
+    let auth = terminal(
+        json!({"httpConnectionFailed": {"httpStatusCode": 401}}),
+        body.to_string(),
+    );
+    assert_eq!(auth.class_hint, Some(ClassHint::Auth));
+    assert_eq!(auth.vendor_code.as_deref(), Some("httpConnectionFailed"));
+    assert_eq!(
+        auth.detail.as_deref(),
+        Some(
+            "Codex reported a failed turn (status 401, type invalid_request_error, code httpConnectionFailed)"
+        )
+    );
+    let plain = terminal(json!("unauthorized"), format!("bad key {KEY_FRAGMENT}"));
+    assert_eq!(plain.class_hint, Some(ClassHint::Auth));
+    assert_eq!(
+        plain.detail.as_deref(),
+        Some("Codex reported a failed turn (code unauthorized)")
+    );
+    let unsafe_code = terminal(json!(format!("bad {KEY_FRAGMENT}")), "m".to_owned());
+    assert_eq!(unsafe_code.vendor_code, None);
+    assert_eq!(unsafe_code.class_hint, Some(ClassHint::VendorError));
+    assert_eq!(
+        unsafe_code.detail.as_deref(),
+        Some("Codex reported a failed turn")
     );
 }

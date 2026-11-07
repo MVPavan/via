@@ -9,6 +9,7 @@ use via_routes::opencode::events::{
     EventData, ExecutionKind, InteractiveKind, StepKind, TextKind, Tokens, ToolKind, VendorError,
 };
 
+use crate::failure_text;
 use crate::{
     ClassHint, CostProvenance, CostReport, Denial, DenialKind, Observation, ProgressMarks,
     StopReason, UsageSample, VendorTerminal, VendorTerminalStatus, final_text_pieces_owned,
@@ -416,7 +417,10 @@ impl Normalizer {
                 VendorTerminalStatus::Failed,
                 StopReason::Error,
                 "failed".into(),
-                error.as_ref().map(|error| bounded(&error.code)),
+                error
+                    .as_ref()
+                    .and_then(|error| failure_text::token(&error.code))
+                    .map(str::to_owned),
                 Some(error.as_ref().map_or(ClassHint::VendorError, class_hint)),
                 Some("OpenCode execution failed".into()),
             ),
@@ -447,11 +451,14 @@ impl Normalizer {
             ExecutionKind::Interrupted => (
                 VendorTerminalStatus::Failed,
                 StopReason::Other,
-                bounded(reason.as_deref().unwrap_or("unknown")),
-                Some(format!(
-                    "interrupted:{}",
-                    bounded(reason.as_deref().unwrap_or("unknown"))
-                )),
+                reason
+                    .as_deref()
+                    .and_then(failure_text::token)
+                    .unwrap_or(failure_text::UNKNOWN)
+                    .to_owned(),
+                // C2 §2 failure text (via-8w4): one fixed code; the reason,
+                // as a safe token, is the vendor stop reason.
+                Some("interrupted".to_owned()),
                 Some(ClassHint::VendorError),
                 Some("OpenCode execution was interrupted".into()),
             ),

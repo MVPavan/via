@@ -499,7 +499,11 @@ impl<'a> Turn<'a> {
                 detail: "the server refused VIA's credentials",
             }),
             SetupError::Status { status, tag } => {
-                let code = tag.unwrap_or_else(|| format!("http_{status}"));
+                // C2 §2 failure text (via-8w4): only a safe tag token.
+                let code = tag
+                    .as_deref()
+                    .and_then(crate::failure_text::token)
+                    .map_or_else(|| format!("http_{status}"), str::to_owned);
                 self.rejected(StartRejected::VendorError(
                     Some(VendorCode::from(code)),
                     format!("{request} answered {status}"),

@@ -2130,11 +2130,23 @@ fn thread_refused(error: &RpcError, resume: bool) -> StartRejected {
     if resume && error.message.contains(NO_ROLLOUT) {
         StartRejected::SessionGone
     } else {
-        StartRejected::VendorError(
-            Some(VendorCode::from(error.code.to_string())),
-            error.message.clone(),
-        )
+        rpc_refused("Codex refused the thread request", error)
     }
+}
+
+/// A request's error reply as a vendor rejection (C2 §2 failure text,
+/// via-8w4): VIA's `lead` naming the JSON-RPC code; the reply's message is
+/// vendor text and never copied.
+fn rpc_refused(lead: &str, error: &RpcError) -> StartRejected {
+    let code = error.code.to_string();
+    let detail = crate::failure_text::text(
+        lead,
+        &crate::failure_text::ErrorFacts {
+            code: Some(&code),
+            ..crate::failure_text::ErrorFacts::default()
+        },
+    );
+    StartRejected::VendorError(Some(VendorCode::from(code)), detail)
 }
 
 /// A request the connection did not take: nothing of it was written.
@@ -2436,10 +2448,7 @@ async fn run_started(
         // generation; the turn is not rejected (x.3.2 X3 §3.2).
         Err(_) if reply.contradicted => return contradicted(facts, start, start_id),
         Err(error) => {
-            return facts.rejected(StartRejected::VendorError(
-                Some(VendorCode::from(error.code.to_string())),
-                error.message,
-            ));
+            return facts.rejected(rpc_refused("Codex refused the turn/start request", &error));
         }
     };
     let accepted_turn = Accepted {

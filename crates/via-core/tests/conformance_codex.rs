@@ -4980,3 +4980,39 @@ fn codex_two_threads() {
     assert_eq!(ended(&outcome.turns[1]), 1, "B ends its command once");
     assert_eq!(ended(&outcome.turns[0]), 0, "A's command never ends");
 }
+
+/// via-8w4 (C2 §2 failure text): a thread request's error reply whose
+/// message echoes a key fragment is a vendor rejection whose text is
+/// VIA's, naming only the JSON-RPC code.
+#[test]
+fn codex_rejection_text_carries_no_vendor_text() {
+    const KEY_FRAGMENT: &str = "sk-test-FAKEFRAGMENT0000";
+    let name = "codex_rejection_text_carries_no_vendor_text";
+    let mut replay = replay_of("c5_resume_missing").unwrap();
+    replay["source"] = json!(format!("{name}: a variant of c5_resume_missing"));
+    let at = step_with(&replay, "no rollout found").unwrap();
+    edit_emit(
+        &mut replay,
+        at,
+        "no rollout found for thread id 019a0000-0000-7000-8000-000000100007",
+        &format!("Incorrect API key provided: {KEY_FRAGMENT}"),
+    )
+    .unwrap();
+    let mut expect = expect_of("c5_resume_missing").unwrap();
+    expect["source"] = replay["source"].clone();
+    turn_mut(&mut expect, 0)["expect"]["rejected"] = json!("vendor_error");
+    let outcome = checked_outcome(
+        name,
+        &replay,
+        &expect,
+        conformance_run::Knobs::default(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let message = outcome.turns[0].message.clone().unwrap_or_default();
+    assert!(!message.contains(KEY_FRAGMENT), "{message}");
+    assert!(
+        message.contains("Codex refused the thread request (code -32600)"),
+        "{message}"
+    );
+}

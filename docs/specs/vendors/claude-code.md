@@ -547,8 +547,21 @@ and canonical stop reason `refusal`; the synthetic message's
 `vendor` data as `refusal_category`. A vendor
 failure after acceptance and before model output is a Failed terminal with
 vendor code, class hint and `detail`, never `submit_failed` (C2 §2). On
-`is_error:true` the result text is that bounded `detail`, never final text;
-the synthetic assistant message stays excluded from final text and progress. Other
+`is_error:true` the result text and `errors` are neither `detail` nor final
+text: they are vendor text and can echo a secret (C2 §2 failure text,
+via-8w4). `detail` is VIA's `Claude reported a failed turn`, and a
+pre-init rejection's text `Claude rejected the turn before accepting it`,
+each with `api_error_status` and the vendor code when it is a safe token
+(for example `Claude reported a failed turn (status 401, code
+authentication_failed)`); a code that is no token is dropped. A failed
+result's `stop_reason` reaches `vendor_stop_reason` only as a safe token
+(else `unknown`), and its unread members never reach `vendor` data; only
+the typed metadata above does. This text arrives on stdout, which VIA
+parses and does not keep: it stays in Claude's own session transcript
+(the `transcript` hint). VIA keeps the vendor's stderr in the turn's
+private `stderr.log`, which holds error text only when Claude also writes
+it there. The synthetic
+assistant message stays excluded from final text and progress. Other
 errors → Failed `vendor_error`, except exact fixture-backed auth/rate-limit/
 context/budget codes; never infer classes from free-text substrings. Host exit
 without terminal and uncertain transport loss follow C1 §7.6, not fabricated

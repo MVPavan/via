@@ -564,6 +564,16 @@ it; `failure.data.reason` says why, e.g. `handshake_refused`,
 `protocol`, `overflow`, `structured_output_invalid`, `daemon_restart`,
 `store`.
 
+`failure.message` is VIA's own wording. For an error the vendor reports
+about a turn it names only the error's status, provider type and code, for example `Claude reported a
+failed turn (status 401, code authentication_failed)`. VIA never copies the
+vendor's error text, because it can echo a secret such as part of an API
+key. For the vendor's own words (a login hint, a model explanation), run
+`via logs <session>/<turn>` and read the vendor transcript it names, or
+`stderr.log` in the turn's private evidence folder. OpenCode server-setup
+failures are the exception: a refused handshake names the version the server
+printed, and a credential-state failure can name the provider integrations.
+
 ## Exit codes and errors
 
 | Exit | Meaning |

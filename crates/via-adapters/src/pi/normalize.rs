@@ -360,7 +360,15 @@ pub(super) fn terminal(
         at,
         status,
         stop_reason,
-        vendor_stop_reason: message.stop_reason.clone(),
+        // C2 §2 failure text (via-8w4): a failed turn's reason only as a
+        // safe token.
+        vendor_stop_reason: if status == VendorTerminalStatus::Failed {
+            crate::failure_text::token(&message.stop_reason)
+                .unwrap_or(crate::failure_text::UNKNOWN)
+                .to_owned()
+        } else {
+            message.stop_reason.clone()
+        },
         vendor_code,
         class_hint,
         detail,
@@ -555,6 +563,48 @@ mod tests {
         }
         assert_eq!(class_of(403), ClassHint::Auth);
         assert_eq!(class_of(500), ClassHint::VendorError);
+    }
+
+    /// via-8w4 (C2 §2 failure text): a failed turn's unknown stop reason
+    /// reaches `vendor_stop_reason` only as a safe token, else `unknown`;
+    /// a completed turn's reason is kept.
+    #[test]
+    fn failed_stop_reasons_are_tokens() {
+        let end = |reason: &str| AssistantEnd {
+            text: Vec::new(),
+            stop_reason: reason.to_owned(),
+            error_message: None,
+            usage: Usage {
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                reasoning: None,
+                total: 0,
+                cost: 0.0,
+            },
+        };
+        let reason = |reason: &str| {
+            let terminal = terminal(
+                &end(reason),
+                AbortFacts::default(),
+                (None, None),
+                Instant::now(),
+            );
+            (terminal.status, terminal.vendor_stop_reason)
+        };
+        assert_eq!(
+            reason("bad key sk-test-FAKEFRAGMENT0000"),
+            (VendorTerminalStatus::Failed, "unknown".to_owned())
+        );
+        assert_eq!(
+            reason("deferred"),
+            (VendorTerminalStatus::Failed, "deferred".to_owned())
+        );
+        assert_eq!(
+            reason("stop"),
+            (VendorTerminalStatus::Completed, "stop".to_owned())
+        );
     }
 
     /// Packet §5.5 (picrit minor): C1 `input` past `u64` is unavailable,
