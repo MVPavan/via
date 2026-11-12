@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use super::{ADAPTER_VERSION, CHECKED, HARNESS, OpenCodeAdapter};
 use crate::capabilities::{BoundMode, Capabilities, ParamSupport, Support, UsageSupport, Verbs};
 use crate::harness::Harness;
+use crate::instance::InstanceCache;
 use crate::passthrough::{self, VendorArgs};
 use crate::plan::{
     Bound, Category, CategoryDecl, DescribeRequest, Inherit, ModelChoice, ParamSizes, Refusal,
@@ -180,6 +181,17 @@ pub(crate) fn loads_managed(version: Option<&str>) -> bool {
     version.and_then(via_routes::opencode::series) != Some("2.0")
 }
 
+/// Whether the server `binary` starts may read a managed source (§4.5).
+/// Only a version seen for the file `binary` names now can rule it out:
+/// after a binary replaced at the same path, the sources are checked.
+pub(crate) fn managed_applies(
+    instances: &InstanceCache,
+    binary: &std::path::Path,
+    sources: &ManagedSources<'_>,
+) -> bool {
+    loads_managed(instances.current_version(HARNESS, binary).as_deref()) && managed_present(sources)
+}
+
 /// The route this adapter serves, as refusals name it.
 pub(crate) fn route() -> &'static str {
     Harness::parse(HARNESS).map_or(HARNESS, Harness::route)
@@ -251,7 +263,7 @@ impl OpenCodeAdapter {
                 .any(|refusal| refusal.kind == RefusalKind::BoundUnsupported)
         });
         let (mut inherit, mut switch_warning) = effective_inherit(&categories(), requested);
-        if loads_managed(vendor_version.as_deref()) && managed_present(&ManagedSources::HOST) {
+        if managed_applies(&self.instances, &self.binary, &ManagedSources::HOST) {
             inherit.managed = true;
             switch_warning = inherit.warning();
         }

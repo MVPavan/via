@@ -556,10 +556,26 @@ cannot turn either back on. The same flag gates the tools
 (`core/src/tool/plugin/schedule.ts`, `artifact.ts`: not registered while
 off), schedule creation and firing (`core/src/schedule.ts`: `DisabledError`;
 a due schedule is marked `disabled`), and the artifact HTTP routes (403
-`ForbiddenError`). Side effect: a project's other `experimental` keys
-(`todo`, `subagent_depth`, `location_idle_timeout` and others) no longer
-apply, because VIA's object wins whole. 2.0.22 does not know either key and
-drops both when it normalizes the configuration. The isolation phase's
+`ForbiddenError`). The claim is that VIA turns schedules off, so no schedule
+can be created or fire in VIA's server state. That state is VIA-private
+(§3.2): the server runs on a cleared environment whose `HOME` and XDG roots
+are the namespace's, and 2.2.5 keeps its schedules and inbox in the
+database under `XDG_DATA_HOME` (`util/src/global-roots.ts`,
+`cli/src/database-path.ts`). 2.2.x's start-up `rewake`
+(`core/src/schedule.ts`) restarts a scheduled prompt left pending in the
+inbox without checking the flag. That needs a schedule row, which
+VIA's state never holds: 2.0.x has no schedules, released VIA accepted only
+2.0.x, and every 2.2.x server VIA starts has them off.
+
+Side effect: VIA's `experimental` object wins whole, so the project's
+values are lost for every key read through `Config.latest(entries,
+"experimental")`: `todo`, `background_compaction` and `media_blob` (off),
+and `subagent_depth` (its default 1; a project's 0 no longer stops
+subagents). Keys read by searching the documents for that field still
+come from the project: `location_idle_timeout`
+(`core/src/location-activity.ts`) and `image_generate`
+(`core/src/tool/plugin/image-generate.ts`). 2.0.22 does not know either key
+and drops both when it normalizes the configuration. The isolation phase's
 `config` case checks this live (§13).
 
 ### 4.3 Credentials and provider configuration (owner rules, 2026-10-05 and 2026-10-06)
@@ -667,8 +683,11 @@ outrank all others (2.2.5 `core/src/config.ts` `load`,
 `core/src/config/discovery.ts`). `serve` has no switch for them. VIA does
 not refuse such a host. Before planning a session it checks whether a
 managed source exists, as 2.2.x does (the system path as a directory, a
-plist as a file, symlinks followed), unless the last version seen is 2.0.x,
-which has none. When one exists, the session's
+plist as a file, symlinks followed). It skips the check only when the
+version seen for the program path is 2.0.x, which has none, and the path
+still names the same file (device, inode, size, mtime and ctime as when that
+version was seen). A binary replaced at the same path, such as by a 2.2.x
+upgrade, is checked on the next spawn. When one exists, the session's
 `config_switch_unverified` also lists
 `{category:"managed_settings", requested:"off", effective:"on"}`. The flag is
 frozen with the session's `inherit` (`InheritPlan.managed`, present only
@@ -1228,7 +1247,7 @@ in §13.
 | Events | Same names and the fields VIA reads; adds `session.archived`, `session.unarchived`, `artifact.updated`, `persistent-pty.updated` (unknown types are ignored, §7.1); `providerState`/`state` fields renamed `native`, unread |
 | Error types | Adds the usage limits in the class-hint table and `tool.input-incomplete` |
 | Tools | Adds `todowrite` (behind `experimental.todo`), `experimental_image_generate` and `opencode.worktree_*` (session location only); `opencode.schedule_*` (calling session's schedules) and `opencode.artifact_*` (any artifact of the project) exist only when `experimental.schedules` or `experimental.artifacts` is on, which VIA's configuration turns off (§4.2) |
-| Lifecycle | Schedules: a scheduler runs in every `serve` and fires persisted schedules without a VIA turn (`server/src/process.ts`, `core/src/schedule.ts`); off by §4.2, so its shell-check spawns (`core/src/schedule/check.ts`) never run. Persistent terminals: a detached daemon (`core/src/persistent-pty/daemon.ts`, `detached`, `unref`) that outlives the server, started only by `POST /api/experimental/session/{id}/terminal` (`persistentPty.create`); VIA never sends it, plugins can only read terminals, and the model's tools cannot reach the password-protected API, so a VIA session never starts one; L14 checks no daemon registered (§13) |
+| Lifecycle | Schedules: a scheduler runs in every `serve` and fires persisted schedules without a VIA turn (`server/src/process.ts`, `core/src/schedule.ts`); off by §4.2, so its shell-check spawns (`core/src/schedule/check.ts`) never run, and its start-up `rewake` has nothing to restart in VIA's private state (§4.2). Persistent terminals: a detached daemon (`core/src/persistent-pty/daemon.ts`, `detached`, `unref`) that outlives the server, started only by `POST /api/experimental/session/{id}/terminal` (`persistentPty.create`); VIA never sends it, plugins can only read terminals, and the model's tools cannot reach the password-protected API, so a VIA session never starts one; L14 checks no daemon registered (§13) |
 | Configuration | Adds managed settings (system directory, macOS MDM plist), which rank above VIA's configuration (§4.5); `experimental.schedules`, `artifacts`, `todo` and other switches (§4.2); a `.claude` switch VIA does not set |
 
 2.2.5 joined `checked` after its live gates passed (via-w4a, 2.2.5
@@ -1249,8 +1268,8 @@ warning, PTY check), qualification attempt 10, 2026-11-07, passed again
 (private evidence `scratchpad/w4a-live/run10/summary.json`): 16/16 gate
 cases. Both `config` fixtures enabled schedules and artifacts in project
 configuration; the effective configuration had both off, schedule creation
-and the artifact list answered 403 "disabled", and no schedule or artifact
-tool was offered. L4 passed, and all 13 L14 samples passed with no
+and the artifact list answered 403 "disabled", and no top-level schedule
+or artifact tool was offered (§13 says what that check does not show). L4 passed, and all 13 L14 samples passed with no
 persistent-PTY daemon registered. Attempts 5 to 9 were blocked by runner
 races, each fixed in the runner: a descriptor closed between its fdinfo
 open and read (attempt 5); `net/tcp` growing past the per-file bound on a
@@ -1795,7 +1814,11 @@ show the project document enabling both, and the last document with an
 `ForbiddenError` with 2.2.5's fixed "disabled" message. `GET
 /api/experimental/artifacts` must answer the same. The mock provider must
 have been offered tools. None of the offered tool names may contain
-`schedule` or `artifact`. On 2.0.x the case records that there is nothing to
+`schedule` or `artifact`. That check reads top-level tool names only: 2.2.x
+offers `codemode` functions, which include the schedule and artifact
+tools, behind the one top-level `execute` tool (`core/src/tool.ts`), so their
+absence there does not show they were unregistered. The evidence that both
+features are off is the effective `false` and the two exact 403 answers. On 2.0.x the case records that there is nothing to
 turn off. The anchor case then requires that no persistent-PTY daemon
 registered under any VIA state root (§13 L14).
 

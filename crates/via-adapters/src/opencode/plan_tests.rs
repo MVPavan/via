@@ -449,6 +449,49 @@ fn opencode_only_2_0_never_loads_managed_settings() {
     }
 }
 
+/// §4.5: a path last seen as 2.0.x, whose binary was replaced by 2.2.x at
+/// the same path, is checked for managed settings on the next plan.
+#[test]
+fn opencode_managed_settings_are_checked_after_an_in_place_upgrade() {
+    use super::HARNESS;
+    use super::plan::{ManagedSources, managed_applies};
+    use crate::instance::InstanceCache;
+    let root = tempfile::tempdir().unwrap();
+    let system = root.path().join("managed");
+    std::fs::create_dir(&system).unwrap();
+    let sources = ManagedSources {
+        system: system.to_str().unwrap(),
+        preferences: None,
+    };
+    let binary = root.path().join("opencode");
+    std::fs::write(&binary, b"FAKE 2.0.22").unwrap();
+    let instances = InstanceCache::default();
+    assert!(
+        managed_applies(&instances, &binary, &sources),
+        "no version seen"
+    );
+    instances.record_version(HARNESS, &binary, "2.0.22".to_owned());
+    assert!(
+        !managed_applies(&instances, &binary, &sources),
+        "2.0.x, same file"
+    );
+    // An upgrade replaces the file at the same path by a rename.
+    let staged = root.path().join("opencode.new");
+    std::fs::write(&staged, b"FAKE 2.2.5").unwrap();
+    std::fs::rename(&staged, &binary).unwrap();
+    assert!(
+        managed_applies(&instances, &binary, &sources),
+        "replaced binary"
+    );
+    instances.record_version(HARNESS, &binary, "2.2.5".to_owned());
+    assert!(managed_applies(&instances, &binary, &sources), "2.2.x seen");
+    std::fs::remove_dir(&system).unwrap();
+    assert!(
+        !managed_applies(&instances, &binary, &sources),
+        "no managed source"
+    );
+}
+
 /// §4.5: managed settings join the one `config_switch_unverified`
 /// warning as `managed_settings` (requested off, effective on), are frozen
 /// with the session's `inherit`, and are absent from it when false.
