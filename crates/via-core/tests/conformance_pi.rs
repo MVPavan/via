@@ -4860,6 +4860,10 @@ fn pi_steer_dropped_turn() {
     // Room for the steer's attempt at the tool's start, before Route waits.
     steps.push(json!({"delay": {"ms": 500}}));
     steps.push(dialog);
+    // Room for Route to queue the second cancellation before the drop:
+    // nothing it reports marks that, and the drop's abort queued first
+    // would come before it.
+    steps.push(json!({"delay": {"ms": 500}}));
     steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
     let gate = steps.len();
     steps.push(json!({"resume_input": {}}));

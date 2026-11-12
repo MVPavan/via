@@ -54,7 +54,8 @@ struct Flight {
     id: String,
     text: String,
     token: u64,
-    reply: oneshot::Sender<Result<(), SteerRefused>>,
+    /// The caller's answer, until it is given.
+    reply: Option<oneshot::Sender<Result<(), SteerRefused>>>,
     progress: Arc<SteerProgress>,
     /// Its share of the control budget, returned with it.
     _permit: ControlPermit,
@@ -64,10 +65,12 @@ struct Flight {
     /// Pi injected it into the run (its report is on the hop); it is
     /// answered once its write is confirmed too.
     injected: bool,
-    /// Its answer, decided while its write was still pending: given once
-    /// the write answered, so its share of Wire's control budget is back
-    /// before the next steer is written (review r3 #4).
-    answer: Option<Result<(), SteerRefused>>,
+    /// Its answer was given while its write was still pending (review r4):
+    /// the caller has it at once, whatever ends the turn after, and the
+    /// flight stays until the write answered, so its share of Wire's
+    /// control budget is back before the next steer is written (review r3
+    /// #4).
+    answered: bool,
 }
 
 /// What withdraws a steer write before its first byte: the connection's
@@ -320,13 +323,13 @@ impl Steering {
             id,
             text,
             token,
-            reply,
+            reply: Some(reply),
             progress,
             _permit: permit,
             stage: Stage::Sent,
             write,
             injected: false,
-            answer: None,
+            answered: false,
         });
     }
 
@@ -376,22 +379,24 @@ impl Steering {
             .as_ref()
             .is_some_and(|write| (write.withdraw)(write.ticket.clone()) == WriteState::Withdrawn);
         if withdrawn {
-            // Its share of the budget is back at once: answered now.
+            // A queued write's share of Wire's budget is back at once, a
+            // claimed one's once the writer processes the withdrawal. The
+            // flight goes now all the same: every withdrawal is at the
+            // turn's stop, settlement, failure or drop, or at a closed
+            // fence, after which no steer is written.
             flight.write = None;
             self.resolve(Err(SteerRefused::NotActive));
         }
         withdrawn
     }
 
-    /// The open steer, unless its answer is already decided.
+    /// The open steer, unless its answer was already given.
     fn open_flight(&mut self) -> Option<&mut Flight> {
-        self.flight
-            .as_mut()
-            .filter(|flight| flight.answer.is_none())
+        self.flight.as_mut().filter(|flight| !flight.answered)
     }
 
-    /// The open steer's write answered. An answer decided meanwhile is
-    /// given now. Nothing written is a definite outcome, and the turn is
+    /// The open steer's write answered. A flight answered meanwhile goes
+    /// now. Nothing written is a definite outcome, and the turn is
     /// ending: the write was withdrawn, its first byte's deadline passed,
     /// or the writer closed, stopped or refused its queue at its end
     /// (`NotActive`). Wire's control budget never refuses it (review r3
@@ -410,11 +415,9 @@ impl Steering {
         if flight.write.take().is_none() {
             return;
         }
-        let answer = match flight.answer.take() {
-            Some(answer) => Some(answer),
-            None => write_answer(outcome, flight.injected),
-        };
-        if let Some(answer) = answer {
+        if flight.answered {
+            self.flight = None;
+        } else if let Some(answer) = write_answer(outcome, flight.injected) {
             self.resolve(answer);
         }
     }
@@ -487,19 +490,21 @@ impl Steering {
         Some(token)
     }
 
-    /// Answers the open steer and returns its control budget; while its
-    /// write is pending, the first answer decided is kept for its end
-    /// ([`Self::written`]), and the lane takes no next request.
+    /// Answers the open steer, once: its caller has the answer now. The
+    /// flight, with its control budget, goes now unless its write is
+    /// pending; then it stays until the write answered ([`Self::written`]),
+    /// and the lane takes no next request meanwhile.
     fn resolve(&mut self, answer: Result<(), SteerRefused>) {
-        if let Some(flight) = self.flight.as_mut()
-            && flight.write.is_some()
-        {
-            flight.answer.get_or_insert(answer);
+        let Some(flight) = self.flight.as_mut() else {
             return;
-        }
-        if let Some(flight) = self.flight.take() {
+        };
+        if let Some(reply) = flight.reply.take() {
             // The steer caller went away: nobody waits for the answer.
-            let _ = flight.reply.send(answer);
+            let _ = reply.send(answer);
+        }
+        flight.answered = true;
+        if flight.write.is_none() {
+            self.flight = None;
         }
     }
 
@@ -887,24 +892,58 @@ mod tests {
             assert!(!answer.write_started());
         }
 
-        /// Review r3 #4: a steer refused while its write is pending keeps
-        /// its flight, so the lane takes no next request, until the write
-        /// answered: only then is it answered, its share of Wire's budget
-        /// back first.
+        /// Review r3 #4, r4: a steer refused while its write is pending is
+        /// answered at once, but keeps its flight, so the lane takes no
+        /// next request, until the write answered and its share of Wire's
+        /// budget is back.
         #[tokio::test]
-        async fn a_refused_steer_is_answered_once_its_write_answered() {
+        async fn a_refused_steer_holds_the_lane_until_its_write_answered() {
             let pipes = open(1 << 16);
             let (_owner, fence) = steer_fence();
-            let (request, mut answer, mut lane) = admitted_on(fence, 1);
+            let (sender, mut receiver) = steer_lane(str::len);
+            let mut answer = sender.send("S".to_owned(), None, 1).unwrap();
+            let request = receiver.try_recv().unwrap();
+            let _next = sender.send("S".to_owned(), None, 2).unwrap();
+            let mut lane = Steering::new(receiver, fence);
             let (pending, withdraw) = write(&pipes, 1, far());
             lane.sent(request, "via-1-steer-1".to_owned(), (pending, withdraw));
             lane.replied("via-1-steer-1", false);
-            assert!(answer.reply.try_recv().is_err(), "held for the write");
-            assert!(lane.has_event(), "the write, not a next request");
+            assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotSteerable)));
+            // The write answers first, not the next request.
             let outcome = answered(&mut lane).await;
             assert!(matches!(outcome, Ok(SendOutcome::Written)), "{outcome:?}");
             lane.written(&outcome);
-            assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotSteerable)));
+            assert!(lane.flight.is_none(), "retired once its write answered");
+            assert!(matches!(lane.event().await, SteerEvent::Request(Some(_))));
+        }
+
+        /// Review r4: Wire wrote the steer and Route decoded Pi's refusal,
+        /// but the turn ends (force, failure or `run_turn`'s drop) before
+        /// Route processes the write's answer: the caller still learns
+        /// `not_steerable`, whatever ends the turn.
+        #[tokio::test]
+        async fn a_refusal_decoded_before_the_turn_ends_reaches_the_caller() {
+            for parent_drop in [false, true] {
+                let pipes = open(1 << 16);
+                let (owner, fence) = steer_fence();
+                let (request, mut answer, mut lane) = admitted_on(fence, 1);
+                let (pending, withdraw) = write(&pipes, 1, far());
+                lane.sent(request, "via-1-steer-1".to_owned(), (pending, withdraw));
+                // Written whole; Route has not taken the answer.
+                let outcome = answered(&mut lane).await;
+                assert!(matches!(outcome, Ok(SendOutcome::Written)), "{outcome:?}");
+                lane.replied("via-1-steer-1", false);
+                if parent_drop {
+                    drop(owner);
+                    lane.abandon();
+                } else {
+                    lane.abandon();
+                    drop(lane);
+                    drop(owner);
+                }
+                assert!(answer.write_started(), "it was written");
+                assert_eq!(answer.reply.try_recv(), Ok(Err(SteerRefused::NotSteerable)));
+            }
         }
     }
 }

@@ -230,8 +230,9 @@ fake-provider and live evidence (E19–E23, E55).
   refused only there and at the driver's admission (C2 §2 lanes), never
   by Wire. Route writes the next steer only once the last steer's write
   has answered, even when the last steer was answered early (refused by
-  Pi, or changed). Wire returns a write's share of its budget before it
-  answers. So Wire holds at most one steer of at most 59,328 bytes, beside
+  Pi, or changed). The caller of a steer answered early has its answer
+  at once, so whatever ends the turn afterwards cannot lose it. Wire
+  returns a write's share of its budget before it answers. So Wire holds at most one steer of at most 59,328 bytes, beside
   at most one cancellation of at most 6,208 bytes, and that fits its
   budget. A write Wire answers with nothing written
   (withdrawn, its first byte's deadline passed, or the writer closed,
