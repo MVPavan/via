@@ -130,9 +130,9 @@ pub struct InstanceCache {
 
 #[derive(Debug, Default)]
 struct Entries {
-    /// Per harness and program path: the last version seen, its write's
-    /// sequence number and the file the path named when it was written.
-    versions: HashMap<(String, PathBuf), (String, u64, Option<FileIdentity>)>,
+    /// Per harness and program path: the last version seen and its
+    /// write's sequence number.
+    versions: HashMap<(String, PathBuf), (String, u64)>,
     /// The sequence number of the next version write.
     written: u64,
     /// At most [`REFUSALS_KEPT`], in write order, the oldest first.
@@ -167,13 +167,12 @@ impl InstanceCache {
         let sequence = entries.written;
         entries.written += 1;
         let key = (harness.to_owned(), program.to_path_buf());
-        let identity = FileIdentity::of(program);
-        entries.versions.insert(key, (version, sequence, identity));
+        entries.versions.insert(key, (version, sequence));
         if entries.versions.len() > VERSIONS_KEPT {
             let oldest = entries
                 .versions
                 .iter()
-                .min_by_key(|(_, (_, written, _))| *written)
+                .min_by_key(|(_, (_, written))| *written)
                 .map(|(key, _)| key.clone());
             if let Some(oldest) = oldest {
                 entries.versions.remove(&oldest);
@@ -187,20 +186,7 @@ impl InstanceCache {
             .versions
             .iter()
             .find(|((name, path), _)| name == harness && path == program)
-            .map(|(_, (version, _, _))| version.clone())
-    }
-
-    /// The last version seen for `harness` run from `program`, only while
-    /// `program` still names the file it was seen for: a binary replaced
-    /// at the same path since has no current version.
-    pub fn current_version(&self, harness: &str, program: &Path) -> Option<String> {
-        let identity = FileIdentity::of(program)?;
-        self.entries()
-            .versions
-            .iter()
-            .find(|((name, path), _)| name == harness && path == program)
-            .filter(|(_, (_, _, seen))| *seen == Some(identity))
-            .map(|(_, (version, _, _))| version.clone())
+            .map(|(_, (version, _))| version.clone())
     }
 
     /// Records a refusal written at `now` for the file `program` names now;

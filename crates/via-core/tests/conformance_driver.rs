@@ -430,7 +430,6 @@ impl Rig {
             cwd: self.dir.path().to_path_buf(),
             vendor: via_adapters::VendorOptions::new(),
             inherit: InheritPlan {
-                managed: false,
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },

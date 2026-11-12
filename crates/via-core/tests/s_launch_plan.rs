@@ -70,7 +70,6 @@ fn s_launch_plan_inherit_per_harness() {
         ..DescribeRequest::default()
     };
     let od2 = InheritPlan {
-        managed: false,
         requested: Inherit::OD2_DEFAULT,
         effective: Inherit::OD2_DEFAULT,
     };
@@ -82,7 +81,6 @@ fn s_launch_plan_inherit_per_harness() {
     let all_on = inherit(json!({"hooks":"on","mcp_servers":"on","plugins":"on",
         "skills":"on","agents":"on","instruction_files":"on"}));
     let claude = InheritPlan {
-        managed: false,
         requested: all_on,
         effective: all_on,
     };
@@ -92,7 +90,6 @@ fn s_launch_plan_inherit_per_harness() {
     // packet's recorded live evidence (owner 2026-10-06; via-5lr.3.4);
     // skills off has no switch, so it is `unknown`.
     let codex = InheritPlan {
-        managed: false,
         requested: inherit(json!({"hooks": "on", "mcp_servers": "on", "plugins": "on",
             "skills": "off", "agents": "on", "instruction_files": "on"})),
         effective: inherit(json!({"hooks": "on", "mcp_servers": "on",

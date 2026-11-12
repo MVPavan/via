@@ -487,19 +487,12 @@ pub struct InheritPlan {
     pub requested: Inherit,
     /// Their effective states (AD13).
     pub effective: Inherit,
-    /// Whether, at spawn, the vendor also loads host-managed settings that
-    /// VIA neither requests nor can switch off (`vendors/opencode.md`
-    /// §4.5); absent when false.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub managed: bool,
 }
 
 impl InheritPlan {
     /// The `config_switch_unverified` warning's `data.categories`: every
     /// category whose effective state is not the requested one, as
-    /// `{category, requested, effective}`, in C1 order, then
-    /// `managed_settings` (requested `off`, effective `on`) when the vendor
-    /// loads host-managed settings; empty when none.
+    /// `{category, requested, effective}`, in C1 order; empty when each is.
     pub fn unverified(&self) -> Vec<Value> {
         Category::ALL
             .into_iter()
@@ -508,23 +501,7 @@ impl InheritPlan {
                 (state != asked)
                     .then(|| json!({"category": category, "requested": asked, "effective": state}))
             })
-            .chain(self.managed.then(|| {
-                json!({"category": "managed_settings", "requested": InheritState::Off,
-                    "effective": InheritState::On})
-            }))
             .collect()
-    }
-
-    /// The one `config_switch_unverified` warning listing
-    /// [`Self::unverified`], when it lists any.
-    pub(crate) fn warning(&self) -> Option<Warning> {
-        let unmet = self.unverified();
-        (!unmet.is_empty()).then(|| Warning {
-            code: "config_switch_unverified",
-            message: "an inherited-configuration setting could not be applied or verified"
-                .to_owned(),
-            data: Some(json!({ "categories": unmet })),
-        })
     }
 }
 
@@ -546,9 +523,13 @@ pub(crate) fn effective_inherit(
     let inherit = InheritPlan {
         requested,
         effective,
-        managed: false,
     };
-    let warning = inherit.warning();
+    let unmet = inherit.unverified();
+    let warning = (!unmet.is_empty()).then(|| Warning {
+        code: "config_switch_unverified",
+        message: "an inherited-configuration setting could not be applied or verified".to_owned(),
+        data: Some(json!({ "categories": unmet })),
+    });
     (inherit, warning)
 }
 
@@ -829,6 +810,7 @@ impl AdapterSet {
                 Arc::clone(&instances),
                 config.env().var("PATH"),
                 Arc::clone(&runtime),
+                config.opencode_managed(),
             ))
         });
         Ok(Self {

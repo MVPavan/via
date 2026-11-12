@@ -111,6 +111,11 @@ impl Lane {
                 Some(std::ffi::OsStr::new("/usr/bin:/bin")),
                 Arc::clone(&rig.servers),
             ),
+            // Never the host's: a path the rig never creates.
+            managed: super::ManagedSources {
+                system: rig.program.with_file_name("no-managed-settings"),
+                preferences: None,
+            },
         });
         let (observations, receiver) = observation_channel();
         let tracker = TaskTracker::new();
@@ -123,7 +128,6 @@ impl Lane {
             vendor: VendorOptions::default(),
             vendor_args: VendorArgs::default(),
             inherit: InheritPlan {
-                managed: false,
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },

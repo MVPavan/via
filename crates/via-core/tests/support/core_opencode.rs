@@ -508,6 +508,17 @@ impl Case {
     pub(crate) fn daemon_with(&self, inherit: &Value) -> Daemon {
         Daemon::open(self.root.path(), self.config(Some(inherit)))
     }
+
+    /// Test builds: a daemon that looks for `OpenCode`'s managed settings
+    /// in `managed`, never the host's (`vendors/opencode.md` §4.5).
+    #[cfg(feature = "test-failpoints")]
+    pub(crate) fn daemon_managed(&self, managed: &Path) -> Daemon {
+        Daemon::open(
+            self.root.path(),
+            self.config(None)
+                .with_opencode_managed(managed.to_path_buf()),
+        )
+    }
 }
 
 fn walk(dir: &Path, files: &mut Vec<(PathBuf, Vec<u8>)>) {

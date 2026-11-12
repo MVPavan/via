@@ -563,9 +563,14 @@ are the namespace's, and 2.2.5 keeps its schedules and inbox in the
 database under `XDG_DATA_HOME` (`util/src/global-roots.ts`,
 `cli/src/database-path.ts`). 2.2.x's start-up `rewake`
 (`core/src/schedule.ts`) restarts a scheduled prompt left pending in the
-inbox without checking the flag. That needs a schedule row, which
-VIA's state never holds: 2.0.x has no schedules, released VIA accepted only
-2.0.x, and every 2.2.x server VIA starts has them off.
+inbox without checking the flag. That needs a schedule row, which VIA's
+state holds only if a server ran on it with schedules enabled: 2.0.x has no
+schedules, released VIA accepted only 2.0.x, and every 2.2.x server VIA
+starts has them off unless managed settings (§4.5) turn them on. The
+argument therefore covers VIA state never served under schedule-enabling
+managed settings; schedules created under such settings can persist after
+the settings are removed, and that case is part of §4.5's stated
+limitation.
 
 Side effect: VIA's `experimental` object wins whole, so the project's
 values are lost for every key read through `Config.latest(entries,
@@ -681,18 +686,20 @@ plist `ai.opencode.managed.plist` under `/Library/Managed Preferences`
 configuration (§4.2) included, so they override it, and their `policies`
 outrank all others (2.2.5 `core/src/config.ts` `load`,
 `core/src/config/discovery.ts`). `serve` has no switch for them. VIA does
-not refuse such a host. Before planning a session it checks whether a
-managed source exists, as 2.2.x does (the system path as a directory, a
-plist as a file, symlinks followed). It skips the check only when the
-version seen for the program path is 2.0.x, which has none, and the path
-still names the same file (device, inode, size, mtime and ctime as when that
-version was seen). A binary replaced at the same path, such as by a 2.2.x
-upgrade, is checked on the next spawn. When one exists, the session's
-`config_switch_unverified` also lists
-`{category:"managed_settings", requested:"off", effective:"on"}`. The flag is
-frozen with the session's `inherit` (`InheritPlan.managed`, present only
-when true), so every later receipt, envelope and `status` shows the same
-warning. The check runs at spawn and is not repeated on later turns.
+not refuse such a host. It decides the warning on every turn, from the
+generation that serves the turn: once that generation's handshake is read,
+a version outside 2.0.x (which has no managed settings) makes VIA check
+whether a managed source exists at that turn, as 2.2.x does (the system path
+as a directory, a plist as a file, symlinks followed). When one does, the
+turn carries `config_switch_unverified` listing
+`{category:"managed_settings", requested:"off", effective:"on"}`, joined to
+the session's own categories in the envelope's one
+`config_switch_unverified`. Nothing about it is cached by binary path or
+frozen at spawn, so spawn, resume and reopen decide it alike: a turn on a
+2.0.x generation has none, even after the binary at its path was replaced,
+and the first turn on a 2.2.x generation has it. Receipts, made before any
+generation serves the turn, and `status`, which reports the session, do not
+carry it; the turn's envelope and its `warning` event do.
 
 **Stated limitation:** managed settings can change anything a configuration
 can, including permissions (and so the never-ask rule, §11), MCP servers,
@@ -1307,7 +1314,7 @@ pinned binary and a free model.
 | Fixture | Required observation |
 |---|---|
 | OC01 handshake | URL line not JSON, wrong shape, non-loopback or oversized; `/api/info` HTML, non-JSON, missing fields → incompatible, cached; a fake vendor whose server is fully compatible but whose `/api/info.version` is `2.1.0` → `submit_failed`/`handshake_refused` naming `2.1.0` and the checked set, the server retired through Host before publication, no session created and nothing prompted, cached by binary identity, and the same path replaced by a `2.0.22` binary → admitted at once; an accepted patch (`2.0.26`, `2.2.6`) → runs `untested` with `vendor_version_untested`, and `2.2.5` → `tested`; best-effort version check: a fake binary whose `--version` prints `opencode v2.1.0` → `handshake_refused` at configuration, cached, no ARM intent, the lock never taken and the namespace directory unchanged (no file created or modified), only the probe root touched; a `--version` that sleeps past 2 s, exits non-zero or overflows 256 bytes → transient `launch_failed`, not cached, and an immediate retry with a well-behaved binary admits; the anchor killed alone while `--version` hangs → the probe process is gone within 1 s (it dies with its anchor); a fake vendor that prints a synthetic secret on stderr at startup and then reports `2.1.0` at `/api/info` → refused, and the secret appears in no file, Store row, log, diagnostic or envelope (stderr is counted only); `allow_untested:true` does not waive any of it; URL line missing or exit before it → transient; `pid` mismatch, timeout, empty catalog, 5xx → transient, not cached; wrong password → 401; no proxy or redirect |
-| OC02 namespace and credentials | Sessions with different inherited-configuration requests share one process and slot; the default request → every category `unknown` and one `config_switch_unverified` listing all six; instruction files or skills requested on → `unknown`, never `on`; instruction files requested off → same server, `unknown`; skills off → `off` by session rule and absent from the warning; the launch environment never has `OPENCODE_DISABLE_PROJECT_CONFIG`; the generated configuration turns `experimental.schedules` and `experimental.artifacts` off (§4.2); a managed source → `managed_settings` joins the warning, frozen (§4.5); private roots only; fresh namespace proceeds; known integration shape with a synthetic credential → `unexpected_credential_state`; known shape, none → proceeds; unknown shape → proceeds with `credential_state_unchecked`; Boolean scan: the synthetic value never appears in any byte VIA read; `GET /api/credential` never requested |
+| OC02 namespace and credentials | Sessions with different inherited-configuration requests share one process and slot; the default request → every category `unknown` and one `config_switch_unverified` listing all six; instruction files or skills requested on → `unknown`, never `on`; instruction files requested off → same server, `unknown`; skills off → `off` by session rule and absent from the warning; the launch environment never has `OPENCODE_DISABLE_PROJECT_CONFIG`; the generated configuration turns `experimental.schedules` and `experimental.artifacts` off (§4.2); a managed source on a 2.2.x generation → `managed_settings` joins the turn's warning, decided per turn from the serving generation (§4.5); private roots only; fresh namespace proceeds; known integration shape with a synthetic credential → `unexpected_credential_state`; known shape, none → proceeds; unknown shape → proceeds with `credential_state_unchecked`; Boolean scan: the synthetic value never appears in any byte VIA read; `GET /api/credential` never requested |
 | OC03 full path | Live spawn/result, background/wait, events/logs on a free model; close never deletes vendor history |
 | OC04 continuity and settings | Two-turn context answer; idle retirement then reopen with one identity read; missing or mismatching ID → `resume_mismatch`, no create; reopen settings mismatch → `SettingsMismatch` → `submit_failed`/`settings_mismatch`, not cached; just-sent readback differing → `handshake_refused`, cached under the session refusal digest: after a skills-off session's permission readback is refused, a default session with otherwise equal inputs and the same binary is admitted and runs, and a second skills-off session is refused from the cache; the server stays published throughout; variant readback: a non-default variant read back as sent; null clears it to `"default"`; a fake vendor that ignores a switch (readback still the previous variant) → `handshake_refused` for that turn, nothing prompted |
 | OC05 execution rule | Interrupt still in flight when the predecessor ends naturally blocks the successor (replays E51); predecessor terminal not yet on the stream blocks it; 400/404 and never-sent predecessors release it; a terminal before own delivery is not `protocol`; a vendor-originated execution racing dispatch is not the turn's; a driver reopened on the same generation (idle close, overflow) dispatches from the server-scoped state; leftover VIA input at reopen is cancelled once and revises nothing; `session_busy` after 30 s |

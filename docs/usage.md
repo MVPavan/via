@@ -128,8 +128,8 @@ OpenCode directory (`unexpected_credential_state`).
 VIA turns off OpenCode 2.2's scheduled tasks and artifacts, even when a
 project's configuration turns them on. Machine-wide managed settings
 (`/etc/opencode` on Linux) override VIA's own configuration, and VIA cannot
-switch them off. When they exist, the session's `config_switch_unverified`
-warning lists `managed_settings`.
+switch them off. When they exist, the result of each turn served by OpenCode
+2.2 lists `managed_settings` in its `config_switch_unverified` warning.
 
 ## Concepts
 

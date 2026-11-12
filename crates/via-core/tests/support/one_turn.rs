@@ -60,7 +60,6 @@ impl OneTurn {
             cwd: cwd.to_path_buf(),
             vendor: VendorOptions::new(),
             inherit: InheritPlan {
-                managed: false,
                 requested: Inherit::OD2_DEFAULT,
                 effective: Inherit::OD2_DEFAULT,
             },

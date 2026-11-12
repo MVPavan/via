@@ -5,16 +5,16 @@
 //! in-memory facts; starts and writes nothing.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::{ADAPTER_VERSION, CHECKED, HARNESS, OpenCodeAdapter};
 use crate::capabilities::{BoundMode, Capabilities, ParamSupport, Support, UsageSupport, Verbs};
 use crate::harness::Harness;
-use crate::instance::InstanceCache;
 use crate::passthrough::{self, VendorArgs};
 use crate::plan::{
     Bound, Category, CategoryDecl, DescribeRequest, Inherit, ModelChoice, ParamSizes, Refusal,
     RefusalKind, RoutePlan, ServerKey, Switch, TurnCheck, TurnParams, VendorOptions, VersionStatus,
-    effective_inherit,
+    Warning, effective_inherit,
 };
 
 /// §9: the largest admitted `json_len(prompt) + json_len(cwd)`.
@@ -139,33 +139,37 @@ pub(crate) fn version_status(version: Option<&str>) -> VersionStatus {
 /// configuration (upstream `packages/core/src/config/discovery.ts`): the
 /// platform system directory and, on macOS, the MDM preference plist,
 /// global or under a user's directory.
-pub(crate) struct ManagedSources<'a> {
-    pub(crate) system: &'a str,
-    pub(crate) preferences: Option<&'a str>,
+#[derive(Clone, Debug)]
+pub(crate) struct ManagedSources {
+    pub(crate) system: PathBuf,
+    pub(crate) preferences: Option<PathBuf>,
 }
 
 /// The managed preference plist's name.
 const MANAGED_PLIST: &str = "ai.opencode.managed.plist";
 
-impl ManagedSources<'static> {
-    #[cfg(not(target_os = "macos"))]
-    const HOST: Self = Self {
-        system: "/etc/opencode",
-        preferences: None,
-    };
-    #[cfg(target_os = "macos")]
-    const HOST: Self = Self {
-        system: "/Library/Application Support/opencode",
-        preferences: Some("/Library/Managed Preferences"),
-    };
+impl ManagedSources {
+    /// The host's sources, as 2.2.x looks for them.
+    pub(crate) fn host() -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let (system, preferences): (&str, Option<&str>) = ("/etc/opencode", None);
+        #[cfg(target_os = "macos")]
+        let (system, preferences) = (
+            "/Library/Application Support/opencode",
+            Some("/Library/Managed Preferences"),
+        );
+        Self {
+            system: PathBuf::from(system),
+            preferences: preferences.map(PathBuf::from),
+        }
+    }
 }
 
 /// Whether a managed source exists as 2.2.x tests it: the system
 /// directory is a directory, a plist a file (symlinks followed).
-pub(crate) fn managed_present(sources: &ManagedSources<'_>) -> bool {
-    std::path::Path::new(sources.system).is_dir()
-        || sources.preferences.is_some_and(|root| {
-            let root = std::path::Path::new(root);
+pub(crate) fn managed_present(sources: &ManagedSources) -> bool {
+    sources.system.is_dir()
+        || sources.preferences.as_ref().is_some_and(|root| {
             root.join(MANAGED_PLIST).is_file()
                 || std::fs::read_dir(root).is_ok_and(|entries| {
                     entries
@@ -175,21 +179,25 @@ pub(crate) fn managed_present(sources: &ManagedSources<'_>) -> bool {
         })
 }
 
-/// 2.0.x has no managed settings; any other version, or none seen yet,
-/// may read them.
-pub(crate) fn loads_managed(version: Option<&str>) -> bool {
-    version.and_then(via_routes::opencode::series) != Some("2.0")
+/// 2.0.x has no managed settings; every other series may read them.
+pub(crate) fn loads_managed(version: &str) -> bool {
+    via_routes::opencode::series(version) != Some("2.0")
 }
 
-/// Whether the server `binary` starts may read a managed source (§4.5).
-/// Only a version seen for the file `binary` names now can rule it out:
-/// after a binary replaced at the same path, the sources are checked.
-pub(crate) fn managed_applies(
-    instances: &InstanceCache,
-    binary: &std::path::Path,
-    sources: &ManagedSources<'_>,
-) -> bool {
-    loads_managed(instances.current_version(HARNESS, binary).as_deref()) && managed_present(sources)
+/// §4.5, per turn: the generation serving the turn, whose handshake read
+/// `version`, loads a managed source that exists now, which VIA neither
+/// requested nor can switch off. Decided afresh on every turn, from that
+/// generation alone: no version or presence is cached.
+pub(crate) fn managed_warning(version: &str, sources: &ManagedSources) -> Option<Warning> {
+    (loads_managed(version) && managed_present(sources)).then(|| Warning {
+        code: "config_switch_unverified",
+        message:
+            "the vendor loads host-managed settings, which VIA can neither switch off nor verify"
+                .to_owned(),
+        data: Some(serde_json::json!({"categories": [
+            {"category": "managed_settings", "requested": "off", "effective": "on"}
+        ]})),
+    })
 }
 
 /// The route this adapter serves, as refusals name it.
@@ -262,11 +270,7 @@ impl OpenCodeAdapter {
                 .iter()
                 .any(|refusal| refusal.kind == RefusalKind::BoundUnsupported)
         });
-        let (mut inherit, mut switch_warning) = effective_inherit(&categories(), requested);
-        if managed_applies(&self.instances, &self.binary, &ManagedSources::HOST) {
-            inherit.managed = true;
-            switch_warning = inherit.warning();
-        }
+        let (inherit, switch_warning) = effective_inherit(&categories(), requested);
         Ok(RoutePlan {
             harness: harness.name(),
             model: ModelChoice {

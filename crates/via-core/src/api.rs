@@ -1721,6 +1721,44 @@ impl Warning {
         self.code
     }
 
+    /// C1 §5, one entry per code: the `categories` a later
+    /// `config_switch_unverified` lists and the first lacks are added to the
+    /// first, so the session's frozen settings and a turn's own adapter
+    /// finding are one warning; the later entries are
+    /// left to the per-code rule. Nothing changes when none adds a category.
+    pub(crate) fn merge_switches(warnings: &mut [Self]) {
+        const SWITCH: &str = "config_switch_unverified";
+        let categories = |warning: &Self| -> Vec<Value> {
+            warning
+                .data
+                .as_ref()
+                .and_then(|data| data.get("categories"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let mut switches = warnings.iter_mut().filter(|warning| warning.code == SWITCH);
+        let Some(first) = switches.next() else {
+            return;
+        };
+        let mut merged = categories(first);
+        let known = merged.len();
+        for entry in switches.flat_map(|later| categories(later)) {
+            if !merged.contains(&entry) {
+                merged.push(entry);
+            }
+        }
+        if merged.len() == known {
+            return;
+        }
+        match first.data.as_mut().and_then(Value::as_object_mut) {
+            Some(data) => {
+                data.insert("categories".to_owned(), Value::Array(merged));
+            }
+            None => first.data = Some(serde_json::json!({ "categories": merged })),
+        }
+    }
+
     /// C1 §3.5: a settled cancel whose group absence is unproved.
     pub(crate) const CANCEL_CLEANUP_UNCERTAIN: Self = Self::new(
         "cancel_cleanup_uncertain",
@@ -2719,5 +2757,61 @@ mod tests {
             assert!(encoded <= 2048, "{encoded} bytes encoded");
             assert!(encoded + 6 > 2048, "{encoded} bytes encoded: cut too far");
         }
+    }
+
+    /// `vendors/opencode.md` §4.5: a turn's own `config_switch_unverified`
+    /// joins the session's frozen one as one warning, its categories after
+    /// the session's, none repeated; other warnings are untouched.
+    #[test]
+    fn a_turns_switch_warning_joins_the_sessions() {
+        use super::Warning;
+        let entry = |category: &str| json!({"category": category, "requested": "off", "effective": "unknown"});
+        let managed =
+            json!({"category": "managed_settings", "requested": "off", "effective": "on"});
+        let switch = |categories: serde_json::Value| {
+            Warning::adapter(
+                "config_switch_unverified",
+                Some(json!({ "categories": categories })),
+            )
+            .unwrap()
+        };
+        let mut warnings = vec![
+            switch(json!([entry("mcp"), entry("plugins")])),
+            Warning::adapter("deprecated", None).unwrap(),
+            switch(json!([managed.clone(), entry("mcp")])),
+        ];
+        Warning::merge_switches(&mut warnings);
+        // The later entry is left for the per-code rule to drop.
+        let codes: Vec<_> = warnings.iter().map(Warning::code).collect();
+        assert_eq!(
+            codes,
+            [
+                "config_switch_unverified",
+                "deprecated",
+                "config_switch_unverified"
+            ]
+        );
+        assert_eq!(
+            serde_json::to_value(&warnings[0]).unwrap()["data"]["categories"],
+            json!([entry("mcp"), entry("plugins"), managed])
+        );
+        // Repeats that add no category change nothing, whatever their data.
+        let padded =
+            || Warning::adapter("config_switch_unverified", Some(json!({"pad": "x"}))).unwrap();
+        let mut repeats = vec![padded(), padded()];
+        Warning::merge_switches(&mut repeats);
+        assert_eq!(
+            serde_json::to_value(&repeats[0]).unwrap()["data"],
+            json!({"pad": "x"})
+        );
+        // A lone warning stays exactly as it is, whatever its data.
+        let lone =
+            Warning::adapter("config_switch_unverified", Some(json!({"other": "kept"}))).unwrap();
+        let mut alone = vec![lone];
+        Warning::merge_switches(&mut alone);
+        assert_eq!(
+            serde_json::to_value(&alone[0]).unwrap()["data"],
+            json!({"other": "kept"})
+        );
     }
 }
