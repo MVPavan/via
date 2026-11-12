@@ -206,8 +206,9 @@ Warnings never stop a turn, but some change how you read it:
    the integrated tree after merging.
 
 `resume` returns once the turn is accepted. A resume sent while a turn runs
-is queued behind it (at most 8 per session). It is not mid-turn input, and
-`via steer` is unsupported on every route in this release.
+is queued behind it (at most 8 per session). It is not mid-turn input; for
+that, `via steer` adds text to the running turn on Claude (only while a tool
+runs), Codex and Pi, and is `unsupported_verb` on OpenCode.
 
 ## 9. Close and clean up
 

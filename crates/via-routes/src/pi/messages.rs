@@ -65,6 +65,12 @@ pub enum Record {
     UsageHidden,
     /// `extension_ui_request` (packet §6).
     UiRequest(UiRequest),
+    /// `queue_update` (docs `json.md`): the whole steering queue after a
+    /// change, as Pi holds it (packet §2.3).
+    QueueUpdate {
+        /// `steering`, in queue order.
+        steering: Vec<String>,
+    },
     /// Any other record, known or not: activity, no observation.
     Activity,
 }
@@ -89,6 +95,10 @@ pub enum MessageEnd {
     Assistant(Box<AssistantEnd>),
     /// The system patch.
     System(Box<SystemPatch>),
+    /// A user message (the prompt's echo, or an injected steer, packet
+    /// §2.3): the text of each `text` block, in order, or the content when
+    /// it is one string; any other content gives none.
+    User(Vec<String>),
     /// Another role's: activity.
     Other,
 }
@@ -249,6 +259,20 @@ pub fn decode(line: &[u8]) -> Result<Record, DecodeError> {
                 .transpose()?,
         ),
         "summarization_retry_scheduled" => Record::UsageHidden,
+        "queue_update" => Record::QueueUpdate {
+            steering: object
+                .get("steering")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries
+                        .iter()
+                        .map(|entry| entry.as_str().map(str::to_owned))
+                        .collect::<Option<Vec<_>>>()
+                })
+                .ok_or(DecodeError::Malformed(
+                    "a queue_update without its steering entries",
+                ))?,
+        },
         "extension_ui_request" => Record::UiRequest(UiRequest {
             id: optional_short(object, "id", "an extension_ui_request with a malformed id")?,
             // C2 A1: room for the Adapter's prefix within 1 KiB.
@@ -340,8 +364,24 @@ fn message_end(message: &Map<String, Value>) -> Result<MessageEnd, DecodeError> 
     Ok(match role(message)? {
         Role::Assistant => MessageEnd::Assistant(Box::new(assistant(message)?)),
         Role::System => MessageEnd::System(Box::new(system(message)?)),
-        Role::User | Role::Other => MessageEnd::Other,
+        Role::User => MessageEnd::User(user_text(message)),
+        Role::Other => MessageEnd::Other,
     })
+}
+
+/// A user message's text (packet §2.3): read only to recognize a steer's
+/// injection, so content VIA cannot read is no text, never malformed.
+fn user_text(message: &Map<String, Value>) -> Vec<String> {
+    match message.get("content") {
+        Some(Value::String(text)) => vec![text.clone()],
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|block| block.get("text").and_then(Value::as_str))
+            .map(str::to_owned)
+            .collect(),
+        _ => Vec::new(),
+    }
 }
 
 /// Pi's documented `AssistantMessage`: every member VIA reads present and
@@ -516,6 +556,35 @@ pub(super) fn command(id: &str, kind: &str) -> Vec<u8> {
     line(&json!({"id": id, "type": kind}))
 }
 
+/// A steer line's bytes besides its escaped text, for any turn and
+/// token: `{"id":"via-N-steer-T","type":"steer","message":""}` and its
+/// newline, with both numbers at their widest.
+const STEER_OVERHEAD: usize = 96;
+
+/// The encoded bytes of the steer line carrying `text` (packet §2.3), for
+/// the steer lane's budget.
+#[must_use]
+pub fn steer_line_len(text: &str) -> usize {
+    crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD)
+}
+
+/// The longest dialog cancellation ([`ui_cancel`]): an ID of at most
+/// [`SHORT_MAX`] bytes, each escaped to at most six, and the rest of its
+/// line.
+pub(super) const DECLINE_LINE_MAX: usize = 6 * SHORT_MAX + 64;
+
+/// The longest steer line VIA writes (packet §2.3): Wire's 64 KiB control
+/// budget less a dialog cancellation's room. Route keeps at most one steer
+/// and one cancellation outstanding, so a cancellation always fits beside
+/// a steer; a longer steer is refused before anything is written.
+pub(super) const STEER_LINE_MAX: usize = crate::steer::CONTROL_BYTES - DECLINE_LINE_MAX;
+
+/// One steer (packet §2.3), `{"id":ID,"type":"steer","message":TEXT}`.
+#[must_use]
+pub(super) fn steer(id: &str, text: &str) -> Vec<u8> {
+    line(&json!({"id": id, "type": "steer", "message": text}))
+}
+
 /// The cancellation of the dialog `id` (packet §6).
 #[must_use]
 pub(super) fn ui_cancel(id: &str) -> Vec<u8> {
@@ -598,10 +667,31 @@ mod tests {
             ),
             Ok(Record::MessageUpdate { model: false })
         ));
-        assert!(matches!(
-            decoded(&json!({"type": "queue_update"})),
-            Ok(Record::Activity)
-        ));
+        let Ok(Record::QueueUpdate { steering }) =
+            decoded(&json!({"type": "queue_update", "steering": ["a", "b"], "followUp": []}))
+        else {
+            panic!("queue_update")
+        };
+        assert_eq!(steering, ["a", "b"]);
+        let user = |content: Value| {
+            decoded(
+                &json!({"type": "message_end", "message": {"role": "user", "content": content}}),
+            )
+        };
+        let Ok(Record::MessageEnd(MessageEnd::User(text))) = user(json!([
+            {"type": "text", "text": "S"}, {"type": "image", "data": "x"}]))
+        else {
+            panic!("user message")
+        };
+        assert_eq!(text, ["S"]);
+        let Ok(Record::MessageEnd(MessageEnd::User(text))) = user(json!("S")) else {
+            panic!("user message as a string")
+        };
+        assert_eq!(text, ["S"]);
+        let Ok(Record::MessageEnd(MessageEnd::User(text))) = user(json!(7)) else {
+            panic!("unreadable user content")
+        };
+        assert!(text.is_empty());
         let patch = decoded(&json!({"type": "message_end", "message": {"role": "system",
             "sections": {"project_context": null}, "toolsAdded": [{"name": "read"}]}}))
         .unwrap();
@@ -652,6 +742,15 @@ mod tests {
             Err(DecodeError::Malformed(_))
         ));
         assert!(matches!(decoded(&json!(["x"])), Err(DecodeError::NotTyped)));
+        for queue in [
+            json!({"type": "queue_update"}),
+            json!({"type": "queue_update", "steering": [1]}),
+        ] {
+            assert!(
+                matches!(decoded(&queue), Err(DecodeError::Malformed(_))),
+                "{queue}"
+            );
+        }
         assert!(matches!(
             decoded(
                 &json!({"type": "message_end", "message": {"role": "assistant",
@@ -699,6 +798,30 @@ mod tests {
             request("m".repeat(longest + 1)),
             Err(DecodeError::Malformed(_))
         ));
+    }
+
+    /// Packet §2.3: the steer line is one JSON object whatever its text
+    /// holds, within the size the steer lane budgets for it.
+    #[test]
+    fn steer_line_is_one_object_within_its_budget() {
+        let text = "a\"b\n\u{1}é";
+        let id = format!("via-{}-steer-{}", u64::MAX, u64::MAX);
+        let bytes = steer(&id, text);
+        assert!(bytes.len() <= steer_line_len(text), "{}", bytes.len());
+        let value: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(value, json!({"id": id, "type": "steer", "message": text}));
+    }
+
+    /// Review r1 #4: the longest cancellation fits its room, and a steer
+    /// at [`STEER_LINE_MAX`] leaves that room in Wire's budget.
+    #[test]
+    fn a_cancellation_fits_beside_the_longest_steer() {
+        let id = "\u{1}".repeat(SHORT_MAX);
+        assert!(ui_cancel(&id).len() <= DECLINE_LINE_MAX);
+        assert_eq!(
+            STEER_LINE_MAX + DECLINE_LINE_MAX,
+            crate::steer::CONTROL_BYTES
+        );
     }
 
     /// The prompt line is one JSON object whatever the prompt holds.

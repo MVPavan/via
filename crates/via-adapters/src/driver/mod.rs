@@ -473,7 +473,8 @@ impl DriverKind {
             Self::Fake(fake) => Some(&fake.profile().capabilities.verbs.steer),
             Self::Claude(_) => Some(crate::claude::steer_support()),
             Self::Codex(_) => Some(crate::codex::steer_support()),
-            Self::Pi(_) | Self::OpenCode(_) => None,
+            Self::Pi(_) => Some(crate::pi::steer_support()),
+            Self::OpenCode(_) => None,
         }
     }
 

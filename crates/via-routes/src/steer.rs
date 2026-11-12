@@ -58,7 +58,7 @@ pub enum SteerRefused {
     OverCapacity,
     /// The running turn cannot take this steer now (C2 §2 `NotSteerable`):
     /// the vendor refused it, or the route takes no input in the turn's
-    /// current phase. Nothing was applied.
+    /// current phase or form. Nothing was applied.
     NotSteerable,
 }
 
@@ -162,6 +162,12 @@ impl SteerProgress {
     /// The route is about to write the input's first byte.
     pub(crate) fn mark_write_started(&self) {
         self.write_started.store(true, Ordering::Release);
+    }
+
+    /// The input's write was withdrawn before its first byte: nothing of
+    /// it was written after all.
+    pub(crate) fn mark_unwritten(&self) {
+        self.write_started.store(false, Ordering::Release);
     }
 
     /// The vendor acknowledged the input; marked before its report is

@@ -715,7 +715,7 @@ refusal cache).
 | `run_turn` submission | The execution rule (§7.2), the effort step (§5), then one `POST /api/session/{id}/prompt {id:<caller ID>, text}`; outcomes §8 | E17, E30, E50 |
 | Acceptance | 200 whose `data.id` is the caller ID and `data.sessionID` the session, or `session.inbox.enqueued{sessionID, inboxID:<caller ID>}`, whichever first; deduplicated | E17, E19, E30 |
 | Observations, terminal, final text | §7 | E19, E23 |
-| `steer` | **Unsupported in the first release** (owner deferral; Claude and Codex steer are partial: via-1l3, via-gaz). On 2.0.22 a busy `delivery:"steer"` prompt is injected at the next step boundary of the running execution with one terminal (E26), so AD10's "separate conversation" reason is stale | E26 |
+| `steer` | **Unsupported in the first release** (owner deferral; Claude, Codex and Pi steer are partial: via-1l3, via-gaz, via-1ca). On 2.0.22 a busy `delivery:"steer"` prompt is injected at the next step boundary of the running execution with one terminal (E26), so AD10's "separate conversation" reason is stale | E26 |
 | Interrupt (stop order; the wall's cleanup step) | §7.4 | E24, E49 |
 | `close` (one session) | Cancel queued/active work under C1 (§7.4), then detach at a cutoff in decode order (C2 §3), release the lease; no vendor call; `vendor_closed:false`, `leftovers:null`; never `DELETE` the vendor session | — |
 | Idle retirement, daemon stop | Same as Codex | E4, E25 |

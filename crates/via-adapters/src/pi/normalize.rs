@@ -5,6 +5,7 @@
 //! and `vendor_code` are built from the provider error's matched status
 //! and safe codes only (§5.4).
 
+use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 use tokio::time::Instant;
 
@@ -16,7 +17,7 @@ use via_routes::pi::{
 
 use crate::observation::{
     Acceptance, ClassHint, CostProvenance, CostReport, Decline, Identity, InstanceReport,
-    Observation, ProgressMarks, StopReason, UsageSample, VendorTerminal,
+    Observation, ProgressMarks, SteerDelivery, SteerToken, StopReason, UsageSample, VendorTerminal,
 };
 use crate::{AcceptanceToken, VendorTerminalStatus, VendorTurnId, final_text_pieces_owned};
 
@@ -123,6 +124,11 @@ impl Normalizer {
                 })]
             }
             PiItem::Settled => self.final_text(),
+            // Packet §2.3: Pi injected the steer into the run.
+            PiItem::SteerDelivered { token } => vec![Observation::SteerDelivered {
+                delivery: SteerDelivery::Partial(Cow::Borrowed(super::plan::STEER_SEMANTICS)),
+                token: SteerToken::new(token),
+            }],
             PiItem::Refused | PiItem::AbortAnswered(_) => Vec::new(),
         }
     }
@@ -192,8 +198,9 @@ impl Normalizer {
             | Record::Lifecycle
             | Record::Settled
             | Record::MessageStart(_)
-            | Record::MessageEnd(MessageEnd::Other)
+            | Record::MessageEnd(MessageEnd::User(_) | MessageEnd::Other)
             | Record::UiRequest(_)
+            | Record::QueueUpdate { .. }
             | Record::Activity => Vec::new(),
         }
     }

@@ -1200,6 +1200,361 @@ fn pi_probe(answer: bool) -> Value {
     })
 }
 
+/// A valid caller handle: `h_` and 43 base64url digits whose last is `A`.
+const HANDLE: &str = "h_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+/// The steered turn's prompt and steer text.
+const PI_PROMPT: &str = "Run sleep 30 with bash.";
+const PI_STEER: &str = "STEER-KEYED";
+
+/// One Pi record line in which `"@name@"` is the stdin capture `name`
+/// (its JSON text, quotes included).
+fn pi_line(record: &Value, captures: &[&str]) -> Value {
+    let mut line = record.to_string();
+    for name in captures {
+        line = line.replace(&format!("\"@{name}@\""), &format!("${{{name}}}"));
+    }
+    json!({"emit": {"line": line}})
+}
+
+/// A replaying `pi --mode rpc` turn (Pi packet §§2.1, 2.3): the handshake
+/// reading back the launched session, the prompt's `started` reply, a
+/// tool, then VIA's one steer, queued and injected before the next model
+/// call (E20, E55). It then holds the turn at a `SIGUSR1` gate (step
+/// [`PI_GATE`]), so a steer written again would be read, and fail the
+/// replay, before the run settles.
+fn pi_steered_turn() -> Value {
+    let usage = json!({"input": 80, "output": 10, "cacheRead": 20, "cacheWrite": 0,
+        "reasoning": 0, "totalTokens": 110, "cost": {"total": 0.5}});
+    let assistant = |content: Value, stop: &str| json!({"role": "assistant", "content": content, "stopReason": stop, "usage": usage});
+    let user = |text: &str| json!({"role": "user", "content": [{"type": "text", "text": text}]});
+    let emit = |record: Value| pi_line(&record, &[]);
+    let expect =
+        |line: Value, name: &str| json!({"expect": {"line": line, "capture": {name: "/id"}}});
+    let reply = |name: &str, command: &str, data: Value| {
+        pi_line(
+            &json!({"id": format!("@{name}@"), "type": "response", "command": command,
+                "success": true, "data": data}),
+            &[name],
+        )
+    };
+    let call = json!([{"type": "toolCall", "id": "call_1", "name": "bash",
+        "arguments": {"command": "sleep 30"}}]);
+    let done = assistant(json!([{"type": "text", "text": "ok"}]), "stop");
+    let result = json!({"role": "toolResult", "toolCallId": "call_1", "toolName": "bash",
+        "content": [{"type": "text", "text": "done\n"}], "isError": false});
+    let mut steps = vec![
+        expect(json!({"type": "get_state"}), "gs"),
+        expect(json!({"type": "get_available_models"}), "gm"),
+        expect(json!({"type": "get_commands"}), "gc"),
+        reply(
+            "gs",
+            "get_state",
+            json!({"model": {"provider": "openai", "id": "gpt-6-luna"}, "thinkingLevel": "off",
+                "sessionFile": "${sdir}/2026-10-06T00-00-00-000Z_${sid}.jsonl",
+                "sessionId": "${sid}"}),
+        ),
+        reply(
+            "gm",
+            "get_available_models",
+            json!({"models": [{"provider": "openai", "id": "gpt-6-luna"}]}),
+        ),
+        reply("gc", "get_commands", json!({"commands": []})),
+        expect(json!({"type": "prompt", "message": PI_PROMPT}), "p"),
+        reply("p", "prompt", json!({"disposition": "started"})),
+    ];
+    let started = steps.len();
+    steps.extend([
+        emit(json!({"type": "agent_start"})),
+        emit(json!({"type": "turn_start"})),
+        emit(json!({"type": "message_end", "message": user(PI_PROMPT)})),
+        emit(json!({"type": "message_end", "message": assistant(call, "toolUse")})),
+        emit(
+            json!({"type": "tool_execution_start", "toolCallId": "call_1",
+            "toolName": "bash", "args": {"command": "sleep 30"}}),
+        ),
+    ]);
+    // VIA steers once the run is accepted, whatever Pi wrote since.
+    let mut steer = expect(json!({"type": "steer", "message": PI_STEER}), "s1");
+    steer["expect"]["after_emit"] = json!(started);
+    steps.extend([
+        steer,
+        emit(json!({"type": "queue_update", "steering": [PI_STEER], "followUp": []})),
+        reply("s1", "steer", json!({"disposition": "queued"})),
+        emit(
+            json!({"type": "tool_execution_end", "toolCallId": "call_1", "toolName": "bash",
+            "result": {"content": []}, "isError": false}),
+        ),
+        emit(json!({"type": "message_end", "message": result})),
+        emit(json!({"type": "turn_end"})),
+        emit(json!({"type": "turn_start"})),
+        emit(json!({"type": "queue_update", "steering": [], "followUp": []})),
+        emit(json!({"type": "message_end", "message": user(PI_STEER)})),
+    ]);
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    assert_eq!(steps.len(), PI_GATE, "the gate's step");
+    steps.extend([
+        emit(json!({"type": "message_end", "message": done})),
+        emit(json!({"type": "turn_end"})),
+        emit(json!({"type": "agent_end"})),
+        emit(json!({"type": "agent_settled"})),
+        json!({"await_eof": {}}),
+    ]);
+    json!({
+        "source": "synthetic (PI-8): a steer into the running Pi turn (E20, E55)",
+        "argv": pi_turn_argv(),
+        "deadline_ms": 20000,
+        "steps": steps,
+    })
+}
+
+/// A first Pi turn's argv (Pi packet §4.1), its session directory and
+/// derived session ID captured as `sdir` and `sid`.
+fn pi_turn_argv() -> Value {
+    let mut argv: Vec<Value> = ["--mode", "rpc", "--model", "openai/gpt-6-luna"]
+        .map(|arg| json!(arg))
+        .to_vec();
+    argv.extend([
+        json!("--session-dir"),
+        json!({"capture": "sdir"}),
+        json!("--session-id"),
+        json!({"capture": "sid"}),
+    ]);
+    argv.extend(
+        [
+            "--tools",
+            "read,bash,edit,write",
+            "--no-approve",
+            "-ne",
+            "-np",
+            "--offline",
+        ]
+        .map(|arg| json!(arg)),
+    );
+    Value::Array(argv)
+}
+
+/// The 1-based step of [`pi_steered_turn`]'s gate.
+const PI_GATE: usize = 23;
+
+impl Sandbox {
+    /// One CLI call's JSON reply, which must succeed.
+    fn json_ok(&self, args: &[&str]) -> TestResult<Value> {
+        let run = self.run_within(args, Duration::from_secs(30))?;
+        check(run.status.success(), || {
+            format!(
+                "via {args:?}: {} {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            )
+        })?;
+        Ok(serde_json::from_slice(&run.stdout)?)
+    }
+
+    /// Waits until `session`'s running turn is accepted: a steer then
+    /// reaches it.
+    fn await_accepted(&self, session: &str) -> TestResult {
+        let by = Instant::now() + Duration::from_secs(20);
+        loop {
+            let status = self.json_ok(&["status", session, "--json"])?;
+            if status["active_turn"]["phase"] == "accepted" {
+                return Ok(());
+            }
+            check(Instant::now() < by, || format!("never accepted: {status}"))?;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// The refusal of the steer `args`: its exit status and its error.
+    fn steer_error(&self, args: &[&str]) -> TestResult<(Option<i32>, Value)> {
+        let run = self.run_within(args, Duration::from_secs(30))?;
+        let error: Value = serde_json::from_slice(&run.stderr).unwrap_or(Value::Null);
+        check(!run.status.success() && error.is_object(), || {
+            format!(
+                "via {args:?}: expected a refusal, got {} {}",
+                run.status,
+                String::from_utf8_lossy(&run.stderr)
+            )
+        })?;
+        Ok((run.status.code(), error))
+    }
+
+    /// Stops the idle daemon with `via daemon stop`, reaps it, and starts a
+    /// new one on the same state.
+    fn restart_daemon(&mut self) -> TestResult {
+        self.json_ok(&["daemon", "stop", "--json"])?;
+        let mut child = self.daemon.take().ok_or("no directly owned daemon")?;
+        check(
+            outer_cleanup::reap_by(&mut child, Instant::now() + Duration::from_secs(20)),
+            || "the stopped daemon did not exit".to_owned(),
+        )?;
+        self.start_daemon().map(|_| ())
+    }
+
+    /// A steer of `text` into `session` refused with request error `kind`.
+    fn steer_refused(&self, session: &str, text: &str, kind: &str) -> TestResult {
+        let args = [
+            "steer", session, "--handle", HANDLE, "--text", text, "--json",
+        ];
+        let run = self.run_within(&args, Duration::from_secs(30))?;
+        let error: Value = serde_json::from_slice(&run.stderr).unwrap_or(Value::Null);
+        check(
+            run.status.code() == Some(2) && error["data"]["kind"] == kind,
+            || {
+                format!(
+                    "via {args:?}: expected {kind}, got {} {}",
+                    run.status,
+                    String::from_utf8_lossy(&run.stderr)
+                )
+            },
+        )
+    }
+}
+
+/// Waits until `program`'s fake logged progress `line`.
+fn fake_progress(program: &Path, line: &str) -> TestResult {
+    let mut log = program.as_os_str().to_owned();
+    log.push(".progress");
+    let by = Instant::now() + Duration::from_secs(20);
+    loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|seen| seen == line) {
+            return Ok(());
+        }
+        check(Instant::now() < by, || {
+            format!("the fake never logged {line:?}")
+        })?;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Pi packet §2.3 (PI-8) through the real binary, daemon and Store, C1
+/// §3.4 keyed steer: a steer into the running Pi turn is delivered once Pi
+/// injected it, `{turn, delivery: queued_after_current_tool}`. A repeat
+/// under its `op_key` replays the stored outcome while the turn still
+/// runs and writes nothing (the fake, held at its gate, would read a
+/// second steer line and fail its replay). A keyed steer Pi would expand
+/// (`/skill:`) is `steer_failed` `not_steerable`, nothing written, and its
+/// repeat replays that refusal. The turn then completes, with one
+/// `steer.delivered`, and a steer after it is `no_active_turn`. After the
+/// daemon restarts, both keys replay their stored outcomes.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end story: keyed outcomes before and after a restart"
+)]
+fn s_launch_pi_keyed_steer_replays_its_outcome() -> TestResult {
+    evidenced(|| {
+        let mut sandbox = Sandbox::new()?;
+        let pi = sandbox.fake_vendor("pi", "replay", &pi_steered_turn())?;
+        sandbox.pi_profile()?;
+        sandbox.config(&json!({"harnesses":{"pi":{"binary":pi}}}).to_string())?;
+        sandbox.start_daemon()?;
+        let work = sandbox.root.path().join("work");
+        daemon::private_dir(&work)?;
+        let work = work.to_string_lossy().into_owned();
+        let receipt = sandbox.json_ok(&[
+            "spawn",
+            "--harness",
+            "pi",
+            "--model",
+            "openai/gpt-6-luna",
+            "--prompt",
+            PI_PROMPT,
+            "--cwd",
+            &work,
+            "--handle",
+            HANDLE,
+            "--background",
+            "--json",
+        ])?;
+        let session = receipt["session_id"]
+            .as_str()
+            .ok_or("receipt has no session")?
+            .to_owned();
+        sandbox.await_accepted(&session)?;
+        let steer = [
+            "steer",
+            &session,
+            "--handle",
+            HANDLE,
+            "--text",
+            PI_STEER,
+            "--op-key",
+            "pi-steer-1",
+            "--json",
+        ];
+        let first = sandbox.json_ok(&steer)?;
+        check(
+            first["delivery"] == "queued_after_current_tool"
+                && first["turn"] == format!("{session}/1"),
+            || format!("the steer's reply: {first}"),
+        )?;
+        fake_progress(&pi, &format!("at {PI_GATE} launch 1"))?;
+        let repeat = sandbox.json_ok(&steer)?;
+        check(repeat == first, || {
+            format!("the repeat {repeat} is not the stored {first}")
+        })?;
+        let expanded = [
+            "steer",
+            &session,
+            "--handle",
+            HANDLE,
+            "--text",
+            "/skill:review the docs",
+            "--op-key",
+            "pi-steer-2",
+            "--json",
+        ];
+        let refused = sandbox.steer_error(&expanded)?;
+        check(
+            refused.1["data"]["kind"] == "steer_failed"
+                && refused.1["data"]["reason"] == "not_steerable"
+                && refused.1["data"]["delivery"] == "none",
+            || format!("the expanded steer's refusal: {refused:?}"),
+        )?;
+        let again = sandbox.steer_error(&expanded)?;
+        check(again == refused, || {
+            format!("the repeat {again:?} is not the stored {refused:?}")
+        })?;
+        let pid = fake_pids(&pi)?
+            .first()
+            .copied()
+            .ok_or("the fake never launched")?;
+        let pid = rustix::process::Pid::from_raw(i32::try_from(pid)?).ok_or("pid 0")?;
+        rustix::process::kill_process(pid, rustix::process::Signal::USR1)?;
+        let result = sandbox.json_ok(&[
+            "wait",
+            &format!("{session}/1"),
+            "--timeout-ms",
+            "20000",
+            "--json",
+        ])?;
+        check(
+            result["state"] == "completed" && result["final_text"] == "ok",
+            || format!("the steered turn's result: {result}"),
+        )?;
+        let events =
+            sandbox.json_ok(&["events", &session, "--types", "steer.delivered", "--json"])?;
+        check(
+            events["events"].as_array().map(Vec::len) == Some(1)
+                && events["events"][0]["delivery"] == "queued_after_current_tool",
+            || format!("steer.delivered events: {events}"),
+        )?;
+        sandbox.steer_refused(&session, "late", "no_active_turn")?;
+        sandbox.restart_daemon()?;
+        let replayed = sandbox.json_ok(&steer)?;
+        check(replayed == first, || {
+            format!("after the restart, {replayed} is not the stored {first}")
+        })?;
+        let replayed = sandbox.steer_error(&expanded)?;
+        check(replayed == refused, || {
+            format!("after the restart, {replayed:?} is not the stored {refused:?}")
+        })?;
+        nothing_left(&sandbox, &[&pi], Instant::now() + Duration::from_secs(15))
+    })
+}
+
 /// A fake `opencode serve --stdio` answering only the handshake's routes:
 /// its version, no integration, a one-model catalog and the event stream.
 fn opencode_server() -> Value {

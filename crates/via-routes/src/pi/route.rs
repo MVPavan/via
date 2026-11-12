@@ -5,7 +5,8 @@
 //! three commands and their checks before any prompt, the one prompt, the
 //! command pairing, the decline of every dialog on the control lane, the
 //! one abort (paired by the ID it allocates) and its reply's wait after
-//! `agent_settled`, and stdin EOF only after them. Identity, acceptance,
+//! `agent_settled`, the steer lane ([`super::steer`]), and stdin EOF only
+//! after them. Identity, acceptance,
 //! usage, the terminal mapping and the evidence records are the
 //! Adapter's.
 
@@ -13,16 +14,18 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::messages::{
     AssistantEnd, DecodeError, MessageEnd, Record, Response, UiRequest, command, commands_data,
-    decode, models_data, prompt_start, state_data, ui_cancel,
+    decode, models_data, prompt_start, state_data, steer, ui_cancel,
 };
+use super::steer::{SteerEvent, SteerFence, Steering, refusal};
 use crate::private::{
     self, AfterTerminal, Answer, Closed, Failed, Hop, Interrupt, Next, PrivateProtocol, Serving,
     protocol, transport, wire_cause,
 };
+use crate::steer::SteerRequest;
 use crate::{
     Deadline, PrivateProcessSpec, Retirement, RouteError, RouteFailure, RouteRuntime, SendOutcome,
     StopSources, StopWatch, StoreFailure, TurnNumber,
@@ -109,6 +112,12 @@ pub enum PiItem {
     Refused,
     /// The abort's paired reply (packet §7.1), success or not.
     AbortAnswered(bool),
+    /// Pi injected the steer of `token` into the run (packet §2.3): its
+    /// user message, after the queue dropped it.
+    SteerDelivered {
+        /// The token the driver's steer request carried.
+        token: u64,
+    },
 }
 
 /// Who the turn runs as and what its handshake must read back (packet
@@ -204,9 +213,10 @@ impl PiRoute {
     /// private lifecycle (S1 rules 1 to 4, F21): the handshake and its
     /// checks before the prompt, then the run to `agent_settled`; the stop
     /// order's soft stop is the one abort, whose reply is awaited after
-    /// `agent_settled` up to the order's `force_at`. Every admitted record
-    /// goes on the `hop` in decode order; up to 1,024 records (4 MiB) wait
-    /// for room on it. The turn's end goes on `end`. Returns the process's
+    /// `agent_settled` up to the order's `force_at`; the driver's `steer`
+    /// lane is served meanwhile (packet §2.3). Every admitted record goes
+    /// on the `hop` in decode order; up to 1,024 records (4 MiB) wait for
+    /// room on it. The turn's end goes on `end`. Returns the process's
     /// retirement.
     pub async fn turn(
         &self,
@@ -218,7 +228,11 @@ impl PiRoute {
             watch::Receiver<Option<tokio::time::Instant>>,
             (StopWatch, StopSources),
         ),
-        input: (PiExpect, oneshot::Sender<PiTurn>),
+        input: (
+            PiExpect,
+            (mpsc::Receiver<SteerRequest>, SteerFence),
+            oneshot::Sender<PiTurn>,
+        ),
     ) -> Retirement {
         private::turn::<PiLane>(&self.runtime, process, start, hop, signals, input).await
     }
@@ -312,6 +326,8 @@ pub(crate) struct PiLane {
     abort_answered: Option<bool>,
     /// Compactions admitted before `started` ([`HELD_SAMPLES_MAX`]).
     held: usize,
+    /// The steer lane (packet §2.3).
+    steering: Steering,
 }
 
 /// A dialog VIA could not cancel, or cannot be answered: the turn fails
@@ -337,6 +353,35 @@ impl PiLane {
                 answered: self.abort_answered,
             },
         });
+    }
+
+    /// Packet §2.3: steer `request`, written as one `steer` command while
+    /// the run is on and steerable, else refused with nothing written.
+    fn steer(serving: &mut Serving<'_, Self>, request: SteerRequest) {
+        let turn = serving.turn;
+        let steerable = serving.lane.phase == Phase::Started
+            && !serving.terminated
+            && serving.interrupt == Interrupt::NotSent
+            && serving.stall.is_none();
+        let expected = request.expected_vendor_turn.as_deref();
+        if let Some(refused) = refusal(steerable, expected, &prompt_id(turn), &request.text) {
+            // The steer caller went away: nobody waits for the answer.
+            let _ = request.reply.send(Err(refused));
+            return;
+        }
+        let id = Steering::id(turn, request.token);
+        serving.lane.pending.push((id.clone(), "steer"));
+        let write = serving.sender.write(
+            OutboundMessage::Control(steer(&id, &request.text)),
+            WriteBounds::CutAt(serving.deadline),
+        );
+        let sender = serving.sender.clone();
+        // Marked started by the fence, as it registers the write.
+        serving.lane.steering.sent(
+            request,
+            id,
+            (write, Arc::new(move |ticket| sender.withdraw(ticket))),
+        );
     }
 
     /// A fresh request ID for `kind`, awaiting its reply.
@@ -430,12 +475,7 @@ impl PiLane {
                 Ok(PiItem::Refused)
             }
             "prompt" => {
-                let disposition = reply
-                    .data
-                    .as_ref()
-                    .and_then(|data| data.get("disposition"))
-                    .and_then(serde_json::Value::as_str);
-                if disposition != Some("started") {
+                if disposition(reply) != Some("started") {
                     // `handled` and `queued` cannot occur on an idle
                     // fresh process under `-ne -np` (E40).
                     return Err(protocol(turn, "a prompt reply other than started").into());
@@ -449,6 +489,14 @@ impl PiLane {
             "abort" => {
                 self.abort_answered = Some(reply.success);
                 Ok(PiItem::AbortAnswered(reply.success))
+            }
+            // Packet §2.3: `queued` is not delivery.
+            "steer" => {
+                let queued = reply.success && disposition(reply) == Some("queued");
+                if let Some(id) = &reply.id {
+                    self.steering.replied(id, queued);
+                }
+                Ok(PiItem::Record(Record::Activity))
             }
             _ => Err(protocol(turn, "a reply to no outstanding VIA command").into()),
         }
@@ -521,6 +569,21 @@ impl PiLane {
     }
 }
 
+/// A command reply's `data.disposition`.
+fn disposition(reply: &Response) -> Option<&str> {
+    reply
+        .data
+        .as_ref()
+        .and_then(|data| data.get("disposition"))
+        .and_then(serde_json::Value::as_str)
+}
+
+/// The prompt's request ID in `turn`: the turn's vendor turn ID (packet
+/// §2.1 step 4).
+fn prompt_id(turn: TurnNumber) -> String {
+    format!("via-{}-prompt", turn.get())
+}
+
 /// Packet §7.1's cancellation marker on an assistant message.
 #[must_use]
 pub fn is_marker(message: &AssistantEnd) -> bool {
@@ -579,6 +642,7 @@ async fn read_replies(
             }
             Err(error) => return Err(wire_cause::<PiLane>(turn, &error).into()),
         };
+        serving.lane.steering.record();
         let record = match PiLane::decode(message.bytes(), turn) {
             Ok(record) => record,
             Err(cause) => {
@@ -595,7 +659,7 @@ async fn read_replies(
                 .lane
                 .handshake_reply(&reply)
                 .map_err(|why| protocol(turn, why))?,
-            Record::Activity => {}
+            Record::Activity | Record::QueueUpdate { .. } => {}
             Record::UiRequest(_)
             | Record::Lifecycle
             | Record::Settled
@@ -615,7 +679,11 @@ async fn read_replies(
 
 /// Pi's RPC over the private lifecycle.
 impl PrivateProtocol for PiLane {
-    type Input = (PiExpect, oneshot::Sender<PiTurn>);
+    type Input = (
+        PiExpect,
+        (mpsc::Receiver<SteerRequest>, SteerFence),
+        oneshot::Sender<PiTurn>,
+    );
     type Start = PiStart;
     type Payload = Record;
     type Message = PiItem;
@@ -623,12 +691,12 @@ impl PrivateProtocol for PiLane {
     type Result = PiRouteResult;
     type Kept = Infallible;
     type Keep = Infallible;
-    type Event = Infallible;
+    type Event = SteerEvent;
 
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a record";
 
-    fn open((expect, end): Self::Input) -> Self {
+    fn open((expect, (requests, fence), end): Self::Input) -> Self {
         Self {
             end,
             expect,
@@ -641,6 +709,7 @@ impl PrivateProtocol for PiLane {
             assistant: None,
             abort_answered: None,
             held: 0,
+            steering: Steering::new(requests, fence),
         }
     }
 
@@ -677,8 +746,7 @@ impl PrivateProtocol for PiLane {
     /// Packet §2.1 step 4: exactly one prompt, under the ID the handshake
     /// allocated last ([`PiLane::request`]).
     fn start_message(start: PiStart) -> Result<OutboundMessage, RouteError> {
-        let id = format!("via-{}-prompt", start.turn.get());
-        Ok(prompt_start(&id, start.prompt))
+        Ok(prompt_start(&prompt_id(start.turn), start.prompt))
     }
 
     fn submitted(&mut self) {
@@ -702,13 +770,16 @@ impl PrivateProtocol for PiLane {
     /// `started`, a lifecycle, message or tool record is protocol and
     /// compaction is admitted, at most [`HELD_SAMPLES_MAX`] times; one `agent_settled`, only after an
     /// assistant message that is not a tool request; every dialog with an
-    /// ID cancelled at once, one without an ID protocol.
+    /// ID cancelled at once, one without an ID protocol. Queue changes and
+    /// user messages go to the steer lane (packet §2.3).
     async fn admit(
         serving: &mut Serving<'_, Self>,
         record: Record,
     ) -> Result<Option<PiItem>, Failed> {
         let turn = serving.turn;
+        let terminated = serving.terminated;
         let lane = &mut serving.lane;
+        lane.steering.record();
         let item = match record {
             Record::Response(reply) => lane.reply(turn, &reply)?,
             Record::UiRequest(request) => return Self::decline(serving, request).await,
@@ -723,6 +794,10 @@ impl PrivateProtocol for PiLane {
             }
             Record::CompactionEnd(_) | Record::UsageHidden | Record::Activity => {
                 PiItem::Record(record)
+            }
+            Record::QueueUpdate { steering } => {
+                lane.steering.queue(&steering);
+                PiItem::Record(Record::Activity)
             }
             _ if !matches!(lane.phase, Phase::Started | Phase::Settled) => {
                 return Err(
@@ -758,6 +833,12 @@ impl PrivateProtocol for PiLane {
                 lane.assistant = Some(message.clone());
                 PiItem::Record(Record::MessageEnd(MessageEnd::Assistant(message)))
             }
+            Record::MessageEnd(MessageEnd::User(text)) => {
+                match lane.steering.user_message(&text, terminated) {
+                    Some(token) => PiItem::SteerDelivered { token },
+                    None => PiItem::Record(Record::Activity),
+                }
+            }
             Record::MessageEnd(MessageEnd::System(patch)) => {
                 let tools = &lane.expect.tools;
                 if patch.tools_added.iter().any(|name| !tools.contains(name))
@@ -789,7 +870,10 @@ impl PrivateProtocol for PiLane {
     /// A marker whose abort is unanswered waits for read-ahead room only
     /// within the current cutoff (picrit round 2, B): it is never
     /// retained, so the natural terminal's wait to the wall does not apply.
+    /// No steer is injected after it: the open one is answered, an
+    /// unstarted write withdrawn (packet §2.3).
     fn retain(serving: &mut Serving<'_, Self>, _terminal: &Settled) {
+        serving.lane.steering.settled();
         if serving.lane.unanswered_marker(serving.interrupt) {
             serving.answer = Answer::Awaited;
         }
@@ -845,9 +929,12 @@ impl PrivateProtocol for PiLane {
         }
     }
 
-    /// Packet §7.1: the abort under an ID Route allocates.
+    /// Packet §7.1: the abort under an ID Route allocates. An unstarted
+    /// steer write is withdrawn first, and Wire's message count now is the
+    /// cut for a later injection (packet §2.3).
     fn interrupt(serving: &mut Serving<'_, Self>) -> OutboundMessage {
         let turn = serving.turn;
+        serving.lane.steering.stopping(serving.sender.received());
         let id = serving.lane.request(turn, "abort");
         OutboundMessage::Interrupt(command(&id, "abort"))
     }
@@ -922,6 +1009,11 @@ impl PrivateProtocol for PiLane {
         None
     }
 
+    /// Packet §2.3: an unstarted steer write is withdrawn.
+    fn abandon(serving: &mut Serving<'_, Self>) {
+        serving.lane.steering.abandon();
+    }
+
     #[expect(
         clippy::unused_async_trait_impl,
         reason = "uninhabited: no Pi turn keeps a server, and std::future::ready of it is unreachable code"
@@ -936,15 +1028,22 @@ impl PrivateProtocol for PiLane {
     }
 
     fn has_event(&self) -> bool {
-        false
+        self.steering.has_event()
     }
 
-    fn event(&mut self) -> impl Future<Output = Infallible> + Send + '_ {
-        std::future::pending()
+    fn event(&mut self) -> impl Future<Output = SteerEvent> + Send + '_ {
+        self.steering.event()
     }
 
-    fn on_event(_serving: &mut Serving<'_, Self>, event: Infallible) -> Result<(), Failed> {
-        match event {}
+    /// Packet §2.3: a steer request, the lane's close, or the open steer's
+    /// write answering.
+    fn on_event(serving: &mut Serving<'_, Self>, event: SteerEvent) -> Result<(), Failed> {
+        match event {
+            SteerEvent::Request(Some(request)) => Self::steer(serving, request),
+            SteerEvent::Request(None) => serving.lane.steering.closed(),
+            SteerEvent::Written(outcome) => serving.lane.steering.written(&outcome),
+        }
+        Ok(())
     }
 }
 
@@ -1004,6 +1103,7 @@ mod tests {
 
     fn lane() -> PiLane {
         let (end, _rx) = oneshot::channel();
+        let (_steer, requests) = crate::steer::steer_lane(str::len);
         PiLane::open((
             PiExpect {
                 session_id: "s".to_owned(),
@@ -1012,6 +1112,7 @@ mod tests {
                 thinking: None,
                 tools: vec!["read".to_owned()],
             },
+            (requests, SteerFence::default()),
             end,
         ))
     }

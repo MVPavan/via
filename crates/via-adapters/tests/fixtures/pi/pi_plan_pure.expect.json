@@ -40,7 +40,8 @@
           "support": "native"
         },
         "steer": {
-          "support": "unsupported"
+          "semantics": "queued_after_current_tool",
+          "support": "partial"
         }
       }
     },
@@ -83,6 +84,10 @@
     {
       "refusal": "missing_capability:steer",
       "require": "steer"
+    },
+    {
+      "refusal": null,
+      "require": "steer:partial"
     },
     {
       "refusal": null,

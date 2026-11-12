@@ -1278,6 +1278,7 @@ dependencies = [
 name = "via-fake-agent"
 version = "0.1.1"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

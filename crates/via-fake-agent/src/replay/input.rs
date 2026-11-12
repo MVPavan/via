@@ -17,6 +17,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -48,6 +49,10 @@ type Stamped = (Instant, Event);
 struct Shared {
     queue: Mutex<VecDeque<Stamped>>,
     changed: Condvar,
+    /// The reader stops reading after this many lines until resumed.
+    pause_after: Option<usize>,
+    /// Set under the queue's lock by [`Input::resume`].
+    resumed: AtomicBool,
 }
 
 impl Shared {
@@ -104,9 +109,17 @@ fn limit(previous: Instant, within_ms: Option<u64>, deadline: Instant) -> (Insta
 }
 
 impl Input {
-    /// Starts the reader thread.
-    pub(super) fn start(deadline: Instant, progress: Progress) -> Result<Self, String> {
-        let shared = Arc::new(Shared::default());
+    /// Starts the reader thread, which pauses after `pause_after` lines
+    /// until [`Self::resume`].
+    pub(super) fn start(
+        deadline: Instant,
+        progress: Progress,
+        pause_after: Option<usize>,
+    ) -> Result<Self, String> {
+        let shared = Arc::new(Shared {
+            pause_after,
+            ..Shared::default()
+        });
         let reader = Arc::clone(&shared);
         // Detached on purpose: it may block reading stdin until the process exits.
         thread::Builder::new()
@@ -198,6 +211,14 @@ impl Input {
         }
     }
 
+    /// Lets the reader go on after its pause.
+    pub(super) fn resume(&self) {
+        let queue = self.shared.lock();
+        self.shared.resumed.store(true, Ordering::Release);
+        drop(queue);
+        self.shared.changed.notify_all();
+    }
+
     /// Fails if a line or an input error has already been published. Best
     /// effort: input that comes later, even after the process ends, is not
     /// seen.
@@ -266,8 +287,16 @@ fn read_stdin(shared: &Shared, progress: &Progress) {
         };
         let last = !matches!(event, Event::Line(_));
         queue.push_back((at, event));
-        drop(queue);
         shared.changed.notify_all();
+        // The pause: nothing more is read until the main thread resumes.
+        while !last && shared.pause_after == Some(lines) && !shared.resumed.load(Ordering::Acquire)
+        {
+            queue = shared
+                .changed
+                .wait(queue)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(queue);
         if last {
             return;
         }

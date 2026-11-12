@@ -16,7 +16,11 @@
 //!   turn event (`accepted`, `tool_started`, `handshake`, the first
 //!   identity confirmation or acceptance, whichever comes first) seen on
 //!   the session's observation channel, or a gate's `at <step> launch <n>`
-//!   line on the fake's progress log;
+//!   line on the fake's progress log (a steer's `after` names one as
+//!   `progress:<line>`); a steer attempt with `overlap` is made at its
+//!   event without waiting for the answer of the one before it, and one
+//!   with `turn` is selected for that turn rather than the running one;
+//!   one with `decoded` also waits until Route read that many messages;
 //! - a session's stated `close` runs as soon as its own last turn settled;
 //! - `launches` and every checkpoint come from the launch log, and each
 //!   launch a per-turn route's turn made is judged by the replay's own
@@ -123,7 +127,14 @@ pub(crate) struct Knobs {
     /// takes its acceptance (x.3.2 X3 fix r2 #7): the turn is abandoned,
     /// with no end of its own. Its outcome is what was observed, its
     /// error, terminal and cleanup null.
-    pub(crate) abandon_on_accept: Option<usize>,
+    pub(crate) abandon_on_accept: Option<u32>,
+    /// A turn's `run_turn` future is dropped once the fake logs
+    /// [`Abandon::at`], and its fake is sent its gate signal at once,
+    /// before Route's task runs again; the case then waits for
+    /// [`Abandon::until`] and fails if the fake logged [`Abandon::never`]
+    /// (review r2 #1: what the drop withdrew never reaches the vendor).
+    /// Its outcome is that of [`Knobs::abandon_on_accept`].
+    pub(crate) abandon_at: Option<&'static Abandon>,
     /// The case injects this many server-registry task panics: the final
     /// shutdown reports exactly them failed, and nothing else unsettled.
     pub(crate) panicked_tasks: usize,
@@ -821,9 +832,14 @@ impl<'a> Run<'a> {
             tokio::pin!(waiting);
             let mut released = None;
             let mut idle = Idle::new(now, idle_budget(turn), &activity);
+            let mut dropped = None;
+            // [`Abandon::steer`]: made at the first tool start, held.
+            let mut held = None;
             let end = {
                 let running = session.driver.run_turn(spec, cx);
                 tokio::pin!(running);
+                let abandoning = self.abandoning();
+                tokio::pin!(abandoning);
                 loop {
                     let taking = released.is_some() && !self.knobs.stall_consumer;
                     tokio::select! {
@@ -832,13 +848,32 @@ impl<'a> Run<'a> {
                             idle.note(&admitted.item);
                             tools.borrow_mut().track(&admitted.item);
                             self.observe(&admitted.item, (session, index), seen, &observed);
-                            if self.knobs.abandon_on_accept == Some(index)
+                            if let Some(abandon) = self.knobs.abandon_at
+                                && held.is_none()
+                                && matches!(&admitted.item.observation,
+                                    Observation::Progress(marks) if !marks.tools_started.is_empty())
+                            {
+                                let mut steer = Box::pin(session.driver.steer(SteerInput {
+                                    turn: number,
+                                    token: SteerToken::new(1),
+                                    text: abandon.steer.to_owned(),
+                                    expected_vendor_turn: None,
+                                }));
+                                // Admitted at its first poll.
+                                let early = poll_now(steer.as_mut());
+                                held = Some((steer, early));
+                            }
+                            if self.knobs.abandon_on_accept.map(usize::try_from) == Some(Ok(index))
                                 && matches!(admitted.item.observation, Observation::Accepted(_))
                             {
                                 break None;
                             }
                         }
                         () = idle.fired(), if taking => {}
+                        abandon = &mut abandoning => {
+                            dropped = Some(abandon);
+                            break None;
+                        }
                         end = &mut running => {
                             settled.set(Some(tokio::time::Instant::now()));
                             break Some(end);
@@ -857,11 +892,26 @@ impl<'a> Run<'a> {
                     }
                 }
             };
+            // `running` is dropped: the held steer answers, and the fake
+            // reads on, before Route runs.
+            let at_drop =
+                held.ok_or("the held steer was never made")
+                    .and_then(|(mut steer, early)| {
+                        early
+                            .or_else(|| poll_now(steer.as_mut()))
+                            .map(|answer| steer_answer_name(&answer))
+                            .ok_or("the held steer had no answer at the drop")
+                    });
+            let fenced = match dropped {
+                Some(abandon) => self.after_drop(abandon, at_drop).await,
+                None => Ok(()),
+            };
             let released = if let Some(result) = released {
                 result
             } else {
                 waiting.await
-            };
+            }
+            .and(fenced);
             while let Ok(admitted) = receiver.try_recv() {
                 tools.borrow_mut().track(&admitted.item);
                 self.observe(&admitted.item, (session, index), seen, &observed);
@@ -899,6 +949,43 @@ impl<'a> Run<'a> {
             self.judge_launch(launches_before + 1, session, number, &end)?;
         }
         Ok(outcome)
+    }
+
+    /// Resolves once the fake logged [`Knobs::abandon_at`]'s line; never
+    /// without one.
+    async fn abandoning(&self) -> &'static Abandon {
+        match self.knobs.abandon_at {
+            Some(abandon) if self.until_progress(abandon.at).await.is_ok() => abandon,
+            _ => std::future::pending().await,
+        }
+    }
+
+    /// After [`Knobs::abandon_at`]'s drop: signals the fake at once (no
+    /// await before it), checks the held steer's answer `at_drop` (none
+    /// made, or not ready, is a failure), waits for `until`, and fails if
+    /// `never` was logged.
+    async fn after_drop(
+        &self,
+        abandon: &Abandon,
+        at_drop: Result<String, &str>,
+    ) -> Result<(), String> {
+        self.signal(1)?;
+        let answer = at_drop?;
+        if answer != abandon.answer {
+            return Err(format!(
+                "the held steer answered {answer:?} at the drop, not {:?}",
+                abandon.answer
+            ));
+        }
+        self.until_progress(abandon.until).await?;
+        let log = fs::read_to_string(self.pure.case_file("progress")).unwrap_or_default();
+        if log.lines().any(|line| line == abandon.never) {
+            return Err(format!(
+                "the fake logged {:?} after the turn was dropped",
+                abandon.never
+            ));
+        }
+        Ok(())
     }
 
     /// Records settled turn `index`'s decode fence and keeps its activity.
@@ -1131,9 +1218,8 @@ impl<'a> Run<'a> {
             Observation::RequestDeclined(decline) => json!({"kind": "vendor.request_declined",
                 "vendor_method": decline.vendor_method, "summary": decline.summary,
                 "blocking": decline.blocking}),
-            Observation::SteerDelivered { delivery, .. } => {
-                json!({"kind": "steer.delivered", "delivery": delivery_name(delivery)})
-            }
+            Observation::SteerDelivered { delivery, token } => json!({"kind": "steer.delivered",
+                "delivery": delivery_name(delivery), "token": token.get()}),
             Observation::Warning(warning) => json!({"kind": "warning", "code": warning.code}),
             Observation::VendorClosed(reason) => {
                 json!({"kind": "session.vendor_closed", "reason": reason})
@@ -1176,6 +1262,31 @@ impl<'a> Run<'a> {
             let ms = close["deadline_ms"].as_u64().unwrap_or(1);
             let deadline = Deadline::at(tokio::time::Instant::now() + Duration::from_millis(ms));
             let _report = session.driver.close(CloseMode::Force, deadline).await;
+        }
+    }
+
+    /// Makes steer attempt `index` once `after` (a turn event, whose
+    /// wait is `event`, or `progress:<line>`) came and Route read the
+    /// attempt's `decoded` messages, if it states them, and names its
+    /// answer: `never_attempted` if either never came.
+    async fn steer_after(
+        &self,
+        (after, event): (&str, impl Future<Output = bool>),
+        activity: &TurnActivity,
+        (session, number, index, attempt): (&Session, TurnNumber, usize, &Value),
+    ) -> String {
+        let seen = match after.strip_prefix("progress:") {
+            Some(line) => self.until_progress(line).await.is_ok(),
+            None => event.await,
+        };
+        let decoded = match attempt["decoded"].as_u64() {
+            Some(count) if seen => until_decoded(activity, count).await,
+            _ => seen,
+        };
+        if decoded {
+            steer_once(session, number, index, attempt).await
+        } else {
+            "never_attempted".to_owned()
         }
     }
 
@@ -1235,28 +1346,35 @@ impl<'a> Run<'a> {
             }
             Ok(())
         };
+        // Each attempt is made at its event, once the attempt before it
+        // was answered; one with `overlap` is made at its event without
+        // waiting for that answer, so its request is outstanding with the
+        // earlier ones (polled in order, each is admitted in order). Token
+        // `n` is the `n`th attempt's.
         let steering = async {
-            let mut results = Vec::new();
-            for (token, attempt) in turn["steer"].as_array().into_iter().flatten().enumerate() {
-                let after = attempt["after"].as_str().unwrap_or_default().to_owned();
-                if !at_event(after).await {
-                    results.push("never_attempted".to_owned());
-                    continue;
+            let attempts: Vec<&Value> = turn["steer"].as_array().into_iter().flatten().collect();
+            let results: RefCell<Vec<Option<String>>> = RefCell::new(vec![None; attempts.len()]);
+            let mut group: Vec<Pin<Box<dyn Future<Output = ()> + '_>>> = Vec::new();
+            for (index, attempt) in attempts.iter().copied().enumerate() {
+                if !attempt["overlap"].as_bool().unwrap_or(false) {
+                    join_in_order(std::mem::take(&mut group)).await;
                 }
-                let input = SteerInput {
-                    turn: number,
-                    token: SteerToken::new(u64::try_from(token).unwrap_or(u64::MAX) + 1),
-                    text: attempt["text"].as_str().unwrap_or_default().to_owned(),
-                    expected_vendor_turn: attempt["expected_vendor_turn"]
-                        .as_str()
-                        .and_then(|id| VendorTurnId::try_from(id.to_owned()).ok()),
-                };
-                results.push(match session.driver.steer(input).await {
-                    Ok(delivery) => delivery_name(&delivery),
-                    Err(error) => steer_error_name(&error).to_owned(),
-                });
+                let after = attempt["after"].as_str().unwrap_or_default().to_owned();
+                let event = at_event(after.clone());
+                let results = &results;
+                group.push(Box::pin(async move {
+                    let result = self
+                        .steer_after((&after, event), activity, (session, number, index, attempt))
+                        .await;
+                    results.borrow_mut()[index] = Some(result);
+                }));
             }
+            join_in_order(group).await;
             results
+                .into_inner()
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
         };
         let gating = async {
             let mut snapshots = Vec::new();
@@ -1813,6 +1931,42 @@ fn bounds(turn: &Value) -> (Duration, Duration) {
     (wall, tool_grace)
 }
 
+/// [`Knobs::abandon_at`]'s progress lines.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Abandon {
+    /// The line at which `run_turn` is dropped.
+    pub(crate) at: &'static str,
+    /// The line the fake logs once it read on.
+    pub(crate) until: &'static str,
+    /// A line the fake must not have logged by then.
+    pub(crate) never: &'static str,
+    /// A steer of this text is made, and polled once, as Core takes the
+    /// turn's first tool start; polled again once `run_turn` was dropped,
+    /// before anything yields, it must answer [`Abandon::answer`] (review
+    /// r3 #7: the drop itself decides it, not Route's task after).
+    pub(crate) steer: &'static str,
+    /// The held steer's answer at the drop, a C2 name.
+    pub(crate) answer: &'static str,
+}
+
+/// Polls `future` once, with a waker that wakes nothing: its output if it
+/// is ready now, without yielding to any other task.
+fn poll_now<F: Future + ?Sized>(future: Pin<&mut F>) -> Option<F::Output> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.poll(&mut context) {
+        Poll::Ready(output) => Some(output),
+        Poll::Pending => None,
+    }
+}
+
+/// The C2 name of a steer's answer.
+fn steer_answer_name(answer: &Result<SteerDelivery, SteerError>) -> String {
+    match answer {
+        Ok(delivery) => delivery_name(delivery),
+        Err(error) => steer_error_name(error).to_owned(),
+    }
+}
+
 /// An abandoned turn's outcome ([`Knobs::abandon_on_accept`]): what was
 /// observed, with no end of its own (its cleanup null).
 fn abandoned(
@@ -2156,6 +2310,68 @@ fn denial_kind(kind: DenialKind) -> &'static str {
         DenialKind::Network => "network",
         DenialKind::Other => "other",
     }
+}
+
+/// Whether Route read `count` messages of the turn within
+/// [`FIXTURE_WAIT`] (its decode watermark, whatever Core took).
+async fn until_decoded(activity: &TurnActivity, count: u64) -> bool {
+    let by = tokio::time::Instant::now() + FIXTURE_WAIT;
+    while activity.decoded() < count {
+        if tokio::time::Instant::now() > by {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    true
+}
+
+/// Makes steer attempt `index` (token `index + 1`) for turn `number`, or
+/// the attempt's own `turn` (a steer selected for an earlier turn), and
+/// names its answer.
+async fn steer_once(
+    session: &Session,
+    number: TurnNumber,
+    index: usize,
+    attempt: &Value,
+) -> String {
+    let input = SteerInput {
+        turn: attempt["turn"]
+            .as_u64()
+            .and_then(|turn| u32::try_from(turn).ok())
+            .and_then(|turn| TurnNumber::try_from(turn).ok())
+            .unwrap_or(number),
+        token: SteerToken::new(u64::try_from(index).unwrap_or(u64::MAX) + 1),
+        text: attempt["text"].as_str().unwrap_or_default().to_owned(),
+        expected_vendor_turn: attempt["expected_vendor_turn"]
+            .as_str()
+            .and_then(|id| VendorTurnId::try_from(id.to_owned()).ok()),
+    };
+    match session.driver.steer(input).await {
+        Ok(delivery) => delivery_name(&delivery),
+        Err(error) => steer_error_name(&error).to_owned(),
+    }
+}
+
+/// Polls `futures` in order until every one completed, each first in
+/// its order on every wake: steer attempts made together are admitted in
+/// their order.
+async fn join_in_order<'a>(mut futures: Vec<Pin<Box<dyn Future<Output = ()> + 'a>>>) {
+    let mut done = vec![false; futures.len()];
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (future, done) in futures.iter_mut().zip(done.iter_mut()) {
+            if !*done {
+                *done = future.as_mut().poll(cx).is_ready();
+                pending |= !*done;
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 fn delivery_name(delivery: &SteerDelivery) -> String {

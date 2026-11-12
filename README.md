@@ -37,7 +37,7 @@ faking it.
 - Claude: partial, accepted only while a tool runs.
 - Codex: partial (`queued_after_current_tool`).
 - OpenCode: not supported.
-- Pi: not supported.
+- Pi: partial (`queued_after_current_tool`).
 
 Linux x86_64 only.
 
@@ -104,7 +104,7 @@ In the pipeline, not yet released:
   - Claude: done (partial, only while a tool runs).
   - Codex: done (partial, `queued_after_current_tool`).
   - OpenCode: planned.
-  - Pi: planned.
+  - Pi: done (partial, `queued_after_current_tool`).
 - **macOS.** Help from Mac users is very welcome.
 - **Leftover-process reporting** in the result envelope.
 

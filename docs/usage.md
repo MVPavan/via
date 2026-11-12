@@ -241,7 +241,7 @@ between stdin/stdout and the daemon socket.
 |---|---|---|---|---|
 | `spawn`, `resume`, `close` | native | native | native | native |
 | `cancel` | partial (`aborts_tools_then_result`) | native | native | native |
-| `steer` | partial (`queued_after_current_tool`) | partial (`queued_after_current_tool`) | unsupported | unsupported |
+| `steer` | partial (`queued_after_current_tool`) | partial (`queued_after_current_tool`) | unsupported | partial (`queued_after_current_tool`) |
 | `--instructions`, `--effort` | native | native | native | native |
 | `--output-schema` | native | native | unsupported | unsupported |
 | `--max-steps` | partial (`agentic_turn_limit`) | unsupported | unsupported | unsupported |
@@ -255,7 +255,7 @@ between stdin/stdout and the daemon socket.
   agent when that tool finishes, inside the same turn.
 - Codex: partial, `queued_after_current_tool`: the input joins the running turn at its next step boundary, at the latest after the current tool or model call (often earlier: mid-command or mid-answer, see [`steer`](#steer-input-into-the-running-turn)).
 - OpenCode: unsupported in this release; `via steer` is refused with `unsupported_verb`.
-- Pi: unsupported in this release; `via steer` is refused with `unsupported_verb`.
+- Pi: partial, `queued_after_current_tool`: a running tool call finishes first; the input then reaches the model at its next call, in the same turn.
 
 Where `steer` is unsupported, refused or not delivered, `cancel` the turn and
 `resume` with a new prompt to redirect an agent. `via describe` prints the
@@ -387,8 +387,8 @@ named another turn than the running one; nothing applied);
 `admission_refused` with `data.reason: control_lane_full` (too many steers
 wait at once; nothing sent); `steer_failed` with `data.reason:
 not_steerable` (the turn cannot take a steer now: the vendor refused it,
-or the route takes no input in the turn's current phase; nothing
-applied), `not_delivered` with `data.delivery: uncertain` (the input may
+or the route takes no input in the turn's current phase or form;
+nothing applied), `not_delivered` with `data.delivery: uncertain` (the input may
 have been written, in part or whole, and whether the agent took it is
 unknown, so it may still act on it), or `not_recorded` (the vendor took the
 input, but VIA could not record its `steer.delivered` event).
@@ -430,7 +430,18 @@ Per route:
   always gets through.
 - OpenCode: unsupported in this release; it returns `unsupported_verb`
   (exit 2).
-- Pi: unsupported in this release; it returns `unsupported_verb` (exit 2).
+- Pi: `delivery` is `queued_after_current_tool`: a running tool call
+  finishes first; the input then reaches the model at its next call, in the
+  same turn. A second steer waits until the first was taken. Pi would expand
+  steer text that starts with `/skill:` into a skill's instructions. VIA
+  refuses such a steer with `not_steerable` and sends nothing, so start the
+  text with something else. Text with spaces before `/skill:` is also
+  refused. A steer whose JSON line would pass 59,328 bytes (about 58 KiB of
+  plain text) is `control_lane_full`, and nothing is sent. A steer Pi refuses
+  is `not_steerable`. A steer still unsent when the turn ends is
+  `no_active_turn`. After a cancel, a steer Pi had queued may stay in the
+  session's history. A steer that Pi took just before a cancel or stall, but
+  that VIA had not yet read back, is `not_delivered` (uncertain).
 
 ### `cancel`: stop the running or a queued turn
 
@@ -743,7 +754,7 @@ are refused (the daemon will not start). Example:
   - Claude: accepted only while a tool runs; otherwise `not_steerable`.
   - Codex: partial; the input joins the running turn after its current tool or model call at the latest.
   - OpenCode: no `steer`; cancel and resume instead.
-  - Pi: no `steer`; cancel and resume instead.
+  - Pi: partial; the input reaches the model at its next call, after any running tool call; text starting with `/skill:` is refused.
 - **OpenCode change-set overflow.** OpenCode's per-step changed-files event
   can exceed VIA's 1 MiB event limit when one step creates thousands of
   non-ignored files; the turn then fails with `overflow`. Deferred (bead

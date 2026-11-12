@@ -3,8 +3,9 @@
 //! with no vendor process: the profile policy (§4.3), R1's predecessor
 //! check (§7.4) and the version read (§3). Then the turn runs through the
 //! Pi route on a task the session's tracker owns, each handed-over item
-//! normalized in decode order; Route decides every handshake check, and
-//! the turn's end maps its cause.
+//! normalized in decode order; Route decides every handshake check and
+//! serves the turn's steer lane (packet §2.3), and the turn's end maps its
+//! cause.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -20,8 +21,8 @@ use crate::driver::turn::{
     end_active, merge_stops, ordered, unaccounted,
 };
 use crate::driver::{
-    Active, DriverState, ForceWatch, Reservation, Retiring, SessionDriver, TurnCx, TurnSpec, latch,
-    lock, rejected,
+    Active, DriverState, ForceWatch, Reservation, Retiring, SessionDriver, SteerEmissions,
+    SteerTurn, TurnCx, TurnSpec, latch, lock, rejected,
 };
 use crate::harness::Harness;
 use crate::instance::Incompatibility;
@@ -34,8 +35,8 @@ use crate::{
     AcceptanceToken, Deadline, DriverFailure, DriverHealth, ProcessOwner, RouteError, RouteFailure,
     StartRejected, StopOrder, StopWatch, StoreFailure, VendorTerminalStatus, encoded_text_len,
 };
-use via_routes::StopSources;
 use via_routes::pi::{PiExpect, PiItem, PiRoute, PiRouteResult, PiStart, PiTurn};
+use via_routes::{SteerRequest, StopSources};
 
 /// Packet §2.1: the VIA-owned diagnostic of an exit before every
 /// handshake reply arrived; the vendor's words stay in `stderr.log`.
@@ -333,14 +334,8 @@ async fn launched(
         clamp,
     } = launch(driver, adapter, &spec, (turn, &staged));
     process.capacity = capacity;
-    let (steer, _unused) = via_routes::steer::steer_lane(str::len);
-    let (close, close_rx) = watch::channel(None);
-    let (done, retiring) = watch::channel(Retiring::Running);
-    {
-        let mut state = driver.state();
-        state.active = Some(Active::new(turn, steer, close));
-        state.retiring = Some(retiring);
-    }
+    // Its `_steer_turn` stays until the function returns.
+    let opened = open_active(driver, turn);
     // Route reads ahead up to its own bound; one item waits here.
     let (hop, hop_rx) = mpsc::channel::<via_routes::Decoded<PiItem>>(1);
     let hop = via_routes::Hop::new(hop, activity.decode_watermark());
@@ -351,13 +346,13 @@ async fn launched(
         start: PiStart::new(turn, spec.prompt),
         hop,
         signals: (wall, force.clone(), stop.clone()),
-        close: close_rx.clone(),
+        close: opened.close_rx.clone(),
         cancel: driver.cancel.clone(),
-        input: (expect, end),
+        input: (expect, (opened.steer_rx, opened.fence), end),
         reservation,
         state: Arc::clone(&driver.state),
         health: Arc::clone(&driver.health),
-        done,
+        done: opened.done,
     }));
     let mut delivery = Delivery {
         normalizer: Normalizer::new(LaunchFacts {
@@ -370,9 +365,11 @@ async fn launched(
         }),
         state: &driver.state,
         health: &driver.health,
+        steers: Arc::clone(&opened.steers),
+        emitting: Vec::new(),
     };
     // The wall's cutoff, or an earlier `close_by` (packet §7.1).
-    let cut = by_orders(wall, (stop.clone(), close_rx.clone()), |_| {});
+    let cut = by_orders(wall, (stop.clone(), opened.close_rx.clone()), |_| {});
     let mut abandonment = Abandonment(Some(&driver.health));
     let (routed, rest) = deliver_beside(
         // A closed channel is the task ending without its turn.
@@ -398,7 +395,7 @@ async fn launched(
         driver,
         turn,
         (&routed, staged.profile, delivery.normalizer.patch()),
-        (wall, force, (stop, close_rx)),
+        (wall, force, (stop, opened.close_rx.clone())),
     )
     .await;
     let ended = Ended {
@@ -407,6 +404,53 @@ async fn launched(
         recipe,
     };
     ended.end(adapter, &delivery.normalizer, routed, (&rest, &activity))
+}
+
+/// What the turn's active state hands its route and delivery.
+struct Opened {
+    /// The steer lane Route serves (packet §2.3).
+    steer_rx: mpsc::Receiver<SteerRequest>,
+    /// Route's end of the turn's steer fence.
+    fence: via_routes::pi::SteerFence,
+    /// The driver's close order.
+    close_rx: CloseWatch,
+    /// The process's retirement, as the task reports it.
+    done: watch::Sender<Retiring>,
+    /// The steer callers waiting for their report's emission.
+    steers: Arc<SteerEmissions>,
+    /// Held for the turn's life: dropped by any path, `run_turn`'s drop
+    /// included, it withdraws a steer write not yet started, at once
+    /// (C2 §2; packet §2.3). Declared before `_steer_turn`, so it drops
+    /// first: the withdrawn steer's caller learns nothing was written.
+    _fence: via_routes::pi::SteerFenceOwner,
+    /// Held for the turn's life: dropped by any path, it answers every
+    /// steer still waiting on the turn (critical r2 #1).
+    _steer_turn: SteerTurn,
+}
+
+/// Opens turn `turn`'s active state under the state lock: its steer lane
+/// (the driver admits each steer against this turn, C2 `SteerInput`; Route
+/// serves it, packet §2.3), its close order and its retirement watch.
+fn open_active(driver: &SessionDriver, turn: crate::TurnNumber) -> Opened {
+    let (steer, steer_rx) = via_routes::steer::steer_lane(via_routes::pi::steer_line_len);
+    let (close, close_rx) = watch::channel(None);
+    let (done, retiring) = watch::channel(Retiring::Running);
+    let active = Active::new(turn, steer, close);
+    let steers = Arc::clone(&active.emissions);
+    let steer_turn = SteerTurn(Arc::clone(&steers));
+    let (fence_owner, fence) = via_routes::pi::steer_fence();
+    let mut state = driver.state();
+    state.active = Some(active);
+    state.retiring = Some(retiring);
+    Opened {
+        steer_rx,
+        close_rx,
+        done,
+        steers,
+        fence,
+        _fence: fence_owner,
+        _steer_turn: steer_turn,
+    }
 }
 
 /// One launch's process, what Route checks at the handshake, the
@@ -748,12 +792,15 @@ fn write_record(path: &Path, bytes: &[u8]) {
     drop(written);
 }
 
-/// The turn's delivery side: the normalizer and where its facts outlive
-/// the turn.
+/// The turn's delivery side: the normalizer, where its facts outlive the
+/// turn, and the steer callers waiting for their report's emission.
 struct Delivery<'a> {
     normalizer: Normalizer,
     state: &'a Mutex<DriverState>,
     health: &'a watch::Sender<DriverHealth>,
+    steers: Arc<SteerEmissions>,
+    /// The tokens of the `steer.delivered` reports the last item carried.
+    emitting: Vec<u64>,
 }
 
 impl Normalize for Delivery<'_> {
@@ -770,6 +817,9 @@ impl Normalize for Delivery<'_> {
             if matches!(observation, Observation::ResumeMismatch { .. }) {
                 latch(self.health, DriverFailure::ResumeMismatch);
             }
+            if let Some(token) = observation.steer_token() {
+                self.emitting.push(token.get());
+            }
         }
         observations
             .into_iter()
@@ -781,7 +831,14 @@ impl Normalize for Delivery<'_> {
             .collect()
     }
 
-    fn emitted(&mut self, _delivered: bool) {}
+    /// Each steer whose `steer.delivered` the last item carried learns
+    /// whether that report is on the session channel (C2
+    /// `SteerInput.token`).
+    fn emitted(&mut self, delivered: bool) {
+        for token in self.emitting.drain(..) {
+            self.steers.answer(token, delivered);
+        }
+    }
 }
 
 /// What the turn's end needs beside Route's.
@@ -1029,7 +1086,11 @@ struct TurnTask {
     /// The driver's close order.
     close: watch::Receiver<Option<StopOrder>>,
     cancel: CancellationToken,
-    input: (PiExpect, oneshot::Sender<PiTurn>),
+    input: (
+        PiExpect,
+        (mpsc::Receiver<SteerRequest>, via_routes::pi::SteerFence),
+        oneshot::Sender<PiTurn>,
+    ),
     reservation: Reservation,
     state: Arc<Mutex<DriverState>>,
     health: Arc<watch::Sender<DriverHealth>>,
@@ -1049,7 +1110,7 @@ async fn turn_task(task: TurnTask) {
         signals: (wall, force, core_stop),
         close,
         cancel,
-        input: (expect, end),
+        input: (expect, steer, end),
         reservation,
         state,
         health,
@@ -1072,7 +1133,7 @@ async fn turn_task(task: TurnTask) {
         start,
         hop,
         (wall, force, (merged_rx, sources)),
-        (expect, routed),
+        (expect, steer, routed),
     );
     let relay = async {
         let Ok(turn_result) = routed_rx.await else {
