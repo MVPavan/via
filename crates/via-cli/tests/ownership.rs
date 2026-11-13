@@ -1411,3 +1411,144 @@ fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
         notices_match_terminals(sandbox)
     })
 }
+
+/// The fake's profile with every bound mode and network control.
+fn bounded_profile() -> Value {
+    let unsupported = json!({"support":"unsupported","reason":"no"});
+    json!({"capabilities": {
+        "verbs": {"spawn":{"support":"native"},"resume":{"support":"native"},
+                  "steer":unsupported,"cancel":{"support":"native"},
+                  "close":{"support":"native"}},
+        "params": {"instructions":unsupported,"output_schema":unsupported,
+                   "effort":unsupported,"max_steps":unsupported},
+        "bounds": ["read_only","workspace_write","full"], "network_control": true,
+        "recover": unsupported, "usage": {"tokens":"turn","cost":"unavailable"}
+    }})
+}
+
+/// `script` matched only by a start request that carries `bound`: a turn
+/// started with any other bound finds no script and fails.
+fn with_bound(mut script: Value, bound: &Value) -> Value {
+    script["expected_request"]["bound"] = bound.clone();
+    script
+}
+
+/// Roadmap O3, transitivity (ownership §4, "accepted turns are not
+/// re-checked"): child C has turn 1 running and turn 2 queued, both
+/// frozen at `full`, when its parent P narrows to `read_only`. New wider
+/// receipts under P are refused in P's name, while C's two turns keep
+/// their `full` bound: each starts with exactly that bound (the fake has
+/// no script for any other) and completes. A bound clamped at dispatch,
+/// or a turn refused at dispatch, fails this test.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrowing keeps its running and queued turns together"
+)]
+fn o3_accepted_turns_keep_their_frozen_bound_across_a_narrowing() -> TestResult {
+    let full = json!({"mode":"full","extra_write_dirs":[],"network":true});
+    let read_only = json!({"mode":"read_only","extra_write_dirs":[],"network":false});
+    let scripts = [
+        with_bound(completes(1, "p1"), &full),
+        with_bound(completes(2, "p2"), &read_only),
+        with_bound(held(1, "c1"), &full),
+        with_bound(completes(2, "c2"), &full),
+    ];
+    let fixture = json!({"profile": bounded_profile(), "scripts": scripts});
+    scenario("o3_frozen_bounds", &fixture, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "3"])?,
+            "root_id",
+        )?;
+        let wide = ["--bound", "full", "--network"];
+        let root_file = handle_file(sandbox, ROOT_HANDLE)?;
+        let mut args = spawn_args(&root, &root_file, ("p1", A_HANDLE));
+        args.extend(wide);
+        let parent = text(&cli(sandbox, evidence, "spawn_p1", &args)?, "session_id")?;
+        wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+        let parent_file = handle_file(sandbox, A_HANDLE)?;
+        let mut args = spawn_args(&parent, &parent_file, ("c1", B_HANDLE));
+        args.extend(wide);
+        let child = text(&cli(sandbox, evidence, "spawn_c1", &args)?, "session_id")?;
+        sandbox.await_gate("c1")?;
+        let queued = cli(
+            sandbox,
+            evidence,
+            "resume_c2",
+            &[
+                "resume", &child, "--prompt", "c2", "--handle", B_HANDLE, "--json",
+            ],
+        )?;
+        check(
+            queued["state"] == "queued" && queued["effective"]["bound"] == full,
+            || format!("unexpected queued receipt: {queued}"),
+        )?;
+        // P narrows while C/1 runs and C/2 waits.
+        cli(
+            sandbox,
+            evidence,
+            "narrow_p",
+            &[
+                "resume",
+                &parent,
+                "--prompt",
+                "p2",
+                "--bound",
+                "read_only",
+                "--handle",
+                A_HANDLE,
+                "--json",
+            ],
+        )?;
+        wait(sandbox, evidence, &format!("{parent}/2"), "completed")?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "resume_c3_refused",
+            &[
+                "resume", &child, "--prompt", "c3", "--handle", B_HANDLE, "--json",
+            ],
+            "bound_exceeds_parent",
+        )?;
+        check(
+            error["data"]["dimension"] == "mode" && error["data"]["ancestor"] == parent.as_str(),
+            || format!("unexpected resume refusal: {error}"),
+        )?;
+        let child_file = handle_file(sandbox, B_HANDLE)?;
+        let mut args = spawn_args(&child, &child_file, ("g1", G_HANDLE));
+        args.extend(wide);
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_g1_refused",
+            &args,
+            "bound_exceeds_parent",
+        )?;
+        check(
+            error["data"]["dimension"] == "mode" && error["data"]["ancestor"] == parent.as_str(),
+            || format!("unexpected spawn refusal: {error}"),
+        )?;
+        let status = cli(
+            sandbox,
+            evidence,
+            "status_child",
+            &["status", &child, "--json"],
+        )?;
+        check(
+            status["active_turn"]["n"] == 1
+                && status["active_turn"]["state"] == "running"
+                && status["queue"][0]["n"] == 2
+                && status["queue"][0]["effective"]["bound"] == full,
+            || format!("the accepted turns changed: {status}"),
+        )?;
+        sandbox.release_gate("c1").map_err(infra)?;
+        for n in [1, 2] {
+            let envelope = wait(sandbox, evidence, &format!("{child}/{n}"), "completed")?;
+            check(envelope["bound"]["effective"] == full, || {
+                format!("turn {n} did not keep its frozen bound: {envelope}")
+            })?;
+        }
+        notices_match_terminals(sandbox)
+    })
+}

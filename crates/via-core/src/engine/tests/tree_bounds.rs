@@ -239,7 +239,9 @@ fn o3_one_bound_refusal_per_dimension_names_the_ancestor() {
 /// `read_only`; C's new spawn of G with `full` and C's own inherited resume
 /// are refused in P's name; C's turn accepted before the narrowing stays
 /// queued; an explicit narrower bound is accepted (nothing changes a bound
-/// silently).
+/// silently). That a running and a queued turn run to completion with
+/// their frozen bound is the CLI test
+/// `o3_accepted_turns_keep_their_frozen_bound_across_a_narrowing`.
 #[test]
 fn o3_bounds_are_transitive_across_levels() {
     let Some(root_dir) = child("tree_bounds::o3_bounds_are_transitive_across_levels") else {
@@ -589,6 +591,22 @@ fn o3_the_version_guard_rechecks_once_then_parent_changed() {
             .await
             .unwrap();
         assert_eq!(status["turns"].as_array().unwrap().len(), 2, "{status}");
+        // A resume whose re-check sees a narrowing, under a fresh `full`
+        // parent Q (P's queue is full): a first wide resume of its child D
+        // commits, so the next passes its first check; Q narrows before its
+        // commit, and the re-check refuses it in Q's name.
+        let q = spawned(&engine, (&root, ROOT_HANDLE), S_HANDLE, &wide).await;
+        let d = spawned(&engine, (q.as_str(), S_HANDLE), G_HANDLE, &wide).await;
+        resume(&engine, &d, G_HANDLE, &inherit).await.unwrap();
+        held(&engine);
+        let (resumed, ()) = tokio::join!(
+            resume(&engine, &d, G_HANDLE, &inherit),
+            change_during_check(&engine, &q, 1, &narrowed)
+        );
+        assert_eq!(
+            refusal(resumed),
+            (-32023, exceeds("bound", "mode", q.as_str()))
+        );
         assert!(!engine.store_failed());
     });
 }
