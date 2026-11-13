@@ -86,7 +86,7 @@ impl Trees {
 
     /// The monotonic instant of the wall time `at_ms`; one already past is
     /// the epoch's.
-    fn instant(&self, at_ms: i64) -> tokio::time::Instant {
+    pub(super) fn instant(&self, at_ms: i64) -> tokio::time::Instant {
         let ahead = u64::try_from(at_ms.saturating_sub(self.epoch.0)).unwrap_or(0);
         let far = Duration::from_hours(24 * 365 * 30);
         self.epoch

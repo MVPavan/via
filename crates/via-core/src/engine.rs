@@ -293,8 +293,16 @@ struct Faults {
     /// Each close pass's cleanup mode and bound, as it starts the driver
     /// close.
     close_cleanup: std::sync::Mutex<Vec<(crate::CloseMode, tokio::time::Instant)>>,
+    /// Each absence-check re-probe pass's bound, as it starts.
+    absence_bounds: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    /// The next absence check waits for `release` after a re-probe pass,
+    /// before its bound is refreshed.
+    hold_absence_poll: AtomicBool,
     /// The next tree join waits for `release` first, holding `admission`.
     hold_before_join: AtomicBool,
+    /// The next tree acceptance or escalation waits for `release` just
+    /// before its Store write, holding `admission`.
+    hold_tree_op_commit: AtomicBool,
     /// The next tree operation owner waits for `release` before its
     /// result and `done` write.
     hold_before_done: AtomicBool,

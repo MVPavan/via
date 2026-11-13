@@ -1550,7 +1550,6 @@ fn anchor_id(n: usize) -> String {
 
 /// [`closing_with_anchor`] with `count` such anchors, [`anchor_id`]`(0..count)`.
 async fn closing_with_anchors(root: &Path, provable: bool, count: usize) -> SessionId {
-    use std::os::unix::fs::MetadataExt;
     let session = {
         let earlier = open(root);
         let session = new_session(&earlier).await;
@@ -1564,6 +1563,15 @@ async fn closing_with_anchors(root: &Path, provable: bool, count: usize) -> Sess
             .unwrap();
         session
     };
+    commit_anchors(root, &session, provable, count).await;
+    session
+}
+
+/// Commits `count` `identified` anchors of `session`'s turn 1,
+/// [`anchor_id`]`(0..count)`, as [`closing_with_anchor`] describes, with
+/// no Engine open on `root`.
+async fn commit_anchors(root: &Path, session: &SessionId, provable: bool, count: usize) {
+    use std::os::unix::fs::MetadataExt;
     let store = via_store::Store::open(&root.join("state")).unwrap();
     let (_raw, journal) = store.runtime_resources().into_wire_parts();
     // An earlier boot's group is proved absent by the boot change (bead
@@ -1616,7 +1624,6 @@ async fn closing_with_anchors(root: &Path, provable: bool, count: usize) -> Sess
             .await;
         assert!(matches!(identified, via_store::CommitOutcome::Committed(_)));
     }
-    session
 }
 
 /// Design §4 "Restart", [O1.D9] and §7.2 row 12: the restart close

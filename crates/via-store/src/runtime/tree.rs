@@ -377,11 +377,12 @@ pub struct TreeOpIntent {
     pub kind: TreeOpKind,
     /// The operation key, if the caller gave one.
     pub key: Option<TreeOpKey>,
-    /// The absolute operation deadline, Unix ms: cancel's `force_at`,
-    /// close's deadline.
-    pub deadline_ms: i64,
-    /// Acceptance time, Unix ms.
-    pub created_ms: i64,
+    /// The operation's allowance, ms. The acceptance time (`created_ms`)
+    /// and the absolute operation deadline (`deadline_ms`, cancel's
+    /// `force_at`, close's deadline) this much later are read from the
+    /// deadline clock inside the acceptance transaction (ownership §3.8):
+    /// a writer backlog never spends the allowance.
+    pub after_ms: i64,
 }
 
 /// What an operation acts on, captured at acceptance (ownership §3.8).
@@ -754,15 +755,17 @@ impl StoreClient {
 
     /// Escalates an open close operation joined by another close (ownership
     /// §3.8): `force` replaces `graceful` and an earlier deadline replaces a
-    /// later one, never the reverse. Returns the row.
+    /// later one, never the reverse. The joining close's deadline is
+    /// `after_ms` from now on the deadline clock, read inside the
+    /// transaction. Returns the row.
     pub async fn commit_tree_op_escalation(
         &self,
         op: TreeOpId,
         mode: CloseMode,
-        deadline_ms: i64,
+        after_ms: i64,
     ) -> Result<TreeOpRow, StoreError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::TreeOpEscalation(op, mode, deadline_ms, reply))?;
+        self.send(Command::TreeOpEscalation(op, mode, after_ms, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 

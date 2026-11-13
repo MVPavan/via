@@ -3,6 +3,7 @@
 //! by the tree limits (§1, §6.2) or by an explicit scan bound (§3.11).
 
 use std::collections::BTreeSet;
+use std::sync::OnceLock;
 
 use serde_json::value::RawValue;
 
@@ -11,12 +12,12 @@ use super::{
     TransactionBehavior, TurnNumber, Value, params,
     sql::{at_ms, before_commit, commit, identity_len, json, sql_error, stored_identity},
     tree::{
-        Bounds, ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
-        EvidenceScope, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure,
-        RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
+        Bounds, ChildCounts, CleanupEvidence, CloseMode, DeadlineClock, EVIDENCE_SCAN,
+        EVIDENCE_SESSIONS, EvidenceScope, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX,
+        RootClosure, RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
         SessionTreeStatus, StoredRootKey, SubmissionGate, TREE_SESSIONS, TargetTurn, TreeGuard,
         TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
-        TreeRefusal, TreeSettle, TreeTargets,
+        TreeRefusal, TreeSettle, TreeTargets, deadline_now,
     },
 };
 use crate::{Node, RootId};
@@ -1052,16 +1053,29 @@ fn index_violation(error: rusqlite::Error) -> StoreError {
     }
 }
 
+/// Now on the deadline clock, read inside a transaction, and the deadline
+/// `after_ms` later (§3.8).
+fn op_deadline(clock: &OnceLock<DeadlineClock>, after_ms: i64) -> Result<(i64, i64), StoreError> {
+    let now = deadline_now(clock);
+    let deadline = now
+        .checked_add(after_ms)
+        .ok_or(StoreError::Constraint("operation deadline out of range"))?;
+    Ok((now, deadline))
+}
+
 /// The intent at acceptance (§3.8): targets captured, the row inserted
 /// (the unique indexes refuse a second open operation or a reused key),
-/// and for close the `closing` marks, in one transaction.
+/// and for close the `closing` marks, in one transaction. Acceptance time
+/// and the operation deadline are read from the deadline clock inside it.
 pub(super) fn commit_tree_op(
     conn: &mut Connection,
     intent: &TreeOpIntent,
+    clock: &OnceLock<DeadlineClock>,
 ) -> Result<TreeOpRow, StoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
+    let (created_ms, deadline_ms) = op_deadline(clock, intent.after_ms)?;
     let (root, node) = node_root(&tx, &intent.node)?;
     let root_state: String = tx
         .query_row(
@@ -1105,9 +1119,9 @@ pub(super) fn commit_tree_op(
                 intent.key.as_ref().map(|key| identity_len(&key.identity)).transpose()?,
                 intent.key.as_ref().map(|key| &key.identity.sha256[..]),
                 mode,
-                intent.deadline_ms,
+                deadline_ms,
                 serde_json::to_string(&targets).map_err(|error| StoreError::Write(error.to_string()))?,
-                intent.created_ms
+                created_ms
             ],
             |row| row.get(0),
         )
@@ -1124,7 +1138,7 @@ pub(super) fn commit_tree_op(
         if node.is_none() {
             tx.execute(
                 "UPDATE roots SET state='closing',updated_ms=?2 WHERE id=?1",
-                params![root, intent.created_ms],
+                params![root, created_ms],
             )
             .map_err(sql_error)?;
         }
@@ -1148,16 +1162,17 @@ fn kind_columns(kind: TreeOpKind) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// A joining close escalates monotonically (§3.8).
+/// A joining close escalates monotonically (§3.8); its deadline is
+/// `after_ms` from now on the deadline clock, read inside the transaction.
 pub(super) fn commit_tree_op_escalation(
     conn: &mut Connection,
-    op: TreeOpId,
-    mode: CloseMode,
-    deadline_ms: i64,
+    (op, mode, after_ms): (TreeOpId, CloseMode, i64),
+    clock: &OnceLock<DeadlineClock>,
 ) -> Result<TreeOpRow, StoreError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
+    let (_, deadline_ms) = op_deadline(clock, after_ms)?;
     let force = mode == CloseMode::Force;
     let changed = tx
         .execute(

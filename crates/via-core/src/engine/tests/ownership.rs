@@ -192,8 +192,7 @@ fn an_ack_works_on_a_closed_root() {
                 node: Node::Root(root_id.clone()),
                 kind: TreeOpKind::Close(CloseMode::Graceful),
                 key: None,
-                deadline_ms: now + 60_000,
-                created_ms: now,
+                after_ms: 60_000,
             })
             .await
             .unwrap();

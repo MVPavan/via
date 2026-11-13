@@ -735,9 +735,12 @@ fn serve_mutation(conn: &mut Connection, command: Command, clock: &OnceLock<Dead
         Command::MailAck(owner, through, reply) => {
             reply!(reply, commit_mail_ack(conn, &owner, through));
         }
-        Command::TreeOp(intent, reply) => reply!(reply, commit_tree_op(conn, &intent)),
-        Command::TreeOpEscalation(op, mode, deadline, reply) => {
-            reply!(reply, commit_tree_op_escalation(conn, op, mode, deadline));
+        Command::TreeOp(intent, reply) => reply!(reply, commit_tree_op(conn, &intent, clock)),
+        Command::TreeOpEscalation(op, mode, after, reply) => {
+            reply!(
+                reply,
+                commit_tree_op_escalation(conn, (op, mode, after), clock)
+            );
         }
         Command::TreeOpDone(op, result, done, reply) => {
             reply!(reply, commit_tree_op_done(conn, op, &result, done));

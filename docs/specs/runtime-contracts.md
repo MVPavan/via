@@ -1526,6 +1526,19 @@ The ownership schema's `tree_ops` row (above) is a tree operation's intent
   transaction. A root's `closed` state, its `close_result`, the operation's
   result and `done` commit in one transaction, refused while a session of
   the tree is open.
+- **Deadline and escalation.** The intent batch, and a joining close's
+  escalation batch, read the time from the deadline clock inside their
+  transaction and store the absolute deadline from it, so neither the
+  admission lock nor a writer backlog spends the allowance; Core's live
+  operation deadline is the committed value. An escalation reaches the
+  session being closed at its close pass's safe points: the order is read
+  again after the queued sweep, after the driver close, and after each
+  absence-check re-probe pass, and the absence check's poll sleep wakes on
+  it. **Narrow exception:** a driver close already started keeps the mode
+  and bound it started with and finishes once, never restarted or
+  abandoned (C2 §3: a lane's ending is set once), and a re-probe pass in
+  progress keeps its bound, since it owns its proof writes; every later
+  pass and sleep takes the escalated deadline.
 
 **Restart order.** Startup recovers before admission opens, in this order:
 

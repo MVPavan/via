@@ -63,6 +63,15 @@ pub(super) struct Main {
     pub(super) failed: usize,
 }
 
+/// Test builds: daemon main decided not to idle out, an open tree
+/// operation alone holding it (§8.5).
+#[cfg(feature = "test-failpoints")]
+const IDLE_HELD: &str = "daemon.idle.held_by_operation";
+/// Test builds: daemon main decided not to enter a drain's final shutdown,
+/// an open tree operation alone holding it (§8.5).
+#[cfg(feature = "test-failpoints")]
+const DRAIN_HELD: &str = "daemon.drain.held_by_operation";
+
 /// The idle interval: 60 s, or `VIA_TEST_IDLE_EXIT_MS` in test builds.
 pub(super) fn idle_exit_interval() -> Duration {
     #[cfg(feature = "test-failpoints")]
@@ -110,15 +119,22 @@ impl Main {
                     }
                     None => false,
                 };
+                #[cfg(feature = "test-failpoints")]
+                if stopping == Some(StopMode::Drain) && !enter {
+                    self.held_by_operation(DRAIN_HELD);
+                }
                 if enter {
                     let bound = Bound::begin(&engine);
                     entering = Some((Box::pin(engine.enter_final_shutdown()), bound));
                 }
             }
             self.reap_clients();
+            let idle = stopping.is_none() && self.idle(0);
             #[cfg(feature = "test-failpoints")]
-            self.held_by_operation(stopping);
-            idle_since = match (stopping.is_none() && self.idle(0), idle_since) {
+            if stopping.is_none() && !idle {
+                self.held_by_operation(IDLE_HELD);
+            }
+            idle_since = match (idle, idle_since) {
                 (true, None) => Some(Instant::now()),
                 (true, since) => since,
                 (false, _) => None,
@@ -231,23 +247,24 @@ impl Main {
             && engine.pending_cleanup() == 0
     }
 
-    /// Test builds: a hit each time an open tree operation alone keeps the
-    /// daemon from idling out, or a drain from final shutdown (ownership
-    /// §8.5), so a test counts the decisions instead of waiting.
+    /// Test builds: a hit for each decision daemon main took against
+    /// idling out (`point` [`IDLE_HELD`]: the idle timer stays disarmed) or
+    /// against a drain's final shutdown ([`DRAIN_HELD`]) when an open tree
+    /// operation is all that decision counted (ownership §8.5), so a test
+    /// counts those decisions instead of waiting. The caller passes only a
+    /// decision already taken: a predicate that stopped counting the
+    /// operation decides the other way, and no hit comes.
     #[cfg(feature = "test-failpoints")]
-    fn held_by_operation(&self, stopping: Option<StopMode>) {
+    fn held_by_operation(&self, point: &'static str) {
         let engine = &self.engine;
-        if engine.tree_operations() == 0 {
-            return;
-        }
-        let point = match stopping {
-            None if self.idle_but_operations(0) => "daemon.idle.held_by_operation",
-            Some(StopMode::Drain) if engine.active() == 0 && self.drives.is_empty() => {
-                "daemon.drain.held_by_operation"
-            }
-            _ => return,
+        let rest_settled = if point == IDLE_HELD {
+            self.idle_but_operations(0)
+        } else {
+            engine.active() == 0 && self.drives.is_empty()
         };
-        let _ = via_core::failpoint::hit(point);
+        if rest_settled && engine.tree_operations() > 0 {
+            let _ = via_core::failpoint::hit(point);
+        }
     }
 
     /// A version-mismatched client's stop (design §6.2): accepted only when

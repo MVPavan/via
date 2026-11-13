@@ -161,8 +161,7 @@ pub(super) async fn commit_intent(
             node,
             kind,
             key,
-            deadline_ms: unix_ms() + 60_000,
-            created_ms: unix_ms(),
+            after_ms: 60_000,
         })
         .await
         .unwrap();
@@ -176,58 +175,6 @@ async fn session_closed(engine: &Engine, session: &SessionId) -> bool {
         .unwrap()
         .unwrap()
         .closed
-}
-
-/// Ownership §3.7, roadmap O4: tree `wait` returns exactly when the last
-/// descendant turn is terminal, and a session node's own running turn
-/// never blocks it.
-#[test]
-fn tree_wait_settles_on_the_last_descendant_terminal() {
-    let Some(dir) = child("tree_ops::tree_wait_settles_on_the_last_descendant_terminal") else {
-        return;
-    };
-    run(async {
-        let engine = open(&dir);
-        let root = open_root(&engine, 2).await;
-        let p = spawn_under(&engine, (&root, ROOT_HANDLE), P_HANDLE).await;
-        end_turn_one(&engine, &p, None).await;
-        let a = spawn_under(&engine, (p.as_str(), P_HANDLE), A_HANDLE).await;
-        let b = spawn_under(&engine, (p.as_str(), P_HANDLE), B_HANDLE).await;
-        end_turn_one(&engine, &a, None).await;
-        end_turn_one(&engine, &b, None).await;
-        let node = json!({"session":p,"tree":true,"timeout_ms":20_000});
-        let (settled, ()) = tokio::join!(wait_tree(&engine, node), async {
-            let short = json!({"session":p,"tree":true,"timeout_ms":50});
-            let error = wait_tree(&engine, short.clone()).await.unwrap_err();
-            assert_eq!(
-                (
-                    error.kind,
-                    error.data()["queued"].clone(),
-                    error.data()["running"].clone()
-                ),
-                ("wait_timeout", json!(0), json!(2)),
-                "{:?}",
-                error.data()
-            );
-            end_unknown(&engine, (&a, 1), (Value::Null, None), json!({})).await;
-            let error = wait_tree(&engine, short).await.unwrap_err();
-            assert_eq!(error.data()["running"], 1, "{:?}", error.data());
-            end_unknown(&engine, (&b, 1), (Value::Null, None), json!({})).await;
-        });
-        let settled = settled.unwrap();
-        assert_eq!(settled["settled"], true, "{settled}");
-        assert_eq!(settled["open_sessions"], 2, "{settled}");
-        assert_eq!(
-            settled["latest"],
-            json!({"completed":0,"failed":0,"cancelled":0,"unknown":2})
-        );
-        assert_eq!(settled["mailbox"]["head"], 2, "{settled}");
-        // The root's subtree holds P's running turn: not settled.
-        let error = wait_tree(&engine, json!({"root":root,"tree":true,"timeout_ms":50}))
-            .await
-            .unwrap_err();
-        assert_eq!(error.data()["running"], 1, "{:?}", error.data());
-    });
 }
 
 /// Ownership §3.8, roadmap O4 submission gate, cancel: a dispatcher that
@@ -1902,5 +1849,184 @@ fn the_steer_fence_follows_keyed_replay_and_covers_idle_descendants() {
             .unwrap_err();
         assert_eq!(error.kind, "unsupported_verb", "the fence lifted");
         assert!(!engine.store_failed());
+    });
+}
+
+/// Accepts a tree close of `raw` held just before its Store write, which
+/// then waits behind Store's held writer while `backlog` passes. Returns
+/// the deadline clock and the clock just before the backlog.
+#[cfg(feature = "test-failpoints")]
+async fn accepted_behind_a_held_writer(
+    engine: &Arc<Engine>,
+    (points, root): (&Path, &str),
+    raw: Value,
+    backlog: Duration,
+) -> (i64, tokio::time::Instant) {
+    use super::deadline::barriers::{READ, hold_writer, release};
+    engine
+        .faults
+        .hold_tree_op_commit
+        .store(true, Ordering::Release);
+    let request = tokio::spawn({
+        let engine = Arc::clone(engine);
+        async move {
+            let params = serde_json::from_value(raw.clone()).unwrap();
+            engine
+                .tree_close_accepted(params, &raw.to_string())
+                .await
+                .map(drop)
+        }
+    });
+    notified(&engine.faults.granted).await;
+    let read = hold_writer(engine, points, root).await;
+    engine.faults.release.notify_one();
+    // The Store write now waits behind the held read.
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    let before = (engine.trees.now_ms(), tokio::time::Instant::now());
+    tokio::time::advance(backlog).await;
+    release(points, READ, read);
+    request.await.unwrap().unwrap();
+    before
+}
+
+/// Whether two instants are within the deadline clock's 1 ms resolution.
+#[cfg(feature = "test-failpoints")]
+fn within_a_ms(a: tokio::time::Instant, b: tokio::time::Instant) -> bool {
+    a.max(b).duration_since(a.min(b)) < Duration::from_millis(1)
+}
+
+/// Fix round 2 #4 (ownership §3.8): acceptance and a joining close's
+/// escalation take their times inside the Store transaction, on the
+/// deadline clock, so a writer backlog never spends the allowance. Each is
+/// held just before its Store write while Store's writer is held and the
+/// paused clock moves on; the committed `created_ms` and deadline, and the
+/// live deadline derived from them, start after the backlog.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn acceptance_and_escalation_take_their_deadlines_in_store() {
+    let Some(dir) = child("tree_ops::acceptance_and_escalation_take_their_deadlines_in_store")
+    else {
+        return;
+    };
+    let points = super::wake::counted(&dir, &[]);
+    paused(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        // Nothing dispatches A: its close waits, the operation stays open.
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let still = Still::hold();
+        let raw =
+            |deadline_ms: u64| json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":deadline_ms});
+        let backlog = Duration::from_secs(20);
+        let (before_ms, before) =
+            accepted_behind_a_held_writer(&engine, (&points, &root), raw(30_000), backlog).await;
+        let open_row = || op_row(&engine, TreeOpLookup::Open(root_id(&root)));
+        let row = open_row().await.unwrap();
+        assert_eq!(row.created_ms, before_ms + 20_000);
+        assert_eq!(row.deadline_ms, row.created_ms + 30_000);
+        let live = engine.tree_op_deadline(&root_id(&root)).unwrap();
+        assert!(within_a_ms(
+            live,
+            before + backlog + Duration::from_secs(30)
+        ));
+        // A joining close asks for 5 s; its escalation waits 10 s for Store.
+        let backlog = Duration::from_secs(10);
+        let (before_ms, before) =
+            accepted_behind_a_held_writer(&engine, (&points, &root), raw(5_000), backlog).await;
+        let row = open_row().await.unwrap();
+        assert_eq!(row.deadline_ms, before_ms + 10_000 + 5_000);
+        let live = engine.tree_op_deadline(&root_id(&root)).unwrap();
+        assert!(within_a_ms(live, before + backlog + Duration::from_secs(5)));
+        // A's close order carries the committed deadline too.
+        spin_until(|| {
+            engine
+                .slot(&a)
+                .and_then(|slot| slot.close_task())
+                .is_some_and(|task| task.deadline == live)
+        })
+        .await;
+        assert!(!engine.store_failed());
+        still.release().await;
+    });
+}
+
+/// Fix round 2 #6 (ownership §3.8, runtime §6.3 close pass): a joining
+/// close's escalation landing during the absence check, while it sleeps
+/// between re-probe passes, wakes it: the next pass takes the escalated
+/// deadline as its bound, which ends the check, and the close, before the
+/// poll it slept to and well before the bound it started with. A's held group,
+/// of this boot in another PID namespace, is never proved absent, so the
+/// check runs to its bound.
+#[test]
+fn an_escalation_during_the_absence_check_shortens_its_bound() {
+    let Some(dir) = child("tree_ops::an_escalation_during_the_absence_check_shortens_its_bound")
+    else {
+        return;
+    };
+    let (root, a) = run(async {
+        let earlier = open(&dir);
+        let root = open_root(&earlier, 1).await;
+        let a = spawn_under(&earlier, (&root, ROOT_HANDLE), A_HANDLE).await;
+        drop_queued(&earlier, &a, A_HANDLE).await;
+        (root, a)
+    });
+    run(super::commit_anchors(&dir, &a, false, 1));
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&dir);
+        // As an earlier daemon's unproved group: Host holds its capacity.
+        engine.adapter.hold_capacity(
+            super::anchor_id(0),
+            via_store::ProcessOwner::Turn {
+                session_id: a.clone(),
+                turn: crate::TurnNumber::try_from(1).unwrap(),
+            },
+            Box::new(()),
+        );
+        let server = serve_starts(&engine);
+        engine
+            .faults
+            .hold_absence_poll
+            .store(true, Ordering::Release);
+        let first = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let raw = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":60_000});
+            async move { tree_close(&engine, &raw).await }
+        });
+        // A's absence check after its first pass; released, it sleeps
+        // until its next poll, the clock held still.
+        notified(&engine.faults.granted).await;
+        let started = super::super::lock(&engine.faults.absence_bounds).clone();
+        assert_eq!(started.len(), 1, "{started:?}");
+        let poll_at = tokio::time::Instant::now() + Duration::from_millis(50);
+        engine.faults.release.notify_one();
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        // The escalation lands in that sleep, its 10 ms short of the poll.
+        let short = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":10});
+        let params = serde_json::from_value(short.clone()).unwrap();
+        let joined = engine
+            .tree_close_accepted(params, &short.to_string())
+            .await
+            .unwrap();
+        let escalated = engine.tree_op_deadline(&root_id(&root)).unwrap();
+        assert!(escalated < poll_at, "{escalated:?} {poll_at:?}");
+        tokio::time::advance(Duration::from_millis(10)).await;
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first["state"], "closed", "{first}");
+        assert_eq!(first["cleanup"], "uncertain", "{first}");
+        // Woken, the check's next pass took the escalated bound and ended
+        // on it, before the poll it was sleeping to.
+        assert!(tokio::time::Instant::now() < poll_at, "slept to the poll");
+        let bounds = super::super::lock(&engine.faults.absence_bounds).clone();
+        assert_eq!(bounds.len(), 2, "{bounds:?}");
+        assert_eq!(bounds.last(), Some(&escalated), "{bounds:?}");
+        assert_eq!(joined.reply().await.unwrap(), first);
+        server.abort();
+        assert!(!engine.store_failed());
+        still.release().await;
     });
 }

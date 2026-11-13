@@ -15,7 +15,6 @@ use std::sync::{
     Arc, Mutex as StdMutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 use tokio::sync::watch;
@@ -25,7 +24,6 @@ use via_store::{
 };
 
 use super::stop::StopMode;
-use super::tree::unix_ms;
 use super::{Admission, Engine, lock};
 use crate::api::{DEFAULT_CLOSE_DEADLINE_MS, DEFAULT_FORCE_AFTER_MS, Named, retry_key};
 use crate::{
@@ -164,28 +162,16 @@ pub(super) fn errored(id: TreeOpId) -> ApiError {
     }
 }
 
-/// The instant on this daemon's clock of a stored Unix-ms deadline: now
-/// when it has passed (§3.8: each target gets the remaining time).
-pub(super) fn instant_at(deadline_ms: i64) -> tokio::time::Instant {
-    let left = deadline_ms.saturating_sub(unix_ms(SystemTime::now()));
-    let now = tokio::time::Instant::now();
-    now.checked_add(Duration::from_millis(u64::try_from(left).unwrap_or(0)))
-        .unwrap_or_else(|| now + FAR)
-}
-
-/// A deadline beyond any operation's: an unrepresentable instant's stand-in.
-const FAR: Duration = Duration::from_hours(100 * 365 * 24);
-
-/// Now and the deadline `after_ms` from now, both Unix ms: an operation's
-/// `created_ms` and `deadline_ms` (ownership §3.8), taken at acceptance.
-fn deadline_after(after_ms: i64) -> Result<(i64, i64), ApiError> {
-    let now = unix_ms(SystemTime::now());
-    now.checked_add(after_ms)
-        .map(|deadline| (now, deadline))
-        .ok_or(ApiError::INVALID_PARAMS)
-}
-
 impl Engine {
+    /// The instant on this daemon's clock of a stored operation deadline,
+    /// Unix ms on the deadline clock Store committed it on: now when it
+    /// has passed (§3.8: each target gets the remaining time).
+    pub(super) fn op_instant(&self, deadline_ms: i64) -> tokio::time::Instant {
+        self.trees
+            .instant(deadline_ms)
+            .max(tokio::time::Instant::now())
+    }
+
     /// The ownership §3.9 subtree `cancel`: acceptance (§3.8), then the
     /// reply once the queued targets are cancelled and the orders sent, or
     /// with `wait` once the operation ends.
@@ -319,7 +305,10 @@ impl Engine {
             })
             .transpose()?;
         let after_ms = i64::try_from(after_ms).map_err(|_| ApiError::INVALID_PARAMS)?;
-        deadline_after(after_ms)?;
+        self.trees
+            .now_ms()
+            .checked_add(after_ms)
+            .ok_or(ApiError::INVALID_PARAMS)?;
         Ok(Request {
             node,
             root,
@@ -385,16 +374,17 @@ impl Engine {
             return Err(tree_operation(&row));
         }
         // The deadline runs from acceptance, not from the request's arrival:
-        // time spent waiting for `admission` is not the operation's.
-        let (created_ms, deadline_ms) = deadline_after(request.after_ms)?;
+        // Store reads the deadline clock inside the acceptance transaction,
+        // so neither `admission` nor a writer backlog spends the allowance.
+        #[cfg(test)]
+        self.hold(&self.faults.hold_tree_op_commit).await;
         let committed = self
             .store
             .commit_tree_op(TreeOpIntent {
                 node: request.node.clone(),
                 kind: request.kind,
                 key: request.key.clone(),
-                deadline_ms,
-                created_ms,
+                after_ms: request.after_ms,
             })
             .await;
         let row = match committed {
@@ -402,7 +392,7 @@ impl Engine {
             Err(StoreError::WalFull) => return Err(ApiError::WAL_FULL),
             Err(error) => return Err(self.receipt_failed(&error, &admission)),
         };
-        let op = LiveOp::of(&row, instant_at(row.deadline_ms));
+        let op = LiveOp::of(&row, self.op_instant(row.deadline_ms));
         self.start_owner(&op, &row, false, &admission);
         Ok(Accepted::Live(op))
     }
@@ -481,11 +471,14 @@ impl Engine {
         let TreeOpKind::Close(mode) = request.kind else {
             return Ok(Accepted::Live(op));
         };
-        let (_, requested_ms) = deadline_after(request.after_ms)?;
-        let (escalated, deadline_ms, current) = {
+        // Store reads the joining close's deadline inside the escalation
+        // transaction, never earlier than this reading of the same clock:
+        // a join whose deadline cannot be earlier writes nothing.
+        let floor_ms = self.trees.now_ms().saturating_add(request.after_ms);
+        let (escalated, current) = {
             let control = lock(&op.control);
             let force = mode == via_store::CloseMode::Force && control.mode != CloseMode::Force;
-            let earlier = requested_ms < control.deadline_ms;
+            let earlier = floor_ms < control.deadline_ms;
             (
                 (force || earlier).then(|| {
                     if force {
@@ -494,32 +487,34 @@ impl Engine {
                         store_mode(control.mode)
                     }
                 }),
-                requested_ms.min(control.deadline_ms),
                 control.current.clone(),
             )
         };
         let Some(escalated) = escalated else {
             return Ok(Accepted::Live(op));
         };
-        match self
+        #[cfg(test)]
+        self.hold(&self.faults.hold_tree_op_commit).await;
+        let row = match self
             .store
-            .commit_tree_op_escalation(op.id, escalated, deadline_ms)
+            .commit_tree_op_escalation(op.id, escalated, request.after_ms)
             .await
         {
-            Ok(_) => {}
+            Ok(row) => row,
             // `done` committed after acceptance read the row open: the
             // owner publishes that result once it gets `admission`.
             Err(StoreError::Constraint(_)) => return Ok(Accepted::Live(op)),
             Err(error) => return Err(self.receipt_failed(&error, admission)),
-        }
+        };
+        // The live operation takes the committed mode and deadline.
         let (mode, deadline) = {
             let mut control = lock(&op.control);
-            if escalated == via_store::CloseMode::Force {
+            if row.kind == TreeOpKind::Close(via_store::CloseMode::Force) {
                 control.mode = CloseMode::Force;
             }
-            if deadline_ms < control.deadline_ms {
-                control.deadline_ms = deadline_ms;
-                control.deadline = control.deadline.min(instant_at(deadline_ms));
+            if row.deadline_ms < control.deadline_ms {
+                control.deadline_ms = row.deadline_ms;
+                control.deadline = control.deadline.min(self.op_instant(row.deadline_ms));
             }
             (control.mode, control.deadline)
         };

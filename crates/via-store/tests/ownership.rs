@@ -244,8 +244,7 @@ fn op(node: Node, kind: TreeOpKind, key: Option<&str>) -> TreeOpIntent {
             op_key: key.to_owned(),
             identity: identity(9),
         }),
-        deadline_ms: AT_MS + 10_000,
-        created_ms: AT_MS,
+        after_ms: 10_000,
     }
 }
 
@@ -1090,7 +1089,7 @@ fn o1_a_close_intent_marks_its_targets_and_escalates_monotonically() {
             .unwrap();
         assert_eq!(close.targets, TreeTargets::Sessions(vec![sid(B)]));
         let graceful = client
-            .commit_tree_op_escalation(close.id, CloseMode::Graceful, AT_MS + 20_000)
+            .commit_tree_op_escalation(close.id, CloseMode::Graceful, 20_000)
             .await
             .unwrap();
         assert_eq!(
@@ -1098,7 +1097,7 @@ fn o1_a_close_intent_marks_its_targets_and_escalates_monotonically() {
             (TreeOpKind::Close(CloseMode::Graceful), AT_MS + 10_000)
         );
         let forced = client
-            .commit_tree_op_escalation(close.id, CloseMode::Force, AT_MS + 5_000)
+            .commit_tree_op_escalation(close.id, CloseMode::Force, 5_000)
             .await
             .unwrap();
         assert_eq!(
@@ -1106,7 +1105,7 @@ fn o1_a_close_intent_marks_its_targets_and_escalates_monotonically() {
             (TreeOpKind::Close(CloseMode::Force), AT_MS + 5_000)
         );
         let kept = client
-            .commit_tree_op_escalation(close.id, CloseMode::Graceful, AT_MS + 30_000)
+            .commit_tree_op_escalation(close.id, CloseMode::Graceful, 30_000)
             .await
             .unwrap();
         assert_eq!(

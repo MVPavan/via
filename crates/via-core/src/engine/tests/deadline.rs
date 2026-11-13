@@ -1033,7 +1033,7 @@ fn a_running_child_ends_at_the_earlier_of_its_tree_and_wall_deadlines() {
 /// Store failpoints: the writer held at a read, the submission held before
 /// its commit, and the expiry write failed.
 #[cfg(feature = "test-failpoints")]
-mod barriers {
+pub(super) mod barriers {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -1051,7 +1051,7 @@ mod barriers {
 
     /// Store's writer thread hits this before each read it serves; armed
     /// with `pause`, it holds that read, and so every Store request.
-    const READ: &str = "store.read.delay_ms";
+    pub(in crate::engine::tests) const READ: &str = "store.read.delay_ms";
     /// Core's submission, after its preparation, before its Store commit.
     const SUBMIT: &str = "core.submit.before_commit";
     /// Store's expiry write, before its commit.
@@ -1071,7 +1071,11 @@ mod barriers {
 
     /// Holds Store's writer at its next read, made here, until [`unhold`];
     /// that read's occurrence. Requests sent meanwhile wait behind it.
-    async fn hold_writer(engine: &Arc<Engine>, dir: &Path, root: &str) -> u64 {
+    pub(in crate::engine::tests) async fn hold_writer(
+        engine: &Arc<Engine>,
+        dir: &Path,
+        root: &str,
+    ) -> u64 {
         let read = engine.store.read_count() + 1;
         let command = json!({"token":FAILPOINT_TOKEN,"occurrence":read,"action":"pause"});
         std::fs::write(dir.join(format!("{READ}.json")), command.to_string()).unwrap();
@@ -1084,7 +1088,7 @@ mod barriers {
         read
     }
 
-    fn release(dir: &Path, point: &str, occurrence: u64) {
+    pub(in crate::engine::tests) fn release(dir: &Path, point: &str, occurrence: u64) {
         std::fs::write(dir.join(format!("{point}.{occurrence}.release")), b"").unwrap();
     }
 

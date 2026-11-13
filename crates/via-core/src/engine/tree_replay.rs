@@ -9,7 +9,7 @@ use via_store::{CancelCause, Node, RootId, TreeOpRow, TreeTargets};
 
 use super::Engine;
 use super::queue::CLOSE_ALLOWANCE;
-use super::tree_op::{LiveOp, instant_at};
+use super::tree_op::LiveOp;
 use super::tree_owner::Ended;
 use crate::api::rfc3339;
 use crate::{SessionId, TurnNumber};
@@ -184,8 +184,9 @@ impl Engine {
             if snapshot.closed {
                 continue;
             }
-            let bound =
-                instant_at(row.deadline_ms).min(tokio::time::Instant::now() + CLOSE_ALLOWANCE);
+            let bound = self
+                .op_instant(row.deadline_ms)
+                .min(tokio::time::Instant::now() + CLOSE_ALLOWANCE);
             if !self.finish_restart_close(session, bound).await? {
                 return Ok(None);
             }
@@ -200,7 +201,7 @@ impl Engine {
         match done {
             Ok(()) => Ok(()),
             Err(Ended::Errored) => {
-                let op = LiveOp::of(row, instant_at(row.deadline_ms));
+                let op = LiveOp::of(row, self.op_instant(row.deadline_ms));
                 op.mark_errored();
                 super::lock(&self.tree_ops).insert(row.root.clone(), op);
                 // Its intent stays open: unfinished work (§8.5).
@@ -223,7 +224,7 @@ impl Engine {
         }
         let admission = self.admission.lock().await;
         for row in rows {
-            let op = LiveOp::of(&row, instant_at(row.deadline_ms));
+            let op = LiveOp::of(&row, self.op_instant(row.deadline_ms));
             self.start_owner(&op, &row, true, &admission);
         }
     }
