@@ -410,7 +410,8 @@ result and `done`, which lifts the coverage.
 - `turns` lists at most 64 running targets; `total` counts them all.
 - `cleanup` covers **this operation's running targets**: `pending` until
   each settled, then `quiescent` only if each settled `quiescent`;
-  `quiescent` when there were none, since this operation stopped nothing.
+  `quiescent` when there were none, since this operation stopped nothing;
+  `uncertain` otherwise.
   A target's settlement is read from its durable evidence: its `cancel`'s
   `cleanup`, and §3.11's predicate for its own turn (an anchor of its work
   whose absence is not proved). A target with no `cancel` (it ended on its
@@ -419,10 +420,9 @@ result and `done`, which lifts the coverage.
 - `prior_uncertain` reports, separately, the **outstanding cleanup
   evidence** (§3.11) of N's descendants (not N), open and closed sessions
   alike, with `incomplete` and a lower-bound `total` when the read stopped
-  early: work outside
-  this operation that has not been proved stopped, such as an earlier
-  `unknown` turn with an unproven process group, or a closed child that
-  closed `uncertain`.
+  early: all of their work not yet proved stopped, this operation's own
+  targets included, such as an earlier `unknown` turn with an unproven
+  process group, or a closed child that closed `uncertain`.
 - `state` is `running` until `done`. Errors as `cancel`, plus
   `root_not_found` and the rules of §3.8.
 
@@ -472,8 +472,8 @@ found none; `uncertain` otherwise, including when the read was
 `incomplete` and found no matching session. `uncertain_sessions` lists at
 most 64 of them; `uncertain_total` counts distinct sessions, exactly when
 complete and as a lower bound when `uncertain_incomplete` is true. Each session's own close
-result, with its `leftovers`, stays in that session's `status` and close
-replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
+result, with its `leftovers`, is returned by a repeated C1 `close` of that
+session (its `status` shows only `process.cleanup`). `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 ### 3.11 `status` and `list`
 
@@ -533,8 +533,10 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 Reused: `invalid_handle` (`data.field: "parent_handle"`), `session_closed`
 (`data.field: "parent"`, also for a closing or closed root),
-`admission_refused` (`data.reason` `tree_operation` with `data.operation`,
-or `parent_changed`, §8.1), `wait_timeout` (`data: {queued, running}`). New
+`admission_refused` (`data.reason` `tree_operation`, with `data.operation`
+where Core refuses: a tree operation, a `steer`, a plain `close`; a refused
+`spawn` or `resume` receipt has no `data.operation`, and root `status` shows
+the open operation; or `parent_changed`, §8.1), `wait_timeout` (`data: {queued, running}`). New
 failure class `deadline_tree` (§6.3). Enums decode unknown values as today
 (C1 §1).
 
@@ -696,9 +698,10 @@ design.
 ### 6.3 Aggregate deadline
 
 > **Moved to C1 §3.15, §7.2, §7.6 and §8.2 and runtime §6, §8 (O5,
-> via-dz3.4).** Still here until they land: a covering tree cancel or close
-> winning over expiry, live and at restart (O4; the Store's expiry batch
-> already refuses under an open operation), and disarming at root close.
+> via-dz3.4);** a covering tree cancel or close winning over expiry, live
+> and at restart, to C1 §3.15, §3.18 and runtime §6.3 (O4, via-dz3.5). A
+> closed root's tree is settled, so its timer disarms as a settled tree's
+> does (runtime §8).
 
 `deadline_at` is absolute, stored on the root and immutable, so it survives
 retries, resumes, replacement sessions and restarts. It cannot be extended,

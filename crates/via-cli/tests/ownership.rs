@@ -6,6 +6,8 @@
 //! §8.6): session parents, the ceiling, `children_open`, close results
 //! with `mailbox` and `open_children`, a forced stop over open children,
 //! and one harness-process slot shared by a parent and its child.
+//! Ownership O6 (bead via-haz #3, #4): `mailbox --follow` against a
+//! scripted daemon, and the mailbox page's 1 MiB cut.
 
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
@@ -1910,4 +1912,331 @@ fn o5_a_running_child_is_clamped_to_its_tree_deadline() -> TestResult {
         }
         notices_match_terminals(sandbox)
     })
+}
+
+/// One scripted reply of [`fake_daemon`]: the page a `mailbox` request
+/// gets, or `None` to hold that request without a reply.
+type Reply = Option<Value>;
+
+/// A stand-in daemon on the sandbox's socket that serves one `mailbox`
+/// request per connection, as the CLI sends them: it answers `hello` and
+/// `daemon/status` (the sandbox's Store path) and then the request with the
+/// next scripted page. Each request's params go to the returned channel. A
+/// `None` reply holds that request open until the CLI goes away.
+fn fake_daemon(
+    sandbox: &Sandbox,
+    replies: Vec<Reply>,
+) -> Result<std::sync::mpsc::Receiver<Value>, ScenarioError> {
+    use std::io::{BufRead as _, Write as _};
+    let listener =
+        std::os::unix::net::UnixListener::bind(sandbox.runtime.join("via.sock")).map_err(infra)?;
+    listener.set_nonblocking(true).map_err(infra)?;
+    let store_path = sandbox.state.join("store.sqlite3");
+    let (sent, received) = std::sync::mpsc::channel();
+    thread::spawn(move || -> Result<(), String> {
+        let text = |error: std::io::Error| error.to_string();
+        for reply in replies {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("the CLI never connected".to_owned());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            };
+            stream.set_nonblocking(false).map_err(text)?;
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .map_err(text)?;
+            let mut reader = std::io::BufReader::new(stream.try_clone().map_err(text)?);
+            let mut writer = stream;
+            let mut request = |line: &mut String| -> Result<Value, String> {
+                line.clear();
+                reader.read_line(line).map_err(text)?;
+                serde_json::from_str(line).map_err(|error| error.to_string())
+            };
+            let mut line = String::new();
+            let mut answer = |id: &Value, result: &Value| {
+                let reply = json!({"jsonrpc":"2.0","id":id,"result":result});
+                writer
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .map_err(text)
+            };
+            // The CLI's handshake, in order, answered as the real
+            // server answers it (`server/dispatch.rs`).
+            let hello = request(&mut line)?;
+            if hello["method"] != "hello" {
+                return Err(format!("not a hello request: {hello}"));
+            }
+            let pid = std::process::id();
+            answer(
+                &hello["id"],
+                &json!({"api_version":1,"daemon_version":env!("CARGO_PKG_VERSION"),
+                    "daemon_pid":pid,"deprecations":[]}),
+            )?;
+            let status = request(&mut line)?;
+            if status["method"] != "daemon/status" {
+                return Err(format!("not a daemon/status request: {status}"));
+            }
+            answer(&status["id"], &json!({"store_path":store_path}))?;
+            let mailbox = request(&mut line)?;
+            if mailbox["method"] != "mailbox" {
+                return Err(format!("not a mailbox request: {mailbox}"));
+            }
+            sent.send(mailbox["params"].clone())
+                .map_err(|error| error.to_string())?;
+            if let Some(page) = reply {
+                answer(&mailbox["id"], &page)?;
+            } else {
+                // Held: the CLI's exit closes the connection. Safe to
+                // ignore: its end is all this waits for.
+                line.clear();
+                let _ = reader.read_line(&mut line);
+            }
+        }
+        Ok(())
+    });
+    Ok(received)
+}
+
+/// Bead via-haz #3 (ownership §3.5, C1 §3.16): `via mailbox --follow`
+/// long-polls from each page's `next_after` and writes only the pages that
+/// have notices. Against a scripted daemon that answers as Core does: the
+/// first poll, sent without `after`, is cut at its bound before its Store
+/// read (`next_after` null, which Core returns only for an omitted
+/// `after`), so the next poll reads from the default again; then two pages
+/// of one notice each (`--limit 1`), a poll that ends empty at its bound,
+/// a delivery, and Ctrl-C while a poll is pending, which exits 130 with
+/// every written page whole. An explicit `"after": null` reads the default
+/// as an omitted `after` does (`MailboxParams`), so the two are compared
+/// as equal.
+#[test]
+fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c() -> TestResult {
+    // No daemon runs, so there is no scenario evidence to collect: the
+    // follow's output goes to the sandbox.
+    let sandbox = Sandbox::new(&fixture(&[]))?;
+    let dir = sandbox
+        .fixture
+        .parent()
+        .ok_or("sandbox has no root")?
+        .to_owned();
+    let root = "r_9c2kq7m1zt4a";
+    let child = "s_7f3k9q2mzr4c";
+    let notice = |seq: u64| {
+        json!({"seq":seq,"child":child,"turn":format!("{child}/{seq}"),"label":null,
+               "state":"completed","revision":0,"failure_class":null,"stop_reason":"end_turn",
+               "cleanup":null,"ended_at":"2026-11-13T00:00:00.000Z",
+               "auto_declined_requests_total":0,"warnings":[]})
+    };
+    let page = |notices: Vec<Value>, next_after: Value, head: Value, acked: Value, more: bool| {
+        json!({"parent":root,"notices":notices,"next_after":next_after,"head":head,
+               "acked_through":acked,"more":more})
+    };
+    let pages = [
+        // The first read, from the default, was still pending at the
+        // bound: no cursor.
+        page(vec![], Value::Null, Value::Null, Value::Null, true),
+        // From the default (`acked_through` 1).
+        page(vec![notice(2)], json!(2), json!(3), json!(1), true),
+        page(vec![notice(3)], json!(3), json!(3), json!(1), false),
+        // The bound passed with nothing new.
+        page(vec![], json!(3), json!(3), json!(1), false),
+        page(vec![notice(4)], json!(4), json!(4), json!(1), false),
+    ];
+    let run = || -> Result<(), ScenarioError> {
+        let mut replies: Vec<Reply> = pages.iter().cloned().map(Some).collect();
+        replies.push(None);
+        let requests = fake_daemon(&sandbox, replies)?;
+        let out = dir.join("follow.stdout");
+        let mut command = sandbox.command();
+        command
+            .args([
+                "mailbox",
+                root,
+                "--follow",
+                "--limit",
+                "1",
+                "--wait-ms",
+                "300",
+                "--json",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(fs::File::create(&out).map_err(infra)?)
+            .stderr(fs::File::create(dir.join("follow.stderr")).map_err(infra)?);
+        let mut follow = Reaped(command.spawn().map_err(infra)?);
+        let mut sent = Vec::new();
+        while sent.len() < pages.len() + 1 {
+            sent.push(
+                requests
+                    .recv_timeout(Duration::from_secs(10))
+                    .map_err(|_| failure(format!("the follow sent only {sent:?}")))?,
+            );
+        }
+        let status = interrupt(&mut follow)?;
+        let base = json!({"parent":root,"limit":1,"wait_ms":300});
+        let after = |seq: u64| {
+            let mut params = base.clone();
+            params["after"] = json!(seq);
+            params
+        };
+        let expected = vec![
+            base.clone(),
+            base.clone(),
+            after(2),
+            after(3),
+            after(3),
+            after(4),
+        ];
+        let sent: Vec<Value> = sent
+            .into_iter()
+            .map(|mut params| {
+                if params["after"].is_null()
+                    && let Some(members) = params.as_object_mut()
+                {
+                    members.remove("after");
+                }
+                params
+            })
+            .collect();
+        check(sent == expected, || {
+            format!("the follow sent {sent:#?}, expected {expected:#?}")
+        })?;
+        let written: Vec<Value> = fs::read_to_string(&out)
+            .map_err(infra)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()
+            .map_err(infra)?;
+        let with_notices = vec![pages[1].clone(), pages[2].clone(), pages[4].clone()];
+        check(
+            status.code() == Some(130) && written == with_notices,
+            || format!("follow ended {status} after writing {written:#?}"),
+        )
+    };
+    run().map_err(|error| error.to_string().into())
+}
+
+/// Sends Ctrl-C (SIGINT) to `child` and waits up to 10 s for its exit.
+fn interrupt(child: &mut Reaped) -> Result<std::process::ExitStatus, ScenarioError> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).map_err(infra)?)
+        .ok_or_else(|| infra("the CLI has no pid"))?;
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(infra)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().map_err(infra)? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(ScenarioError::Timeout(
+                "the CLI kept running after Ctrl-C".to_owned(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kills and reaps a CLI child left running by a failed scenario.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        // Safe to ignore: the child may have exited already.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Bead via-haz #4 (ownership §3.5, C1 §3.16): a mailbox page stops at
+/// 1 MiB encoded before it reaches `limit`, and paging on from each
+/// `next_after` returns every notice once, in `seq` order. The Store gets
+/// 300 notices of 4,090 bytes (4 KiB is a notice's bound) beside the one
+/// real notice, written while the daemon is stopped, so `--limit 1000`
+/// would be over 1 MiB without the cut.
+#[test]
+fn o6_a_mailbox_page_stops_at_one_mebibyte_and_pages_on() -> TestResult {
+    const PAGE_MAX: usize = 1024 * 1024;
+    const EXTRA: i64 = 300;
+    scenario(
+        "o6_mailbox_page_cut",
+        &fixture(&[completes(1, "big")]),
+        |sandbox, evidence| {
+            let daemon = Daemon::start(sandbox, evidence)?;
+            let root = text(&root_open(sandbox, evidence, &[])?, "root_id")?;
+            let child = text(
+                &spawn_child(sandbox, evidence, (&root, "big", A_HANDLE))?,
+                "session_id",
+            )?;
+            wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+            daemon.shutdown()?;
+            // Revisions 1..=300 of the child's turn 1, each its own notice.
+            let mut store =
+                rusqlite::Connection::open(sandbox.state.join("store.sqlite3")).map_err(infra)?;
+            let batch = store.transaction().map_err(infra)?;
+            for revision in 1..=EXTRA {
+                let shaped = |pad: String| {
+                    json!({"child":child,"turn":format!("{child}/1"),
+                        "state":"unknown","revision":revision,"pad":pad})
+                    .to_string()
+                };
+                let notice = shaped("x".repeat(4090 - shaped(String::new()).len()));
+                batch
+                    .execute(
+                        "INSERT INTO mail(owner,seq,child,turn,revision,notice,at_ms)
+                         VALUES (?1,?2,?3,1,?4,?5,0)",
+                        rusqlite::params![root, revision + 1, child, revision, notice],
+                    )
+                    .map_err(infra)?;
+            }
+            batch
+                .execute(
+                    "UPDATE roots SET mail_head=?2 WHERE id=?1",
+                    rusqlite::params![root, EXTRA + 1],
+                )
+                .map_err(infra)?;
+            batch.commit().map_err(infra)?;
+            drop(store);
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let mut seqs = Vec::new();
+            let mut after = 0_u64;
+            let mut sizes = Vec::new();
+            loop {
+                let page = mailbox(
+                    sandbox,
+                    evidence,
+                    &format!("page_after_{after}"),
+                    &root,
+                    &["--after", &after.to_string(), "--limit", "1000"],
+                )?;
+                let size = serde_json::to_vec(&page).map_err(infra)?.len();
+                let got: Vec<u64> = page["notices"]
+                    .as_array()
+                    .ok_or_else(|| failure(format!("no notices in page after {after}")))?
+                    .iter()
+                    .filter_map(|notice| notice["seq"].as_u64())
+                    .collect();
+                check(size <= PAGE_MAX && !got.is_empty(), || {
+                    format!("page after {after}: {size} bytes, {} notices", got.len())
+                })?;
+                check(page["next_after"] == got[got.len() - 1], || {
+                    format!("page after {after}: next_after is not its last seq")
+                })?;
+                sizes.push((got.len(), size));
+                seqs.extend(got);
+                after = page["next_after"].as_u64().unwrap_or(u64::MAX);
+                if page["more"] != true {
+                    break;
+                }
+                check(sizes.len() < 10, || format!("too many pages: {sizes:?}"))?;
+            }
+            check(
+                sizes.len() >= 2 && seqs == (1..=EXTRA.unsigned_abs() + 1).collect::<Vec<_>>(),
+                || format!("pages {sizes:?} returned seqs {seqs:?}"),
+            )
+        },
+    )
 }
