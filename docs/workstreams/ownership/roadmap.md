@@ -138,14 +138,19 @@ Scope (§3.7–§3.11, §8.2–§8.6): settled predicate and tree `wait`; tree
 cancel and tree close with coverage, targets, acceptance under the admission
 lock; the submission gate in the Store's submission transaction (admission
 `closing` and open operations) with refused turns settled by their
-cancellation owner, the claim-time order as an optimization only; operation
+cancellation owner, and no close order published at acceptance (each
+target's close order published only when the owner reaches it deepest
+first); operation
 keys and replay, one open operation per tree with join and monotonic
 escalation, the absolute operation deadline; the supervised owner with the
 metadata-only retry and `store_error` to waiters and joins of an errored
 operation; blocking close, the closed-node rule, root closure in one
 transaction; outstanding cleanup evidence and its use in results; restart
 replay (queued cancellation before the restart close helper, deepest-first
-close, before deadline expiry and before generic `closing` completion);
+close, the helper for the selected session only while it is open, before
+deadline expiry and before generic `closing` completion); the evidence
+read's joined predicate, lower-bound `total` and `incomplete` rule, and
+close's scope of the selected session plus descendants;
 idle, drain and force integration.
 
 Tests:
@@ -204,8 +209,28 @@ Tests:
   session under `prior_uncertain`;
 - closed uncertain child: a child closed with `cleanup: uncertain` (its
   anchor unproven), then a root cancel lists it under `prior_uncertain`
-  and a root close reports `cleanup: uncertain` naming it; the evidence
-  scan sets `incomplete` when it reaches its bound;
+  and a root close reports `cleanup: uncertain` naming it;
+- deepest-first close orders: a parent session whose close would be fast
+  and a child held (test seam) before its close completes; a tree close of
+  the root never closes the parent before the child, and the parent's
+  mailbox holds the child's last notice when the parent closes;
+- restart with N already closed, both crash windows: (a) `daemon/stop
+  --force` closed the selected session N while a tree close of N was open
+  with open descendants; (b) N's close committed and the daemon crashed
+  before the operation's completion. In both, startup finishes the
+  descendants, does not run the close helper for N (no startup failure), N
+  stays `closed`, and the operation completes;
+- incomplete evidence read: more than 4,096 unproven anchors belonging to
+  unrelated sessions exhaust the scan before this tree's rows; the close
+  reports `cleanup: uncertain` with `uncertain_incomplete: true` even with
+  no matching session listed, and `total` is a lower bound;
+- proved-absent link: a turn → server link retained after a non-quiescent
+  terminal, whose server anchor later gets an absence proof, is not
+  evidence; a root close over it reports `quiescent`;
+- selected leaf: a tree close of a session node with no children whose own
+  last turn left an unproven anchor reports `cleanup: uncertain` naming
+  that session; a tree cancel of the same node reports no `prior_uncertain`
+  for it (descendants only);
 - `daemon/stop --force` closes a parent with work while its idle children
   stay open, their notices still append to its mailbox, and its close
   result reports `open_children`.

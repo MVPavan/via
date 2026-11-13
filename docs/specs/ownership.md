@@ -1,7 +1,7 @@
 # Ownership layer: roots, children, mailbox and tree operations
 
-Status: proposed design, round 3, 2026-11-13 (bead via-dz3, phase 1). Rounds 1
-and 2 were reviewed; this revision applies the second review. Boundary decision and the
+Status: proposed design, round 4, 2026-11-13 (bead via-dz3, phase 1). Rounds
+1–3 were reviewed; this revision applies the third review. Boundary decision and the
 owner decisions it needs: `docs/brainstorms/ownership-decision.md`. Build
 plan: `docs/workstreams/ownership/roadmap.md`. Once a slice lands, its part
 of this design moves into C1 (`docs/specs/via-api-v1.md`) and the runtime
@@ -289,9 +289,12 @@ durably `queued`; the dispatcher gives it up to its cancellation owner (C1
 §3.5: a queued turn has one), which commits it `cancelled` (`acknowledged`,
 `quiescent`, cause `cancel` or `close`) with its notice. This covers a
 head the dispatcher had already claimed, and a session whose `closing`
-mark exists only in the Store. As an optimization only, acceptance also
-attaches each target session's in-memory order (a close order for close,
-the queued cancel for cancel) so dispatchers stop claiming early.
+mark exists only in the Store. The gate is the only thing acceptance
+relies on to stop new submissions: a tree close publishes **no** in-memory
+close order at acceptance, because such an order starts that session's
+close pass at once (whatever its depth) and could close a parent before its
+children. Each target's close order is published only when the owner task
+reaches that session in deepest-first order (§3.10).
 
 **Operation key.** `op_key?` (C1 §3 rule, 1–64 printable ASCII), scoped to
 the tree, kept with the operation for the tree's lifetime. Same key,
@@ -375,8 +378,10 @@ result and `done`, which lifts the coverage.
 - `cleanup` covers **this operation's running targets**: `pending` until
   each settled, then `quiescent` only if each settled `quiescent`;
   `quiescent` when there were none, since this operation stopped nothing.
-- `prior_uncertain` reports, separately, the subtree's **outstanding
-  cleanup evidence** (§3.11), open and closed sessions alike: work outside
+- `prior_uncertain` reports, separately, the **outstanding cleanup
+  evidence** (§3.11) of N's descendants (not N), open and closed sessions
+  alike, with `incomplete` and a lower-bound `total` when the read stopped
+  early: work outside
   this operation that has not been proved stopped, such as an earlier
   `unknown` turn with an unproven process group, or a closed child that
   closed `uncertain`.
@@ -390,12 +395,15 @@ CLI: `via close ID --tree [--mode graceful|force] [--deadline-ms N] [--op-key K]
 
 Params: `session` or `root`, `handle`, `tree?`, `mode?`, `deadline_ms?`,
 `op_key?`. Blocks until the operation ends (§3.8). After acceptance (which
-already set `closing` on N and every target): close the target sessions
-deepest first, each through the existing close path with the operation's
-mode and remaining deadline, the `closing` mark being that close's own
-admission step, not a close in progress to wait for; then close N (a session
-through its close path; a root by setting `closed`, its `close_result` and
-the operation's result and `done` in **one transaction**). Deepest first
+already set the durable `closing` mark on N and every target, and published
+no close order): close the target sessions deepest first; for each, the
+owner task publishes that session's close order and runs the existing close
+path with the operation's mode and remaining deadline, the `closing` mark
+being that close's own admission step, not a close in progress to wait for;
+a session's close order is published only after every deeper target has
+closed. Then close N (a session through its close path, only while it is
+still open; a root by setting `closed`, its `close_result` and the
+operation's result and `done` in **one transaction**). Deepest first
 means an owner closes only after its children did, so its mailbox is final
 when it closes.
 
@@ -416,10 +424,14 @@ After authentication and key lookup:
  "uncertain_incomplete":false,"mailbox":{"head":9,"acked_through":6,"pending":3}}
 ```
 
-`cleanup` is computed once every target is closed, from the subtree's
-outstanding cleanup evidence (§3.11), which includes descendants closed
-before this operation: `quiescent` only if there is none.
-`uncertain_sessions` lists at most 64 of them. Each session's own close
+`cleanup` is computed once every target and N are closed, from the
+outstanding cleanup evidence (§3.11) of **N and its descendants** (for a
+root node, its descendants; a root has no process), which includes sessions
+closed before this operation: `quiescent` only if the read was complete and
+found none; `uncertain` otherwise, including when the read was
+`incomplete` and found no matching session. `uncertain_sessions` lists at
+most 64 of them; `uncertain_total` counts distinct sessions, exactly when
+complete and as a lower bound when `uncertain_incomplete` is true. Each session's own close
 result, with its `leftovers`, stays in that session's `status` and close
 replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
@@ -433,18 +445,28 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
   queued_turns, running_turns}, operation: null | {id, kind, node, state,
   error}, mailbox: {head, acked_through}}`. Every count reads open sessions
   only (§1).
-- **Outstanding cleanup evidence** of a node's subtree: its sessions, open
-  or closed, that still have durable evidence of work not proved stopped:
-  a turn anchor without an absence proof, or a remaining turn → server link
-  (runtime §6 `anchors`, `server_turns`; the facts C1 §3.6's close and
-  status cleanup predicate already reads). A closed session is not proof of
-  absence, so closed descendants count. The read is driven from those rows
-  (the `anchors_unproven` index and the server links), joined to their
-  sessions, never from the tree's session history: it examines at most
-  4,096 evidence rows and returns at most 64 session ids, an exact `total`,
-  and `incomplete: true` if the scan bound was reached first. These rows
-  shrink as absence proofs arrive (runtime §5.2), so the set is current, not
-  historical. Tree cancel and close report it (§3.9, §3.10).
+- **Outstanding cleanup evidence** of a set of sessions (a node's
+  descendants for cancel; a session node and its descendants for close):
+  those sessions, open or closed, that still have durable evidence of work
+  not proved stopped, by the predicate C1 §3.6's close and status cleanup
+  already uses (runtime §6 `anchors`, `server_turns`):
+  - a turn anchor whose `absence_time IS NULL`; or
+  - a turn → server link whose server anchor's `absence_time IS NULL`. A
+    link alone is not evidence: links are deleted only by a quiescent
+    terminal commit, so a link whose anchor was later proved absent can
+    remain and does not count.
+
+  A closed session is not proof of absence, so closed sessions count. The
+  read is driven from the unproven anchors (the `anchors_unproven` index)
+  and their links, joined to their sessions, never from the tree's session
+  history. It examines at most 4,096 evidence rows daemon-wide and returns
+  at most 64 session ids, `total` (distinct sessions) and `incomplete`.
+  When the scan bound was reached first, `incomplete` is true and `total`
+  is a lower bound; unrelated evidence may have used the whole scan, so an
+  incomplete read never proves quiescence, even with no matching session
+  seen. Evidence shrinks as absence proofs arrive (runtime §5.2), so the
+  set is current, not historical. Tree cancel and close report it (§3.9,
+  §3.10).
 - `list` adds `parent?` (direct children) and `root?` (the whole tree, closed
   sessions included); at most one. Summaries add `parent` and `depth`.
   Paging is unchanged (C1 §3.10: each page examines at most 1000 sessions).
@@ -804,10 +826,16 @@ re-reads and re-checks once; a second conflict is `admission_refused`
      (`finish_restart_close`) assumes the queued pass has already
      cancelled the session's queued turns with cause `close`, and fails
      startup on a session that still has unfinished turns. Then the
-     targets not yet closed are completed **deepest first**, then N, each
-     through that helper with the operation's remaining deadline (bounded
-     by the restart allowance). If all closed, N's state, a root's
-     `close_result`, the result and `done` commit together; otherwise the
+     targets not yet closed are completed **deepest first**, each through
+     that helper with the operation's remaining deadline (bounded by the
+     restart allowance). The helper runs for a session node N **only while
+     N is still open**: if N is already closed (a forced daemon stop closed
+     it, §8.6, or its close committed before the crash and before the
+     operation's completion), N keeps its closed state and is not closed
+     again, since the Store refuses closing a closed session and the helper
+     turns that refusal into a startup failure. If all targets and N are
+     closed, a root's `closed` state and `close_result`, the result and
+     `done` commit together; otherwise the
      row stays open and its owner task resumes once admission opens, the
      `closing` marks still in place.
 3. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,
@@ -950,7 +978,8 @@ whether VIA may write a prompt in a session. No mechanism is designed here.
 - An operation whose metadata writes keep failing stays open and fenced
   until the next daemon start; its waiters get `store_error` (§3.8).
 - The outstanding-cleanup read examines at most 4,096 evidence rows
-  daemon-wide and says `incomplete` when it stops early (§3.11).
+  daemon-wide; when it stops early it says `incomplete`, its `total` is a
+  lower bound, and a close reports `uncertain` (§3.11).
 - No retention: notices, roots and closed sessions stay until the general
   retention work (`via-jm4.18`) covers them; history reads are paged (§1).
 
