@@ -1,7 +1,7 @@
 # Ownership layer: roots, children, mailbox and tree operations
 
-Status: proposed design, round 2, 2026-11-13 (bead via-dz3, phase 1). Round 1
-was reviewed; this revision applies that review. Boundary decision and the
+Status: proposed design, round 3, 2026-11-13 (bead via-dz3, phase 1). Rounds 1
+and 2 were reviewed; this revision applies the second review. Boundary decision and the
 owner decisions it needs: `docs/brainstorms/ownership-decision.md`. Build
 plan: `docs/workstreams/ownership/roadmap.md`. Once a slice lands, its part
 of this design moves into C1 (`docs/specs/via-api-v1.md`) and the runtime
@@ -49,7 +49,9 @@ bounded: closed sessions and notices stay (no retention yet). Every tree
 operation, settled check and status count reads **open** sessions only.
 Everything that reads history (`list --root`, `mailbox`) is a cursor-paged
 scan with C1's page bounds (examined rows and 1 MiB), never a whole-tree
-aggregate.
+aggregate. The one fact that outlives a session's close and still matters
+is cleanup not yet proved; it is read from the durable evidence rows
+themselves, with a fixed scan bound (§3.11), not from closed history.
 
 ## 2. Authority
 
@@ -264,27 +266,40 @@ release gives no liveness guarantee for such a wait; it ends at its
 
 **Acceptance** is one linearization point. Under Core's admission lock (the
 one existing receipts and `close` take): authenticate; replay a matching key;
-check that no other operation is open on the tree; set the dispatch fence on
-every target session (below); commit the intent row, which captures the
-targets (§7.1), the absolute operation deadline and, for close, admission
-`closing` on N (a root: state `closing`) and on every target session, in one
-transaction. A failed commit lifts the fences. Receipts serialize with
-acceptance through the admission lock, so no spawn or resume lands between
-the target capture and the fence.
+apply the closed-node rule (§3.10); check that no other operation is open on
+the tree; commit the intent row, which captures the targets (§7.1), the
+absolute operation deadline and, for close, admission `closing` on N (a
+root: state `closing`) and on every target session, in one transaction.
+Receipts serialize with acceptance through the admission lock, so no spawn
+or resume lands between the target capture and the intent.
 
-**Dispatch fence (cancel).** A fenced session's dispatcher cannot claim its
-queue head (the claim existing dispatch makes before granting a turn). A
-turn claimed before the fence is handled by the existing per-turn cancel,
-which already resolves claimed-but-not-granted and submitted turns (C1
-§3.5). So no queued target can submit after acceptance. Close needs no extra
-fence: its `closing` marks already stop dispatch, as for a plain close.
+**Submission gate.** What keeps a queued target from running is a check in
+the Store's **submission transaction** (the commit of `submitted_at` and
+`turn.submitted` that must precede any vendor I/O, runtime §6 write order
+step 2), not the dispatcher's in-memory state. That transaction now refuses,
+as known not committed and without a Store failure, a turn whose session
+has admission `closing` (a durable plain close or a tree close's bulk
+mark) or lies in the subtree of an open tree operation's node (the Store
+walks at most three parents to the root). A cancel on session node N
+therefore never gates N's own turns. The Store's single writer
+serializes it with the intent commit: a submission committed first makes
+the turn `running` before acceptance, so it is a running target and gets a
+cancel order; one attempted after cannot commit. A refused turn is still
+durably `queued`; the dispatcher gives it up to its cancellation owner (C1
+§3.5: a queued turn has one), which commits it `cancelled` (`acknowledged`,
+`quiescent`, cause `cancel` or `close`) with its notice. This covers a
+head the dispatcher had already claimed, and a session whose `closing`
+mark exists only in the Store. As an optimization only, acceptance also
+attaches each target session's in-memory order (a close order for close,
+the queued cancel for cancel) so dispatchers stop claiming early.
 
 **Operation key.** `op_key?` (C1 §3 rule, 1–64 printable ASCII), scoped to
 the tree, kept with the operation for the tree's lifetime. Same key,
 byte-identical params (handles hashed) → that operation: joined while open,
 its stored result once done (also a result written by restart recovery);
 same key, other params → `idempotency_conflict`. A request with no key, or
-a new key, asks for a **new** operation.
+a new key, asks for a **new** operation, subject to the closed-node rule
+(§3.10).
 
 **One open operation per tree.** A request while another operation is open
 on the same tree:
@@ -305,20 +320,33 @@ target gets the remaining time, never a fresh allowance, also after restart.
 A target reached after the deadline gets the existing behaviour of an
 expired close or cancel deadline.
 
-**Owner.** Each open operation has one supervised Core task (runtime §2),
-started at acceptance or at restart replay, independent of the requesting
-connection; a disconnect releases only that waiter. A step whose write is
-known not committed is retried once; if it fails again, the task stops, the
-operation stays open (its fences and `closing` marks stay) and root
-`status` shows `operation.error: "store"`. The next daemon start replays it.
-An uncertain write latches, as today. Shutdown (§8.5): idle exit and
-`--drain` wait for open operations; `--force` ends the task within the final
-shutdown bound and leaves the row for replay.
+**Owner and failure.** Each open operation has one supervised Core task
+(runtime §2), started at acceptance or at restart replay, independent of the
+requesting connection; a disconnect releases only that waiter.
 
-The reply includes `operation` (its id). Both operations take `wait?`
-(default false): without it the reply comes once the intent and the
-immediate steps (dropped queued turns, sent cancel orders or closing
-marks) are done; with it, when the operation ends.
+- **Turn writes** made for the operation (queued cancels, terminals,
+  session closes) are ordinary turn and session lifecycle writes and keep
+  runtime §7's handling unchanged (F12: scoped failure, `failed(store)`,
+  latch).
+- **Operation metadata writes** (completing the intent: result, `done`, a
+  root's `closed` state) known not committed are retried once. If the retry
+  also fails, the task stops and the operation is **errored** in memory:
+  every current waiter, and every later join of it in this daemon, gets
+  `store_error` with `data: {operation, operation_state: "open"}`; root
+  `status` shows `operation.error: "store"`. The intent row, its fences and
+  its `closing` marks stay, and the next daemon start replays it (§8.2).
+  There is no recovery loop in the running daemon.
+- An uncertain write latches, as today.
+- Shutdown (§8.5): idle exit and `--drain` wait for open operations;
+  `--force` ends the task within the final shutdown bound and leaves the row
+  for replay.
+
+Both replies include `operation` (its id). **Close blocks**, as C1 `close`
+does today: it replies when the operation ends. **Cancel** takes `wait?`
+(default false): without it the reply comes once the intent is committed,
+queued targets are cancelled and cancel orders are sent (`state:
+"running"`, `cleanup: "pending"` while running targets remain); with it,
+when the operation ends.
 
 ### 3.9 Subtree `cancel`
 
@@ -326,11 +354,11 @@ CLI: `via cancel ID --tree [--force-after MS] [--wait] [--op-key K]`
 
 Params: `session` or `root`, `handle`, `tree: true`, `force_after_ms?`,
 `wait?`, `op_key?`; `turn` with `tree` is `invalid_params`. Sessions stay
-open for later rounds. Steps after acceptance: drop every queued target as
-a C1 queued cancel (`cancelled`, `acknowledged`, `quiescent`), each with its
-notice; send each running target the existing cancel order with the
-operation's `force_at`; when every target is terminal, commit the result
-and `done`, which lifts the fences.
+open for later rounds. Steps after acceptance: cancel every queued target
+through its cancellation owner (`cancelled`, `acknowledged`, `quiescent`),
+each with its notice; send each running target the existing cancel order
+with the operation's `force_at`; when every target is terminal, commit the
+result and `done`, which lifts the coverage.
 
 ```json
 {"operation":41,"node":"s_b4…","state":"done",
@@ -338,7 +366,7 @@ and `done`, which lifts the fences.
  "outcomes":{"cancelled":6,"completed":1,"failed":0,"unknown":0},
  "turns":[{"turn":"s_c1…/3","state":"cancelled","cancel":{"outcome":"acknowledged","cleanup":"quiescent","…":"…"}}],
  "total":2,"cleanup":"quiescent",
- "prior_uncertain":{"sessions":["s_c9…"],"total":1}}
+ "prior_uncertain":{"sessions":["s_c9…"],"total":1,"incomplete":false}}
 ```
 
 - `outcomes` counts the targets by final state; a target that ended on its
@@ -347,10 +375,11 @@ and `done`, which lifts the fences.
 - `cleanup` covers **this operation's running targets**: `pending` until
   each settled, then `quiescent` only if each settled `quiescent`;
   `quiescent` when there were none, since this operation stopped nothing.
-- `prior_uncertain` reports, separately, the subtree's open sessions whose
-  durable cleanup predicate (the one `close` and `status` use, C1 §3.6) is
-  `uncertain` for work outside this operation, such as an earlier `unknown`
-  turn with an unproven process group. At most 64 ids and an exact `total`.
+- `prior_uncertain` reports, separately, the subtree's **outstanding
+  cleanup evidence** (§3.11), open and closed sessions alike: work outside
+  this operation that has not been proved stopped, such as an earlier
+  `unknown` turn with an unproven process group, or a closed child that
+  closed `uncertain`.
 - `state` is `running` until `done`. Errors as `cancel`, plus
   `root_not_found` and the rules of §3.8.
 
@@ -360,26 +389,39 @@ CLI: `via close ID --tree [--mode graceful|force] [--deadline-ms N] [--op-key K]
 `via close r_…` (a root close is always a tree close).
 
 Params: `session` or `root`, `handle`, `tree?`, `mode?`, `deadline_ms?`,
-`wait?`, `op_key?`. After acceptance (which already set `closing` on N and
-every target, §3.8): close the target sessions deepest first, each through
-the existing close path with the operation's mode and remaining deadline,
-the `closing` mark being that close's own admission step, not a close in
-progress to wait for; then close N (a session through its close path, a root
-by setting `closed`); commit the result and `done`. Deepest first means an
-owner closes only after its children did, so its mailbox is final when it
-closes.
+`op_key?`. Blocks until the operation ends (§3.8). After acceptance (which
+already set `closing` on N and every target): close the target sessions
+deepest first, each through the existing close path with the operation's
+mode and remaining deadline, the `closing` mark being that close's own
+admission step, not a close in progress to wait for; then close N (a session
+through its close path; a root by setting `closed`, its `close_result` and
+the operation's result and `done` in **one transaction**). Deepest first
+means an owner closes only after its children did, so its mailbox is final
+when it closes.
+
+**Closed-node rule.** A node never goes from `closed` back to `closing`.
+After authentication and key lookup:
+
+- a **closed root** returns its stored `close_result`, unchanged; no new
+  operation starts;
+- a **closed session** node (only possible after a forced daemon stop left
+  it closed with open descendants, §8.6) stays `closed`; the operation
+  targets its open descendants only and does not close the node again. With
+  no open descendants, the reply is the session's stored close result, as a
+  repeated C1 `close` returns.
 
 ```json
 {"operation":42,"node":"r_9c2kq7m1zt4a","state":"closed","closed_sessions":5,
  "cancelled_turns":2,"cleanup":"uncertain","uncertain_sessions":["s_a…"],"uncertain_total":1,
- "mailbox":{"head":9,"acked_through":6,"pending":3}}
+ "uncertain_incomplete":false,"mailbox":{"head":9,"acked_through":6,"pending":3}}
 ```
 
-`cleanup` is `quiescent` only if every closed session's close cleanup was
-(those derive from durable evidence, C1 §3.6); `uncertain_sessions` lists at
-most 64. Each session's own close result, with its `leftovers`, stays in
-that session's `status` and close replay. `mailbox` is N's. Errors as
-`close`, plus `root_not_found` and §3.8.
+`cleanup` is computed once every target is closed, from the subtree's
+outstanding cleanup evidence (§3.11), which includes descendants closed
+before this operation: `quiescent` only if there is none.
+`uncertain_sessions` lists at most 64 of them. Each session's own close
+result, with its `leftovers`, stays in that session's `status` and close
+replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 ### 3.11 `status` and `list`
 
@@ -391,6 +433,18 @@ that session's `status` and close replay. `mailbox` is N's. Errors as
   queued_turns, running_turns}, operation: null | {id, kind, node, state,
   error}, mailbox: {head, acked_through}}`. Every count reads open sessions
   only (§1).
+- **Outstanding cleanup evidence** of a node's subtree: its sessions, open
+  or closed, that still have durable evidence of work not proved stopped:
+  a turn anchor without an absence proof, or a remaining turn → server link
+  (runtime §6 `anchors`, `server_turns`; the facts C1 §3.6's close and
+  status cleanup predicate already reads). A closed session is not proof of
+  absence, so closed descendants count. The read is driven from those rows
+  (the `anchors_unproven` index and the server links), joined to their
+  sessions, never from the tree's session history: it examines at most
+  4,096 evidence rows and returns at most 64 session ids, an exact `total`,
+  and `incomplete: true` if the scan bound was reached first. These rows
+  shrink as absence proofs arrive (runtime §5.2), so the set is current, not
+  historical. Tree cancel and close report it (§3.9, §3.10).
 - `list` adds `parent?` (direct children) and `root?` (the whole tree, closed
   sessions included); at most one. Summaries add `parent` and `depth`.
   Paging is unchanged (C1 §3.10: each page examines at most 1000 sessions).
@@ -572,15 +626,32 @@ time opens a new root and spawns **replacement sessions** there.
 
 - **Receipts** (`spawn` under the tree, `resume` of a tree session) at or
   after `deadline_at`: `tree_deadline_passed`.
-- **Queued turns** expire at `deadline_at` independently of dispatch. One
-  supervised Core timer per tree with a deadline, armed at `root/open` and
-  at daemon start, fails every queued turn of the tree's open sessions that
-  has no submission, `failed(deadline_tree)` with `cancel: null` and a
-  notice, whether or not it is waiting for a harness-process or lane
-  permit. A head already claimed by its dispatcher is resolved by the same
-  single cancellation owner as a queued cancel (C1 §3.5). The grant step
-  also refuses to submit at or after `deadline_at`. This adds the C1
-  transition `queued → failed (deadline_tree)`, with no vendor I/O.
+- **Queued turns** expire at `deadline_at` independently of dispatch: each
+  queued turn of the tree that has no submission ends `failed(deadline_tree)`
+  with `cancel: null` and a notice, whether or not it is waiting for a
+  harness-process or lane permit. A head already claimed by its dispatcher
+  is resolved by its single cancellation owner, as a queued cancel is (C1
+  §3.5). The submission transaction also refuses a tree turn at or after
+  `deadline_at` (the gate of §3.8). This adds the C1 transition `queued →
+  failed (deadline_tree)`, with no vendor I/O.
+- **Timers only for unfinished work.** One supervised Core timer per tree
+  that has a deadline **and** a queued or running turn: armed by the receipt
+  (or, at start, the recovery pass) that gives the tree such a turn,
+  disarmed when the tree settles or its root closes. An empty or settled
+  tree needs no timer: its next receipt is checked against `deadline_at`
+  when it arrives. The number of live timers is therefore bounded by the
+  trees with nonterminal turns, which the existing queue and unresolved-turn
+  bounds already cap (runtime §8), not by the number of roots.
+- **Stop intents win over expiry.** A queued turn that already has a durable
+  stop when its deadline comes (a covering open tree cancel or close, or its
+  session's admission `closing` from a plain close) is not expired: its
+  cancellation owner settles it `cancelled` with that stop's cause. Expiry
+  takes only queued turns with no such stop. The Store's single writer
+  orders the two: the expiry batch skips turns in sessions that are
+  `closing` or in an open operation's subtree, and an operation accepted
+  after the expiry commit finds those turns already terminal (not targets).
+  At restart, open operations are replayed before expiry (§8.2), so the same
+  rule holds.
 - **A running turn** runs under `min(its own wall deadline, deadline_at)`.
   When the tree's is the earlier, it ends as a Core deadline does (C1 §7.6
   "Core deadline" row) with class `deadline_tree` instead of
@@ -662,6 +733,15 @@ expressible as `ALTER TABLE` column constraints):
 - A session's `mail_acked` ≤ its `mail_head`, checked by the ack batch.
 - A receipt batch under a tree carries each ancestor session's expected
   latest turn number (§8.1).
+- The submission batch (runtime §6 write order step 2), for every session,
+  refuses as known not committed a turn whose session has admission
+  `closing`; for a tree session, also one in the subtree of an open
+  operation's node, or at or after its root's `deadline_at` (§3.8, §6.3).
+- The deadline-expiry batch skips turns whose session is `closing` or in the
+  subtree of an open operation's node (§6.3).
+- A root's `closed` state, its `close_result` and its close operation's
+  result and `done` commit in one transaction; `closed` never changes back
+  (§3.10).
 
 ### 7.2 Migration
 
@@ -686,7 +766,7 @@ restart either replay it or prove it moot.
 
 | State | Commit point | After a crash |
 |---|---|---|
-| Root | `root/open` transaction (row, hash, key) | exists or not; a keyed retry replays the receipt |
+| Root | `root/open` transaction (row, hash, key); closure with its result and the operation's `done` in one transaction | exists or not; a keyed retry replays the receipt; a closed root returns its stored result |
 | Child edge, caps, bounds | the spawn receipt transaction, checks inside it (§8.1) | exists with its receipt or not at all |
 | Notice | the turn's terminal or revision transaction (§5.1) | exists exactly when the terminal does; recovery's own terminals (`unknown`, cancelled successors, expired queued turns) carry notices |
 | Ack cursor | one monotonic update | its last committed value; retrying the same `through` is idempotent |
@@ -710,38 +790,53 @@ re-reads and re-checks once; a second conflict is `admission_refused`
 1. Existing turn recovery (C1 §7.5): submitted turns become `unknown`,
    queued successors of `unknown` turns are cancelled, each terminal with
    its notice.
-2. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,
-   queued turns without submission fail `deadline_tree`, with notices.
-3. **Open tree operations, before the generic completion of `closing`
-   sessions**, so a tree's sessions are never closed in the wrong order:
-   - *cancel:* every captured queued target still queued is dropped (with
-     its notice); captured running targets are already terminal after step
-     1; the result is computed from the targets' rows and committed with
-     `done` and `recovered: true`;
-   - *close:* the captured target sessions not yet closed are completed
-     deepest first, then the node, through the existing restart close step
-     with the operation's remaining deadline (bounded by the restart
-     allowance); if all closed, the result and `done` commit; otherwise the
+2. **Open tree operations, before deadline expiry and before the generic
+   completion of `closing` sessions**, so accepted stops win over expiry
+   (§6.3) and a tree's sessions are never closed in the wrong order:
+   - *cancel:* every captured queued target still queued is cancelled
+     (cause `cancel`, with its notice); captured running targets are already
+     terminal after step 1; the result is computed from the targets' rows
+     and committed with `done` and `recovered: true`;
+   - *close:* first, every queued turn still surviving in each captured
+     target session **and in the selected session N** is cancelled with
+     cause `close` and its notice. This is required:
+     `crates/via-core/src/engine/close.rs`'s restart close completion
+     (`finish_restart_close`) assumes the queued pass has already
+     cancelled the session's queued turns with cause `close`, and fails
+     startup on a session that still has unfinished turns. Then the
+     targets not yet closed are completed **deepest first**, then N, each
+     through that helper with the operation's remaining deadline (bounded
+     by the restart allowance). If all closed, N's state, a root's
+     `close_result`, the result and `done` commit together; otherwise the
      row stays open and its owner task resumes once admission opens, the
-     `closing` marks still fencing.
-4. The existing completion of sessions left `closing`, **excluding** those
-   that are targets of a still-open tree close. Queued turns dropped in
-   steps 2–3 are not handed to dispatch.
-5. Admission opens; deadline timers are armed.
+     `closing` marks still in place.
+3. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,
+   queued turns without submission and without a durable stop (§6.3) fail
+   `deadline_tree`, with notices.
+4. The existing queued pass and completion of sessions left `closing`,
+   **excluding** every session that is a target **or the selected node** of
+   a tree close (open, or completed in step 2). Queued turns cancelled or
+   expired in steps 2–3 are not handed to dispatch.
+5. Admission opens; deadline timers are armed for trees that still have
+   unfinished work (§6.3).
 
 ### 8.3 Interaction with `unknown`
 
 Recovered `unknown` turns get notices in the recovery transaction. Tree
 `wait` treats them as settled; a tree cancel or close treats them as
-already terminal (not targets), and a cancel reports their sessions'
-unproven cleanup under `prior_uncertain`. A late revision appends a notice
+already terminal (not targets), and their sessions' unproven cleanup is
+reported as outstanding cleanup evidence (§3.11), whether those sessions
+are open or closed. A late revision appends a notice
 (§5.4) and never unsettles a subtree.
 
 ### 8.4 Failure during an operation
 
-As §3.8 "Owner": one retry of a write known not committed, then the
-operation stays open with `error: "store"` and its fences; an uncertain
-write latches and the latch's force stop applies; restart replays.
+As §3.8 "Owner and failure": turn and session lifecycle writes keep runtime
+§7's handling. Only the operation's own metadata writes get one retry; a
+second known failure errors the operation in this daemon (waiters and later
+joins get `store_error`), keeps its intent, fences and `closing` marks, and
+leaves it to the next start's replay. An uncertain write latches and the
+latch's force stop applies.
 
 ### 8.5 Shutdown and idle
 
@@ -749,8 +844,10 @@ The idle predicate and `daemon/stop --drain` count an open tree operation as
 unfinished work, like a running turn or a session close: idle exit waits for
 it, drain runs it to the end. `--force` ends the owner task within the
 final 10 s shutdown bound (runtime §6.2) without completing the row; the
-next start replays it (§8.2). Aggregate-deadline timers keep nothing alive:
-a passed deadline is applied at the next start.
+next start replays it (§8.2). Aggregate-deadline timers exist only while
+their tree has unfinished work, which already keeps the daemon from idling;
+a deadline that passes while the daemon is down is applied at the next
+start.
 
 ### 8.6 Forced daemon stop
 
@@ -850,8 +947,10 @@ whether VIA may write a prompt in a session. No mechanism is designed here.
 - No liveness guarantee for waiting inside a parent's own turn (§6.1).
 - Write-root containment is a receipt-time path check (§4).
 - Children compete with everyone for harness-process slots (§6.1).
-- An operation whose writes keep failing stays open and fenced until the
-  next daemon start (§3.8).
+- An operation whose metadata writes keep failing stays open and fenced
+  until the next daemon start; its waiters get `store_error` (§3.8).
+- The outstanding-cleanup read examines at most 4,096 evidence rows
+  daemon-wide and says `incomplete` when it stops early (§3.11).
 - No retention: notices, roots and closed sessions stay until the general
   retention work (`via-jm4.18`) covers them; history reads are paged (§1).
 

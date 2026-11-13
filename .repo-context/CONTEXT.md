@@ -211,3 +211,6 @@ _Avoid_: budget (vendor and cost budgets)
 
 **Tree operation**:
 A subtree cancel or close, recorded as a durable intent before it acts. A tree has at most one open at a time.
+
+**Outstanding cleanup**:
+Durable evidence that work in a tree has not been proved stopped, such as a process group without a proof of absence. Closing a session does not clear it; only proof of absence does.

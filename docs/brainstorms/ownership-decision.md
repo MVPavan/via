@@ -54,8 +54,9 @@ them and the caller's policy?
      checked against the current bound of every ancestor session and the
      root's ceiling, refused by name and never clamped; turns already
      accepted keep the bound frozen at their receipt;
-   - tree operations: settled wait, subtree cancel and subtree close, each a
-     durable, keyed intent recorded before it acts.
+   - tree operations: subtree cancel and subtree close, each a durable,
+     keyed intent recorded before it acts; plus a settled wait, which is a
+     read and records nothing.
 2. **Policy stays with the caller.** VIA never chooses a harness, model,
    prompt, instruction text, role, effort, step limit, output schema or turn
    deadline for a child; never decides to delegate, retry, review or merge;

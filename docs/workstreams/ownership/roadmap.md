@@ -30,6 +30,10 @@ O1 Store v11 ──▶ O2 roots, children, notices, mailbox ──┬─▶ O3 s
 - O3 and O5 can run in parallel after O2, but both change Store terminal or
   receipt batches; the second to merge rebases on the first.
 - O4 needs O3, since operations on session nodes need session parents.
+- The submission gate (§3.8) lands with O4 (admission `closing` and open
+  operations) and gains its deadline condition in O5. Tests of stop intents
+  racing deadline expiry (§6.3) need both, so they belong to whichever of O4
+  and O5 merges second.
 
 ## O1. Store schema v11
 
@@ -50,7 +54,8 @@ Tests:
 - constraints: duplicate (child, turn, revision) refused; ack above head
   refused; a terminal batch for a tree session without a notice, or for a
   non-tree session with one, refused; a second open operation on one tree
-  refused (`tree_ops_open`).
+  refused (`tree_ops_open`); a root's closure, `close_result` and operation
+  `done` commit together, and `closed` never changes back.
 
 ## O2. Roots, children, notices and mailbox
 
@@ -129,13 +134,19 @@ Tests:
 
 ## O4. Tree operations
 
-Scope (§3.7–§3.10, §8.2–§8.6): settled predicate and tree `wait`; tree
+Scope (§3.7–§3.11, §8.2–§8.6): settled predicate and tree `wait`; tree
 cancel and tree close with coverage, targets, acceptance under the admission
-lock, the dispatch fence, operation keys and replay, one open operation per
-tree with join and monotonic escalation, the absolute operation deadline,
-the supervised owner task, results and `prior_uncertain`; root close;
-restart replay before generic `closing` completion; idle, drain and force
-integration.
+lock; the submission gate in the Store's submission transaction (admission
+`closing` and open operations) with refused turns settled by their
+cancellation owner, the claim-time order as an optimization only; operation
+keys and replay, one open operation per tree with join and monotonic
+escalation, the absolute operation deadline; the supervised owner with the
+metadata-only retry and `store_error` to waiters and joins of an errored
+operation; blocking close, the closed-node rule, root closure in one
+transaction; outstanding cleanup evidence and its use in results; restart
+replay (queued cancellation before the restart close helper, deepest-first
+close, before deadline expiry and before generic `closing` completion);
+idle, drain and force integration.
 
 Tests:
 - tree `wait` returns exactly when the last descendant turn is terminal and
@@ -144,8 +155,15 @@ Tests:
   both refused while a cancel or close is open; resume and steer of a
   target refused; spawn under a node closed by a tree close refused from
   acceptance on;
-- dispatch race: a dispatcher paused just before submission (the existing
-  pre-grant seam) when a tree cancel is accepted never submits that turn;
+- submission gate, cancel: a dispatcher that has **already claimed** a target
+  head and is paused before its submission commit (the existing pre-grant
+  seam) when a tree cancel is accepted never submits that turn; its
+  cancellation owner commits it `cancelled` with a notice;
+- submission gate, close: a target session whose `closing` mark exists only
+  in the Store (the bulk mark, no in-memory close order) refuses its
+  queued head's submission; the turn ends `cancelled`, cause `close`;
+- a submission committed just before acceptance makes its turn a running
+  target that gets a cancel order;
 - snapshot: a target completing naturally after acceptance counts under
   `completed`; restart after partial cancellation rebuilds the same result
   from the captured targets, `recovered: true`;
@@ -162,26 +180,46 @@ Tests:
   expired-close behaviour; a restart keeps the stored absolute deadline;
 - restart: a failpoint half-way through a tree close leaves, after restart,
   every target closed deepest first before the generic `closing` pass, and
-  the root `closed`; queued turns dropped there are not dispatched;
+  the root `closed`; queued turns cancelled there are not dispatched;
+- restart with only queued work: a tree-close intent whose captured session,
+  and whose selected session node, each hold only queued turns completes at
+  startup (queued turns cancelled with cause `close` and notices before the
+  restart close helper runs), with no startup failure and no premature
+  generic close of the selected session;
 - failure and shutdown: requester disconnect, the operation still
-  completes; a write known not committed twice leaves the operation open
-  with `error: "store"`; `--drain` waits for it; `--force` leaves it for
-  replay; idle exit waits for it;
+  completes; an operation metadata write known not committed twice errors
+  the operation: the waiting request and a later join both get
+  `store_error`, the intent and fences stay, and the next start replays it;
+  a failed turn write inside an operation follows runtime §7 unchanged
+  (`failed(store)` or the latch); `--drain` waits for it; `--force` leaves
+  it for replay; idle exit waits for it;
+- close blocks until the operation ends; cancel without `wait` replies
+  once its orders are sent, with `wait` when it ends;
+- closed node: repeating an unkeyed close of a closed root returns its
+  stored result unchanged and starts no operation (the root never returns
+  to `closing`); a tree close on a session force-closed with open
+  descendants closes them and leaves the node `closed`;
 - cleanup: a tree cancel over an `unknown` descendant with an unproven
   process group reports `cleanup: quiescent` (nothing it stopped) and that
   session under `prior_uncertain`;
+- closed uncertain child: a child closed with `cleanup: uncertain` (its
+  anchor unproven), then a root cancel lists it under `prior_uncertain`
+  and a root close reports `cleanup: uncertain` naming it; the evidence
+  scan sets `incomplete` when it reaches its bound;
 - `daemon/stop --force` closes a parent with work while its idle children
   stay open, their notices still append to its mailbox, and its close
   result reports `open_children`.
 
 ## O5. Aggregate deadline
 
-Scope (§6.3, §8.2 step 2): `deadline_ms` accepted on `root/open`;
-`effective.tree_deadline_at`; receipt refusal; the per-tree timer that
-expires queued turns independently of permits; the grant-time check; the
-Store's terminal path for the new `queued → failed(deadline_tree)`
-transition (today only `queued → cancelled` is allowed), with its notice;
-the running-turn clamp and failure class; the start-time sweep.
+Scope (§6.3, §8.2 step 3): `deadline_ms` accepted on `root/open`;
+`effective.tree_deadline_at`; receipt refusal; per-tree timers armed only
+while the tree has unfinished work, expiring queued turns independently of
+permits; the deadline condition of the submission gate; the rule that a
+durable stop intent wins over expiry; the Store's terminal path for the new
+`queued → failed(deadline_tree)` transition (today only `queued →
+cancelled` is allowed), with its notice; the running-turn clamp and
+failure class; the start-time expiry after tree-operation replay.
 
 Tests (fake vendor, short deadlines):
 - a running child ends `failed(deadline_tree)` with `cancel` filled when the
@@ -193,7 +231,18 @@ Tests (fake vendor, short deadlines):
   submitted;
 - spawn and resume after the deadline are refused; a keyed retry of an
   earlier spawn still replays its receipt;
-- a restart after the deadline fails queued turns before admission.
+- a restart after the deadline fails queued turns before admission;
+- timers: 1,000 roots with deadlines that are empty or closed leave the
+  live timer count at 0; a tree that gains a queued turn arms one timer, and
+  it is disarmed when the tree settles;
+- stop wins over expiry, live: a plain `close` committed before the
+  deadline leaves its queued turns `cancelled` (cause `close`), not
+  `deadline_tree`; and (with O4) a tree cancel accepted before the deadline
+  likewise, while one accepted after the expiry commit finds those turns
+  terminal and not targets;
+- stop wins over expiry, restart (with O4): a crash after a tree cancel's
+  acceptance, restarted after the deadline, ends its queued targets
+  `cancelled` (cause `cancel`), not `deadline_tree`.
 
 ## O6. Coordinator skill and live end-to-end
 
