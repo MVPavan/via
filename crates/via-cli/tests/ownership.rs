@@ -1993,11 +1993,15 @@ fn fake_daemon(
 
 /// Bead via-haz #3 (ownership §3.5, C1 §3.16): `via mailbox --follow`
 /// long-polls from each page's `next_after` and writes only the pages that
-/// have notices. Against a scripted daemon: two pages of one notice each
-/// (`--limit 1`), a poll that ends empty at its bound, a first read the
-/// bound cut (`next_after` null), after which the next poll reads from the
-/// default (no `after`), a delivery, and Ctrl-C while a poll is pending,
-/// which exits 130 with every written page whole.
+/// have notices. Against a scripted daemon that answers as Core does: the
+/// first poll, sent without `after`, is cut at its bound before its Store
+/// read (`next_after` null, which Core returns only for an omitted
+/// `after`), so the next poll reads from the default again; then two pages
+/// of one notice each (`--limit 1`), a poll that ends empty at its bound,
+/// a delivery, and Ctrl-C while a poll is pending, which exits 130 with
+/// every written page whole. An explicit `"after": null` reads the default
+/// as an omitted `after` does (`MailboxParams`), so the two are compared
+/// as equal.
 #[test]
 fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c() -> TestResult {
     // No daemon runs, so there is no scenario evidence to collect: the
@@ -2021,14 +2025,15 @@ fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c()
                "acked_through":acked,"more":more})
     };
     let pages = [
+        // The first read, from the default, was still pending at the
+        // bound: no cursor.
+        page(vec![], Value::Null, Value::Null, Value::Null, true),
+        // From the default (`acked_through` 1).
         page(vec![notice(2)], json!(2), json!(3), json!(1), true),
         page(vec![notice(3)], json!(3), json!(3), json!(1), false),
         // The bound passed with nothing new.
         page(vec![], json!(3), json!(3), json!(1), false),
-        // The first read was still pending at the bound: no cursor.
-        page(vec![], Value::Null, Value::Null, Value::Null, true),
-        // From the default (`acked_through`, moved to 3 meanwhile).
-        page(vec![notice(4)], json!(4), json!(4), json!(3), false),
+        page(vec![notice(4)], json!(4), json!(4), json!(1), false),
     ];
     let run = || -> Result<(), ScenarioError> {
         let mut replies: Vec<Reply> = pages.iter().cloned().map(Some).collect();
@@ -2059,21 +2064,7 @@ fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c()
                     .map_err(|_| failure(format!("the follow sent only {sent:?}")))?,
             );
         }
-        let pid = rustix::process::Pid::from_raw(i32::try_from(follow.0.id()).map_err(infra)?)
-            .ok_or_else(|| infra("the follow CLI has no pid"))?;
-        rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(infra)?;
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            if let Some(status) = follow.0.try_wait().map_err(infra)? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                return Err(ScenarioError::Timeout(
-                    "follow kept running after Ctrl-C".to_owned(),
-                ));
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+        let status = interrupt(&mut follow)?;
         let base = json!({"parent":root,"limit":1,"wait_ms":300});
         let after = |seq: u64| {
             let mut params = base.clone();
@@ -2082,12 +2073,23 @@ fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c()
         };
         let expected = vec![
             base.clone(),
+            base.clone(),
             after(2),
             after(3),
             after(3),
-            base.clone(),
             after(4),
         ];
+        let sent: Vec<Value> = sent
+            .into_iter()
+            .map(|mut params| {
+                if params["after"].is_null()
+                    && let Some(members) = params.as_object_mut()
+                {
+                    members.remove("after");
+                }
+                params
+            })
+            .collect();
         check(sent == expected, || {
             format!("the follow sent {sent:#?}, expected {expected:#?}")
         })?;
@@ -2097,13 +2099,32 @@ fn o6_mailbox_follow_pages_waits_restarts_from_the_default_and_exits_on_ctrl_c()
             .map(serde_json::from_str)
             .collect::<Result<_, _>>()
             .map_err(infra)?;
-        let with_notices = vec![pages[0].clone(), pages[1].clone(), pages[4].clone()];
+        let with_notices = vec![pages[1].clone(), pages[2].clone(), pages[4].clone()];
         check(
             status.code() == Some(130) && written == with_notices,
             || format!("follow ended {status} after writing {written:#?}"),
         )
     };
     run().map_err(|error| error.to_string().into())
+}
+
+/// Sends Ctrl-C (SIGINT) to `child` and waits up to 10 s for its exit.
+fn interrupt(child: &mut Reaped) -> Result<std::process::ExitStatus, ScenarioError> {
+    let pid = rustix::process::Pid::from_raw(i32::try_from(child.0.id()).map_err(infra)?)
+        .ok_or_else(|| infra("the CLI has no pid"))?;
+    rustix::process::kill_process(pid, rustix::process::Signal::INT).map_err(infra)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.0.try_wait().map_err(infra)? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            return Err(ScenarioError::Timeout(
+                "the CLI kept running after Ctrl-C".to_owned(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Kills and reaps a CLI child left running by a failed scenario.
