@@ -14,12 +14,20 @@ Runtime-contracts §11 exclusion check, three parts:
 3. Supporting evidence only: the binary holds none of the controller's unique
    marker strings. A string scan alone is not proof.
 
+First, a completeness check: every failpoint name the crates' non-test
+sources pass to the controller (`hit`, `hit_async`, `hit_async_targeted*`,
+`target_matches`, `value`, `seam`, `before_commit!`, and the Store's
+`store.{read,commit}.corrupt.*` names) must be in `POINTS`, so a new point
+cannot be left unarmed. It is a source scan of those call forms, so a name
+reached any other way still needs listing by hand.
+
 Part 2 drives the test-only fake agent, so `target/debug/via-fake-agent` must
 exist (`cargo build -p via-fake-agent`); VIA_FAKE_AGENT_BINARY overrides it.
 """
 
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -203,6 +211,67 @@ POINTS = [
     "adapter.pi.instructions.written",
     # picrit #5: the Pi evidence records' write, blocked.
     "adapter.pi.records.write",
+    # via-dz3.1 (ownership §7): the v10 → v11 migration, the ownership
+    # batches' commits and corruption on the ownership reads.
+    "store.commit.mail_ack",
+    "store.commit.root_closed",
+    "store.commit.tree_op",
+    "store.commit.tree_op_done",
+    "store.migrate.v11",
+    "store.read.corrupt.authenticate_node",
+    "store.read.corrupt.cleanup_evidence",
+    "store.read.corrupt.mail",
+    "store.read.corrupt.open_tree_ops",
+    "store.read.corrupt.root",
+    "store.read.corrupt.root_key",
+    "store.read.corrupt.session_tree",
+    "store.read.corrupt.tree_op",
+    # via-dz3.1 r2: points added before this list was checked for
+    # completeness (scan_points below), listed so they are armed too.
+    "adapter.codex.admitted",
+    "adapter.codex.consumer_take",
+    "adapter.codex.contradicted",
+    "adapter.codex.cut",
+    "adapter.codex.early_handoff",
+    "adapter.codex.idle_check",
+    "adapter.codex.idle_item",
+    "adapter.codex.report",
+    "adapter.codex.seal",
+    "adapter.connection.barrier_wait",
+    "adapter.fake.idle_barrier_wait",
+    "adapter.fake.idle_decided",
+    "adapter.fake.retirement_cleaned",
+    "adapter.fake.retirement_delivered",
+    "adapter.fake.retirement_item",
+    "adapter.fake.stamped",
+    "adapter.observation.admitted",
+    "adapter.observation.blocked",
+    "adapter.observation.stalled",
+    "codex.connection.decline",
+    "codex.connection.fail_sequence",
+    "codex.connection.message",
+    "codex.feeder.queued",
+    "core.lane.admission_close",
+    "core.lane.admission_closed",
+    "core.lane.claim_wait",
+    "core.lane.close_draining",
+    "core.lane.close_requested",
+    "core.lane.dispose",
+    "core.lane.drain_wait",
+    "core.lane.retire",
+    "core.revision.commit",
+    "routes.claude.decline",
+    "routes.fake.retiring",
+    "routes.finalize.entered",
+    "store.commit.revision",
+    "store.commit.session_event",
+    "store.journal.server_turn",
+    "store.read.corrupt.revisable",
+    "store.read.corrupt.server_links",
+    "store.read.corrupt.session_anchors",
+    "structured_output.write.fail",
+    "wire.messages.received",
+    "wire.queue.claim",
 ]
 ACTIVATION = ["VIA_FAILPOINT_DIR", "VIA_FAILPOINT_TOKEN"]
 # Test-build overrides (design §6.2, §6.4) that release must neither parse nor forward.
@@ -234,6 +303,27 @@ FIXTURE = {
         },
     ],
 }
+
+
+# A failpoint name passed to the controller in a crate's source.
+SCAN = re.compile(
+    r'(?:\b(?:failpoint::)?(?:hit|hit_async|hit_async_targeted\w*|target_matches|value|seam)'
+    r'\(\s*"([a-z_]+(?:\.[a-z0-9_]+)+)")'
+    r'|(?:before_commit!\(\s*"([a-z_]+(?:\.[a-z0-9_]+)+)")'
+    r'|"(store\.(?:read|commit)\.corrupt\.[a-z_]+)"'
+)
+
+
+def scan_points(root):
+    """The failpoint names in the crates' non-test sources."""
+    names = set()
+    for path in sorted((root / "crates").glob("*/src/**/*.rs")):
+        relative = path.relative_to(root).as_posix()
+        if relative.endswith(("_tests.rs", "/tests.rs")) or "/tests/" in relative:
+            continue
+        for match in SCAN.finditer(path.read_text(encoding="utf-8")):
+            names.add(next(group for group in match.groups() if group))
+    return names
 
 
 def fail(message):
@@ -382,10 +472,15 @@ def main():
     if len(sys.argv) != 2:
         print(__doc__, file=sys.stderr)
         return 2
+    root = Path(__file__).resolve().parent.parent
+    scanned = scan_points(root)
+    unlisted = sorted(scanned - set(POINTS))
+    if unlisted:
+        return fail(f"failpoints in the sources missing from POINTS: {unlisted}")
+    print(f"point completeness: all {len(scanned)} scanned source points are in POINTS")
     via = Path(sys.argv[1]).resolve()
     if not via.is_file():
         return fail(f"{via} does not exist; build it with --release first")
-    root = Path(__file__).resolve().parent.parent
     fake = Path(os.environ.get("VIA_FAKE_AGENT_BINARY", root / "target/debug/via-fake-agent"))
     if not fake.is_file():
         return fail(f"{fake} does not exist; run `cargo build -p via-fake-agent`")

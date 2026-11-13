@@ -1066,6 +1066,16 @@ fn read_spawn_key(conn: &Connection, key: &str) -> Result<Option<StoredSpawnKey>
     .transpose()
 }
 
+/// A session's state, admission, latest turn number and queued turn count
+/// for a resume receipt. The count names the live states, so it seeks
+/// `turns_live` and never reads terminal history; the latest number is
+/// the primary key's last entry.
+pub(super) const RESUME_HEAD: &str = "SELECT state,admission,
+        (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
+        (SELECT count(*) FROM turns
+            WHERE session_id=?1 AND state IN ('queued','running') AND state='queued')
+     FROM sessions WHERE id=?1";
+
 /// Commits a queued turn at the session's next number with its frozen
 /// effective values, its `turn.queued` event and, when keyed, the `op_key`
 /// result, in one transaction. Checking that the turn is the session's next
@@ -1085,13 +1095,9 @@ fn commit_resume(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     let (state, admission, turns, queued): (String, String, u32, u32) = tx
-        .query_row(
-            "SELECT state,admission,(SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
-                (SELECT count(*) FROM turns WHERE session_id=?1 AND state='queued')
-             FROM sessions WHERE id=?1",
-            [session.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
+        .query_row(RESUME_HEAD, [session.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()
         .map_err(sql_error)?
         .ok_or(StoreError::Constraint("session does not exist"))?;
@@ -1218,6 +1224,21 @@ fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRo
     })
 }
 
+/// A session's snapshot row: state, admission, turns, queued turns,
+/// latest effective, `cwd` and route identity. The queued count seeks
+/// `turns_live`, as [`RESUME_HEAD`]'s does.
+pub(super) fn snapshot_sql() -> String {
+    format!(
+        "SELECT state,admission,
+            (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
+            (SELECT count(*) FROM turns
+                WHERE session_id=?1 AND state IN ('queued','running') AND state='queued'),
+            (SELECT effective FROM turns WHERE session_id=?1 ORDER BY number DESC LIMIT 1),
+            json_extract(params,'$.cwd'),{ROUTE_COLUMNS}
+         FROM sessions WHERE id=?1"
+    )
+}
+
 fn read_snapshot(
     conn: &Connection,
     session: &SessionId,
@@ -1234,28 +1255,17 @@ fn read_snapshot(
         SessionRoute,
     );
     let row: Option<Row> = conn
-        .query_row(
-            &format!(
-                "SELECT state,admission,
-                    (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
-                    (SELECT count(*) FROM turns WHERE session_id=?1 AND state='queued'),
-                    (SELECT effective FROM turns WHERE session_id=?1 ORDER BY number DESC LIMIT 1),
-                    json_extract(params,'$.cwd'),{ROUTE_COLUMNS}
-                 FROM sessions WHERE id=?1"
-            ),
-            [session.as_str()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    route_at(row, 6)?,
-                ))
-            },
-        )
+        .query_row(&snapshot_sql(), [session.as_str()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                route_at(row, 6)?,
+            ))
+        })
         .optional()
         .map_err(sql_error)?;
     row.map(|(state, admission, turns, queued, latest, cwd, route)| {
@@ -1275,6 +1285,15 @@ fn read_snapshot(
     .transpose()
 }
 
+/// One page of durable `queued` turns in `(session, turn)` order after the
+/// turn (?1, ?2): a range of `turns_live`, so neither terminal history nor
+/// the live turns before the cursor are read. With no cursor, ?1 is null
+/// and the range starts before every session id.
+pub(super) const QUEUED_PAGE: &str = "SELECT session_id,number FROM turns
+     WHERE state IN ('queued','running') AND state='queued'
+       AND (session_id,number)>(coalesce(?1,''),?2)
+     ORDER BY session_id,number LIMIT ?3";
+
 /// One page of durable `queued` turns in `(session, turn)` order after `after`.
 fn read_queued_turns(
     conn: &Connection,
@@ -1284,13 +1303,7 @@ fn read_queued_turns(
     let (session, number) = after.map_or((None, 0), |(session, turn)| {
         (Some(session.as_str()), turn.get())
     });
-    let mut query = conn
-        .prepare_cached(
-            "SELECT session_id,number FROM turns WHERE state='queued'
-             AND (?1 IS NULL OR session_id>?1 OR (session_id=?1 AND number>?2))
-             ORDER BY session_id,number LIMIT ?3",
-        )
-        .map_err(sql_error)?;
+    let mut query = conn.prepare_cached(QUEUED_PAGE).map_err(sql_error)?;
     let rows = query
         .query_map(params![session, number, limit], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
@@ -2215,14 +2228,16 @@ fn commit_failure_resolution(
     commit(tx)
 }
 
+/// The session's queued turn numbers, ascending, through `turns_live`.
+pub(super) const QUEUED_NUMBERS: &str = "SELECT number FROM turns
+     WHERE session_id=?1 AND state IN ('queued','running') AND state='queued' ORDER BY number";
+
 /// The session's queued turn numbers, ascending.
 fn queued_turn_numbers(
     tx: &rusqlite::Transaction<'_>,
     session: &SessionId,
 ) -> Result<Vec<u32>, StoreError> {
-    let mut statement = tx
-        .prepare("SELECT number FROM turns WHERE session_id=?1 AND state='queued' ORDER BY number")
-        .map_err(sql_error)?;
+    let mut statement = tx.prepare_cached(QUEUED_NUMBERS).map_err(sql_error)?;
     statement
         .query_map([session.as_str()], |row| row.get(0))
         .map_err(sql_error)?
@@ -2857,18 +2872,25 @@ fn read_unproven_anchors(conn: &Connection, session: &str) -> Result<Vec<String>
     .map_err(sql_error)
 }
 
+/// The session's first queued turns, through `turns_live`.
+pub(super) const STATUS_QUEUE_TURNS: &str = "SELECT t.number,o.op_key,t.queued_at,t.effective
+     FROM turns t
+     LEFT JOIN operations o ON o.session_id=t.session_id AND o.turn=t.number AND o.verb='resume'
+     WHERE t.session_id=?1 AND t.state IN ('queued','running') AND t.state='queued'
+     ORDER BY t.number LIMIT ?2";
+
 /// The session's first [`STATUS_QUEUE`] queued turns (§11.3 `queue`).
 fn read_status_queue(conn: &Connection, session: &str) -> Result<Vec<QueuedSummary>, StoreError> {
-    conn
-        .prepare_cached(
-            "SELECT t.number,o.op_key,t.queued_at,t.effective FROM turns t
-             LEFT JOIN operations o ON o.session_id=t.session_id AND o.turn=t.number AND o.verb='resume'
-             WHERE t.session_id=?1 AND t.state='queued' ORDER BY t.number LIMIT ?2",
-        )
+    conn.prepare_cached(STATUS_QUEUE_TURNS)
         .and_then(|mut statement| {
             statement
                 .query_map(params![session, STATUS_QUEUE], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
                 })?
                 .collect::<Result<Vec<(u32, Option<String>, Option<String>, String)>, _>>()
         })

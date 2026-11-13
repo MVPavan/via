@@ -1,4 +1,5 @@
-//! Bounded work of the live-tree reads (ownership §6.2, §3.11): each one
+//! Bounded work of the live-tree reads (ownership §6.2, §3.11) and of the
+//! queued-turn reads a tree receipt, snapshot or cancellation runs: each one
 //! seeks the live rows through an index, so closed sessions, terminal turns,
 //! completed operations and a large server-link group add no work. Checked
 //! deterministically on the bundled SQLite: the query plan names its index
@@ -12,8 +13,11 @@ use super::{
     TREE_HAS_OPEN, TREE_OPEN, read_cleanup_evidence,
 };
 use crate::{
-    EVIDENCE_SCAN, EvidenceScope, Node, RootId,
-    runtime::sql::{SCHEMA_V10, SCHEMA_V11},
+    EVIDENCE_SCAN, EvidenceScope, Node, RootId, STATUS_QUEUE,
+    runtime::sql::{
+        QUEUED_NUMBERS, QUEUED_PAGE, RESUME_HEAD, SCHEMA_V10, SCHEMA_V11, STATUS_QUEUE_TURNS,
+        snapshot_sql,
+    },
 };
 
 const ROOT: &str = "r_000000000001";
@@ -131,15 +135,15 @@ fn store(churn: u32, links: u32) -> Connection {
 /// One read: its name, SQL, parameters and the index its plan must use.
 struct Read {
     name: &'static str,
-    sql: &'static str,
+    sql: String,
     params: Vec<Box<dyn ToSql>>,
     index: &'static str,
 }
 
 fn reads() -> Vec<Read> {
-    let read = |name, sql, params: Vec<Box<dyn ToSql>>, index| Read {
+    let read = |name, sql: &str, params: Vec<Box<dyn ToSql>>, index| Read {
         name,
-        sql,
+        sql: sql.to_owned(),
         params,
         index,
     };
@@ -199,6 +203,44 @@ fn reads() -> Vec<Read> {
             vec![Box::new(i64::try_from(EVIDENCE_SCAN).unwrap())],
             "anchors_unproven",
         ),
+        // The queued-only turn reads name the live states too, so they
+        // seek `turns_live` (a plain `state='queued'` does not qualify).
+        read(
+            "resume receipt head",
+            RESUME_HEAD,
+            vec![Box::new(PARENT)],
+            "turns_live",
+        ),
+        read(
+            "snapshot",
+            &snapshot_sql(),
+            vec![Box::new(PARENT)],
+            "turns_live",
+        ),
+        read(
+            "queued page",
+            QUEUED_PAGE,
+            vec![Box::new(None::<&str>), Box::new(0), Box::new(256)],
+            "turns_live",
+        ),
+        read(
+            "queued page after a cursor",
+            QUEUED_PAGE,
+            vec![Box::new(PARENT), Box::new(0), Box::new(256)],
+            "turns_live",
+        ),
+        read(
+            "failure cancellation capture",
+            QUEUED_NUMBERS,
+            vec![Box::new(PARENT)],
+            "turns_live",
+        ),
+        read(
+            "status queue",
+            STATUS_QUEUE_TURNS,
+            vec![Box::new(PARENT), Box::new(STATUS_QUEUE)],
+            "turns_live",
+        ),
     ]
 }
 
@@ -220,7 +262,7 @@ fn plan(conn: &Connection, read: &Read) -> Vec<String> {
 
 /// The rows a read returns and the VM steps it took.
 fn run(conn: &Connection, read: &Read) -> (usize, i32) {
-    let mut statement = conn.prepare(read.sql).unwrap();
+    let mut statement = conn.prepare(&read.sql).unwrap();
     let mut rows = statement.query(params(read).as_slice()).unwrap();
     let mut count = 0;
     while rows.next().unwrap().is_some() {
@@ -277,6 +319,9 @@ fn o1_live_tree_reads_do_the_same_work_after_heavy_closed_history() {
     assert_eq!(rows("subtree of a session"), 1);
     assert_eq!(rows("cancel targets"), 3);
     assert_eq!(rows("recovery page"), 1);
+    assert_eq!(rows("queued page"), 2);
+    assert_eq!(rows("failure cancellation capture"), 2);
+    assert_eq!(rows("status queue"), 2);
 }
 
 /// Ownership §3.11: at most [`EVIDENCE_SCAN`] evidence rows are examined;
