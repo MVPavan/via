@@ -219,8 +219,10 @@ while read -r notice; do
   if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then recorded=no; break; fi
   E=$(jq -r .revision "$RUN/envelope.json")        # the current envelope's revision
   F="$RUN/results/${T/\//-}.r$E.json"              # one record per (turn, revision E)
-  [ -e "$F" ] || mv "$RUN/envelope.json" "$F"
-  echo "$T $R" >> "$RUN/seen"                      # received; ack may cover it
+  if [ ! -e "$F" ] && ! mv "$RUN/envelope.json" "$F"; then
+    recorded=no; break                             # not recorded: no ack
+  fi
+  echo "$T $R" >> "$RUN/seen" || { recorded=no; break; }   # received; ack may cover it
 done < <(jq -c '.notices[]' "$RUN/mail.json")
 if [ "$recorded" = yes ] && [ "$(jq '.notices | length' "$RUN/mail.json")" -gt 0 ]; then
   via mailbox ack "$ROOT" --through "$(jq .next_after "$RUN/mail.json")" \
