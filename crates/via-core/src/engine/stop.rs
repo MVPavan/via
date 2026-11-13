@@ -48,7 +48,8 @@ pub struct EngineShutdown {
     pub uncertain_owners: usize,
     /// Host tasks whose result was not collected by the deadline.
     pub pending_tasks: usize,
-    /// Host tasks that panicked, were cancelled or failed their child wait.
+    /// Host tasks that panicked, were cancelled or failed their child wait,
+    /// and Core's tree deadline timers that panicked.
     pub failed_tasks: usize,
     /// Named Host deadline, Store or recovery failure.
     pub failure: Option<String>,
@@ -591,7 +592,7 @@ impl Engine {
             // N5): pending work, never dropped. A turn it runs is in no
             // step above until its run hands it over.
             pending_tasks: report.pending_tasks + usize::from(!drivers_joined) + undrained,
-            failed_tasks: report.failed_tasks,
+            failed_tasks: report.failed_tasks + self.trees.failed(),
             failure: report.failure,
             uncommitted_turns,
             unresolved_turns,

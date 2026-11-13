@@ -19,12 +19,16 @@ use super::{Engine, Receipted};
 use crate::api::{Event, EventBody, rfc3339};
 
 #[cfg(test)]
+mod deadline;
+#[cfg(test)]
 mod ownership;
 #[cfg(test)]
 #[cfg(feature = "test-failpoints")]
 mod stop_ack;
 #[cfg(test)]
 mod tree_bounds;
+#[cfg(test)]
+mod tree_deadline;
 #[cfg(test)]
 mod tree_ops;
 #[cfg(feature = "test-failpoints")]

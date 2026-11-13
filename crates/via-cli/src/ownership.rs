@@ -53,6 +53,9 @@ pub(crate) struct RootOpenArgs {
     /// Allow network access within the ceiling
     #[arg(long, requires = "ceiling_bound")]
     ceiling_network: bool,
+    /// Aggregate deadline of the whole tree, in milliseconds from now
+    #[arg(long, value_name = "N")]
+    deadline_ms: Option<u64>,
     /// Key that makes a retried open return the original receipt
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
@@ -151,6 +154,9 @@ pub(crate) fn root_open(args: RootOpenArgs) -> anyhow::Result<i32> {
             "extra_write_dirs": args.ceiling_allow_dirs,
             "network": args.ceiling_network,
         });
+    }
+    if let Some(deadline) = args.deadline_ms {
+        params["deadline_ms"] = Value::from(deadline);
     }
     if let Some(key) = args.idempotency_key {
         params["idempotency_key"] = Value::String(key);

@@ -235,6 +235,10 @@ POINTS = [
     "core.tree_op.before_done",
     "daemon.idle.held_by_operation",
     "daemon.drain.held_by_operation",
+    # via-dz3.4 (ownership §6.3): the tree deadline's expiry write and the
+    # timer's sweep read.
+    "store.commit.tree_expiry",
+    "store.read.corrupt.tree_expirable",
     # via-dz3.1 r2: points added before this list was checked for
     # completeness (scan_points below), listed so they are armed too.
     "adapter.codex.admitted",

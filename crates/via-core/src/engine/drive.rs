@@ -86,9 +86,10 @@ pub(super) enum SubmitFailure {
     /// the same write, and no Store write failed (design §7.3). No
     /// queueing when Store itself could not parse the row.
     Corrupt(Option<Queueing>),
-    /// The submission gate refused the turn (ownership §3.8): nothing was
-    /// written and it is not a Store failure; its cancellation owner
-    /// cancels it with the gate's cause.
+    /// The submission gate refused the turn (ownership §3.8, §6.3): nothing
+    /// was written and no Store write failed. A stop's refusal goes to the
+    /// turn's cancellation owner, with the gate's cause; the tree
+    /// deadline's to expiry, by the dispatcher, which holds the claim.
     Gated(via_store::SubmissionGate),
 }
 
@@ -335,7 +336,10 @@ impl Engine {
                     self.dispatcher_cancel(&slot, &session, turn).await
                 }
                 // Another owner holds the head: its pop or rollback wakes us.
-                Front::Turn(_, Claim::Cancelling(Owner::Request) | Claim::Claimed) => Step::Wait,
+                Front::Turn(
+                    _,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry) | Claim::Claimed,
+                ) => Step::Wait,
             };
             match step {
                 Step::Next => {
@@ -1022,7 +1026,9 @@ impl Engine {
         let started = self.started((&session, turn), (queued, &effective), (submitted, clock));
         // Design §2 [r1.11]: both deadlines run from the submission clock.
         let origin = tokio::time::Instant::from_std(clock);
-        let (deadline, deadline_at) = wall_deadline(&effective, origin, submitted);
+        let tree = started.plan.frozen.tree_deadline_ms;
+        let wall = wall_deadline(&effective, origin, submitted);
+        let (deadline, deadline_at, clamped) = self.trees.clamp(wall, tree);
         let (mut record, activity, (route_stop, orders)) =
             start_turn(slot, (&session, turn), deadline.instant(), lane, uncertain);
         let mut control = Control {
@@ -1077,7 +1083,7 @@ impl Engine {
             order.as_ref(),
             deadline.instant(),
         );
-        let mut terminal = disposed.terminal;
+        let mut terminal = super::deadline::clamped(disposed.terminal, clamped);
         if let Some((outcome, cleanup)) = disposed.stop {
             let requested_at = if let Some(order) = &order {
                 order.requested_at.clone()
@@ -1190,7 +1196,7 @@ impl Engine {
     /// `cancel_queued`'s reads: the turn's queueing, then the settled
     /// session head; `None` when one fails. Store's read reply reports a
     /// corrupt one (design §7.1).
-    async fn cancel_reads(
+    pub(super) async fn cancel_reads(
         &self,
         slot: &Slot,
         session: &SessionId,
@@ -1314,7 +1320,8 @@ impl Engine {
             Err(unended) => {
                 let outcome = unended.outcome;
                 let site = match owner {
-                    Owner::Request => FailureSite::RequestCancel,
+                    // Expiry commits through `deadline.rs`, never here.
+                    Owner::Request | Owner::Expiry => FailureSite::RequestCancel,
                     // The retry failed, or the first write was uncertain.
                     Owner::Dispatcher => FailureSite::Resolution,
                 };

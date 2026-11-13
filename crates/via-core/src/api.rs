@@ -974,8 +974,7 @@ pub(crate) struct RootLimitParams {
     pub(crate) max_depth: Option<u32>,
 }
 
-/// Strict ownership §3.2 `root/open` parameters. `deadline_ms` is refused
-/// until the aggregate deadline lands.
+/// Strict ownership §3.2 `root/open` parameters.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootOpenParams {
@@ -986,6 +985,8 @@ pub struct RootOpenParams {
     pub label: Option<String>,
     #[serde(default, deserialize_with = "given")]
     pub(crate) limits: Option<RootLimitParams>,
+    /// The tree's aggregate deadline, ms after the receipt (ownership
+    /// §3.2, §6.3); read raw, so any refused value is the named error.
     #[serde(default, deserialize_with = "raw")]
     pub(crate) deadline_ms: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "raw")]
@@ -995,13 +996,54 @@ pub struct RootOpenParams {
     pub idempotency_key: Option<String>,
 }
 
+/// 9999-12-31T23:59:59.999Z, Unix ms: the last RFC 3339 time with four
+/// digits, so the latest tree deadline.
+const LATEST_MS: i64 = 253_402_300_799_999;
+
+/// `root/open`'s refused `deadline_ms`.
+fn invalid_deadline() -> ApiError {
+    ApiError::naming(
+        ApiError::INVALID_PARAMS,
+        Named::field("deadline_ms"),
+        "deadline_ms must be a positive number of milliseconds before year 10000",
+    )
+}
+
 /// Default and largest `root/open` `max_children` (ownership §3.2, §6.2).
 pub(crate) const MAX_CHILDREN: u32 = 32;
 
 impl RootOpenParams {
-    /// The tree's limits, defaulted; a member out of range, or one whose
-    /// enforcement has not landed (`deadline_ms`), is `invalid_params`
-    /// naming it.
+    /// The tree's deadline duration, ms (ownership §3.2): a positive
+    /// integer; anything else, `null` included, is `invalid_params` naming
+    /// it. Checked before a keyed retry is looked up.
+    pub(crate) fn deadline_duration(&self) -> Result<Option<i64>, ApiError> {
+        let Some(raw) = &self.deadline_ms else {
+            return Ok(None);
+        };
+        serde_json::from_str::<u64>(raw.get())
+            .ok()
+            .and_then(|ms| i64::try_from(ms).ok())
+            .filter(|ms| *ms > 0 && *ms <= LATEST_MS)
+            .map(Some)
+            .ok_or_else(invalid_deadline)
+    }
+
+    /// The tree's absolute deadline, Unix ms, `duration` after `now_ms`,
+    /// taken with the receipt (ownership §3.2): no later than the last
+    /// time C1 can write; otherwise `invalid_params` naming `deadline_ms`.
+    pub(crate) fn deadline_at(duration: Option<i64>, now_ms: i64) -> Result<Option<i64>, ApiError> {
+        duration
+            .map(|duration| {
+                now_ms
+                    .checked_add(duration)
+                    .filter(|at| *at <= LATEST_MS)
+                    .ok_or_else(invalid_deadline)
+            })
+            .transpose()
+    }
+
+    /// The tree's limits, defaulted; a member out of range is
+    /// `invalid_params` naming it.
     pub(crate) fn limits(&self) -> Result<via_store::TreeLimits, ApiError> {
         if self
             .label
@@ -1012,13 +1054,6 @@ impl RootOpenParams {
                 ApiError::INVALID_PARAMS,
                 Named::field("label"),
                 "label is longer than 120 bytes",
-            ));
-        }
-        if self.deadline_ms.is_some() {
-            return Err(ApiError::naming(
-                ApiError::INVALID_PARAMS,
-                Named::field("deadline_ms"),
-                "deadline_ms is not supported yet",
             ));
         }
         let limits = self.limits.as_ref();
@@ -2429,6 +2464,9 @@ pub(crate) struct Bound {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum FailureClass {
     DeadlineWall,
+    /// Ownership §6.3: the tree's aggregate deadline ended the turn, queued
+    /// or running; more time on a resume will not help.
+    DeadlineTree,
     /// C1 §8.2: no meaningful progress within `idle_ms` (design §5).
     DeadlineIdle,
     SubmitFailed,

@@ -23,6 +23,7 @@ mod batch;
 mod bounds;
 mod close;
 mod control;
+mod deadline;
 mod drive;
 mod final_text;
 mod journal;
@@ -186,6 +187,8 @@ pub struct Engine {
     /// unfinished work for idle exit, `--drain` and a plain stop (ownership
     /// §8.5). A watch, so daemon main re-checks.
     tree_owners: watch::Sender<usize>,
+    /// The tree clock and the live tree-deadline timers (ownership §6.3).
+    trees: deadline::Trees,
     /// Test-only in-process Store fault backend; production builds have none.
     #[cfg(test)]
     faults: Faults,
@@ -211,10 +214,22 @@ struct Faults {
     hold_cancel_read: AtomicBool,
     /// This many cancellation reads of the queued turn fail.
     cancel_read_fails: AtomicUsize,
+    /// This many tree settlement reads of a deadline timer fail.
+    settled_unread: AtomicUsize,
+    /// This many deadline timers panic at their next settlement read.
+    timer_panics: AtomicUsize,
+    /// This many deadline timers panic right after they claim a turn.
+    expiry_panics: AtomicUsize,
+    /// The next deadline timer that reads its tree settled waits for
+    /// `release` before it checks for a receipt meanwhile.
+    hold_settled: AtomicBool,
     /// The next closing cancellation waits for `release` before `admission`.
     hold_before_close: AtomicBool,
     /// The next receipt commit waits for `release` first, holding `admission`.
     hold_receipt: AtomicBool,
+    /// The next spawn receipt, once committed, waits for `release` before
+    /// Core publishes its turn, holding `admission`.
+    hold_published: AtomicBool,
     /// The next tree receipt waits for `release` after its governing
     /// bounds were read and checked, before its commit, holding `admission`.
     hold_tree_receipt: AtomicBool,
@@ -440,6 +455,9 @@ impl Engine {
         let signal = Arc::new(latch::Signal::new());
         let observer = Arc::clone(&signal);
         owner.on_read_corruption(move || observer.read_corrupt());
+        // Ownership §6.3: Store decides every tree deadline on Core's clock.
+        let trees = deadline::Trees::new();
+        owner.set_deadline_clock(trees.clock());
         let store = owner.client();
         let adapter = AdapterSet::new(
             adapters,
@@ -493,6 +511,7 @@ impl Engine {
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
             tree_ops: StdMutex::new(HashMap::new()),
             tree_owners: watch::Sender::new(0),
+            trees,
             #[cfg(test)]
             faults: Faults::default(),
         }))

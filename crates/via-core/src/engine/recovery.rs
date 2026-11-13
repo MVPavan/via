@@ -52,6 +52,9 @@ pub struct Handoff {
     /// Failed `failed(store)` without agent I/O because a frozen value in
     /// the queued row is unparseable (design §7.3, O1.D8).
     pub failed: usize,
+    /// Failed `failed(deadline_tree)`: their tree's deadline passed while
+    /// the daemon was down (ownership §8.2 step 3).
+    pub expired: usize,
 }
 /// Startup budget for Host's anchor reconciliation (its native stop is 3 s).
 const HOST_RECOVERY: Duration = Duration::from_secs(5);
@@ -150,7 +153,15 @@ impl Engine {
     /// ([`Engine::finish_restart_close`]). Open tree operations are
     /// replayed before both (ownership §8.2 step 2,
     /// [`Engine::replay_tree_ops`]), and the sessions a tree close targets
-    /// or selects are left out of that completion.
+    /// or selects are left out of that completion, their stop winning over
+    /// expiry.
+    ///
+    /// Ownership §8.2 step 3: a queued turn of a tree whose deadline has
+    /// passed, with no durable stop (its session is not `closing`) and not
+    /// cancelled behind an `unknown` predecessor, is committed
+    /// `failed(deadline_tree)` with its notice and never handed to
+    /// dispatch. Step 5: each tree with a deadline still ahead and a turn
+    /// handed to dispatch gets its timer.
     ///
     /// Design §7.3 (O1.D8): a turn the handoff would enqueue, at its
     /// session's head, whose frozen row is present but unparseable fails
@@ -165,8 +176,10 @@ impl Engine {
     /// restarts too.
     pub async fn hand_off_queued(&self) -> Result<Handoff, String> {
         // Ownership §8.2 step 2: open tree operations first, so a tree's
-        // sessions close deepest first; the generic pass below leaves out
-        // every session a tree close targets or selects.
+        // sessions close deepest first and the queued turns an operation
+        // stops are cancelled with its cause before step 3's expiry; the
+        // generic pass below leaves out every session a tree close targets
+        // or selects.
         let replayed = self.replay_tree_ops().await?;
         let mut handoff = Handoff {
             cancelled: replayed.cancelled,
@@ -175,6 +188,7 @@ impl Engine {
         };
         let mut closing = self.closing_on_disk().await?;
         closing.retain(|session| !replayed.excluded.contains(session));
+        let mut trees = super::deadline::StartTrees::default();
         let mut after = None;
         loop {
             let page = self
@@ -203,8 +217,15 @@ impl Engine {
                         .as_ref()
                         .is_none_or(|cancel| cancel.cleanup != "pending")
                 });
-                let close = closing.contains(&session);
+                // A session a replayed tree close still owns is durably
+                // `closing` too: its stop wins over expiry (§8.2 step 3).
+                let close = closing.contains(&session) || replayed.excluded.contains(&session);
                 let cause = close.then(|| (CancelCause::Close, rfc3339(SystemTime::now())));
+                // Ownership §8.2 step 3, after step 2's replay: expiry.
+                if !cancel && !close && trees.expire(self, &session, turn).await? {
+                    handoff.expired += 1;
+                    continue;
+                }
                 if cancel || close {
                     self.restart_cancel(&session, turn, cause).await?;
                     handoff.cancelled += 1;
@@ -224,6 +245,7 @@ impl Engine {
                 if slot.enqueue(turn) {
                     self.request_start(session.clone());
                 }
+                trees.enqueued(&session);
                 handoff.enqueued += 1;
             }
             if !full {
@@ -236,9 +258,11 @@ impl Engine {
                 handoff.closed += 1;
             }
         }
-        // Ownership §8.2 step 2: the tree operations replay left open get
-        // their owner tasks once admission opens.
+        // Ownership §8.2 step 5: owners resume once admission opens: the
+        // tree operations replay left open get their owner tasks, and each
+        // tree with a deadline ahead and work handed to dispatch its timer.
         self.start_replayed(replayed.owners).await;
+        trees.arm(self);
         Ok(handoff)
     }
 

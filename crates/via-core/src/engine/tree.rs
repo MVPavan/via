@@ -71,12 +71,12 @@ pub(super) struct Parent {
 }
 
 /// A child's receipt members (ownership §3.3): its parent, root and depth,
-/// and its effective tree deadline.
+/// and its effective tree deadline, the root's `deadline_at`.
 pub(super) fn child_receipt(receipt: &mut Value, parent: &Parent) {
     receipt["parent"] = parent.node.as_str().into();
     receipt["root"] = parent.root.root_id.as_str().into();
     receipt["depth"] = (parent.depth + 1).into();
-    receipt["effective"]["tree_deadline_at"] = Value::Null;
+    receipt["effective"]["tree_deadline_at"] = parent.root.deadline_ms.map(at_of).into();
 }
 
 /// A tree session's resume (ownership §3.4, §4): its nearest ancestor (its
@@ -85,6 +85,13 @@ pub(super) struct TreeTurn {
     parent: Node,
     root: RootId,
     child: bounds::Child,
+}
+
+impl TreeTurn {
+    /// The tree's root, for its deadline timer (ownership §6.3).
+    pub(super) fn root(&self) -> &RootId {
+        &self.root
+    }
 }
 
 /// The governing bounds of one receipt read now (ownership §4, §8.1): the
@@ -123,8 +130,12 @@ pub(super) fn unix_ms(at: SystemTime) -> i64 {
 
 /// Unix milliseconds as RFC 3339.
 fn at_of(ms: i64) -> String {
-    let since = std::time::Duration::from_millis(u64::try_from(ms).unwrap_or(0));
-    rfc3339(SystemTime::UNIX_EPOCH + since)
+    super::deadline::deadline_at(ms)
+}
+
+/// `tree_deadline_passed` with the tree's `deadline_at` (ownership §3.12).
+pub(super) fn deadline_passed(deadline: Option<i64>) -> ApiError {
+    ApiError::tree_deadline_passed(deadline.map(at_of).as_deref())
 }
 
 /// The C1 error of a tree receipt's refusal (ownership §3.3, §3.12).
@@ -136,9 +147,7 @@ pub(super) fn refused(refusal: TreeRefusal, root: Option<&RootRow>) -> ApiError 
             "the parent is closing or closed",
         ),
         TreeRefusal::TreeOperation => ApiError::TREE_OPERATION,
-        TreeRefusal::DeadlinePassed => ApiError::tree_deadline_passed(
-            root.and_then(|root| root.deadline_ms).map(at_of).as_deref(),
-        ),
+        TreeRefusal::DeadlinePassed => deadline_passed(root.and_then(|root| root.deadline_ms)),
         TreeRefusal::MaxDepth => {
             ApiError::tree_limit("max_depth", root.map_or(1, |root| root.limits.max_depth))
         }
@@ -153,11 +162,22 @@ pub(super) fn refused(refusal: TreeRefusal, root: Option<&RootRow>) -> ApiError 
     }
 }
 
+/// A tree resume's refusal; a deadline refusal names `deadline`, the
+/// root's (ownership §3.12).
+pub(super) fn resume_refused(refusal: TreeRefusal, deadline: Option<i64>) -> ApiError {
+    if matches!(refusal, TreeRefusal::DeadlinePassed) {
+        deadline_passed(deadline)
+    } else {
+        refused(refusal, None)
+    }
+}
+
 impl Engine {
     /// Commits a child's spawn receipt (ownership §3.3, §8.1): the
     /// governing bounds are read and the child's checked (§4), then the
     /// tree checks are re-read inside the receipt transaction, the
-    /// verdict last. When an ancestor accepted a newer turn since the
+    /// verdict last; Store checks the tree's deadline there on the tree
+    /// clock (§6.3). When an ancestor accepted a newer turn since the
     /// read, everything is read and checked once more; a second conflict
     /// is `parent_changed`. A refusal wrote nothing and is the outer error.
     pub(super) async fn commit_child(
@@ -201,11 +221,12 @@ impl Engine {
     /// Commits a tree session's resume receipt (ownership §3.4, §8.1), as
     /// [`Self::commit_child`] does: governing bounds read and checked, the
     /// guard's checks and verdict in the receipt transaction, one re-check
-    /// when an ancestor changed, then `parent_changed`.
+    /// when an ancestor changed, then `parent_changed`. `deadline` is the
+    /// tree's, which a `tree_deadline_passed` refusal names.
     pub(super) async fn commit_tree_turn(
         &self,
         record: ResumeRecord,
-        turn: &TreeTurn,
+        (turn, deadline): (&TreeTurn, Option<i64>),
     ) -> Result<Result<(), StoreError>, ApiError> {
         let mut rechecked = false;
         loop {
@@ -224,7 +245,9 @@ impl Engine {
                 Ok(TreeReceipt::Refused(TreeRefusal::BoundExceeded)) => {
                     return Err(governed.exceeded());
                 }
-                Ok(TreeReceipt::Refused(refusal)) => return Err(refused(refusal, None)),
+                Ok(TreeReceipt::Refused(refusal)) => {
+                    return Err(resume_refused(refusal, deadline));
+                }
                 Err(error) => return Ok(Err(error)),
             }
         }
@@ -335,6 +358,9 @@ impl Engine {
     ) -> Result<Value, ApiError> {
         let hash = hash_handle(&params.handle)?;
         let limits = params.limits()?;
+        // Ownership §3.2: checked now, converted to an absolute time with
+        // the receipt, after a keyed retry's replay.
+        let duration = params.deadline_duration()?;
         let ceiling = params
             .ceiling()?
             .map(|ceiling| serde_json::to_value(ceiling).map_err(|_| ApiError::STORE))
@@ -372,12 +398,13 @@ impl Engine {
         }
         let root_id = new_root_id()?;
         let now = SystemTime::now();
+        let deadline = RootOpenParams::deadline_at(duration, self.trees.now_ms())?;
         let receipt = json!({
             "root_id": root_id.as_str(),
             "state": "open",
             "label": params.label,
             "limits": {"max_children": limits.max_children, "max_depth": limits.max_depth},
-            "deadline_at": null,
+            "deadline_at": deadline.map(at_of),
             "ceiling": ceiling,
             "created_at": rfc3339(now),
         });
@@ -390,7 +417,7 @@ impl Engine {
                     receipt: receipt.clone(),
                     label: params.label,
                     limits,
-                    deadline_ms: None,
+                    deadline_ms: deadline,
                     ceiling,
                     created_ms: unix_ms(now),
                 },

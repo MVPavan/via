@@ -282,19 +282,21 @@ the receipt transaction, so that concurrent spawns cannot both pass: the
 parent is open (a root in state `open`, a session with admission `open`;
 else `session_closed`, `data.field: "parent"`); no open tree operation
 covers the parent (`admission_refused`, `data.reason: "tree_operation"`,
-§3.18); the child's depth, the
-parent's plus 1, is at most the root's `max_depth` (`tree_limit`,
-`data.limit: "max_depth"`); the parent's open children are fewer than the
-root's `max_children` (`"max_children"`) and the tree has fewer than 256
-open sessions (`"tree_sessions"`); last, the child's bound is within every
-governing bound (§4.3, `bound_exceeds_parent`). A keyed retry therefore
-returns its original receipt even after the fan-out filled or an ancestor
-narrowed. The retry identity replaces `parent_handle` by its hash, as
-`handle`: a retry that presents another valid handle is
-`idempotency_conflict`. The child keeps its own `handle`. Its receipt adds
-`parent` (the parent's id), `root` (the root id), `depth` and
-`effective.tree_deadline_at` (`null`). Nothing is inherited from the
-parent. Errors add `root_not_found`, `tree_limit` and
+§3.18); the tree's `deadline_at` (§3.15) has not passed at the
+transaction's time (`tree_deadline_passed`, `data.deadline_at`); the
+child's depth, the parent's plus 1, is at most the root's `max_depth`
+(`tree_limit`, `data.limit: "max_depth"`); the parent's open children are
+fewer than the root's `max_children` (`"max_children"`) and the tree has
+fewer than 256 open sessions (`"tree_sessions"`); last, the child's bound
+is within every governing bound (§4.3, `bound_exceeds_parent`). A keyed
+retry therefore returns its original receipt even after the fan-out
+filled, an ancestor narrowed or the deadline passed. The retry identity
+replaces `parent_handle` by its hash, as `handle`: a retry that presents
+another valid handle is `idempotency_conflict`. The child keeps its own
+`handle`. Its receipt adds `parent` (the parent's id), `root` (the root
+id), `depth` and `effective.tree_deadline_at` (the root's `deadline_at`,
+else `null`). Nothing is inherited from the parent. Errors add
+`root_not_found`, `tree_limit`, `tree_deadline_passed` and
 `bound_exceeds_parent`, and `admission_refused` with `data.reason:
 "parent_changed"` (§4.3) or `"tree_operation"` (§3.18).
 
@@ -322,7 +324,10 @@ operation covers is refused in its receipt transaction (`admission_refused`,
 `session_not_found`, `session_closed` (also while closing), `invalid_handle`,
 `queue_full`, `bound_unsupported`, `bound_exceeds_parent`, `unsupported_verb`, `admission_refused`,
 `harness_unavailable` (including `data.reason: adapter_version` when the
-stored adapter version is not compatible with the running adapter).
+stored adapter version is not compatible with the running adapter),
+`tree_deadline_passed` (a session of a tree whose `deadline_at` has passed,
+§3.15; checked in the receipt's transaction, after `op_key` replay, so a
+keyed retry still replays, and before the bound re-check).
 A compatible resume advances the session's recorded `adapter_version` to the
 running adapter's version at that turn's `turn.started` commit.
 
@@ -836,7 +841,7 @@ only after positive cleanup, joins and durable records, otherwise 4
 
 ### 3.15 `root/open` — a root that owns children
 
-CLI: `via root open [--label L] [--max-children N] [--max-depth N] [--ceiling-bound B [--ceiling-allow-dir D]… [--ceiling-network]] [--idempotency-key K] [--handle-file F|--handle-stdin]`
+CLI: `via root open [--label L] [--max-children N] [--max-depth N] [--deadline-ms N] [--ceiling-bound B [--ceiling-allow-dir D]… [--ceiling-network]] [--idempotency-key K] [--handle-file F|--handle-stdin]`
 
 Params: `handle` (required; §2's form and CLI sources: without a source the
 CLI generates one and prints it once in the receipt), `label?` (at most 120
@@ -846,10 +851,12 @@ default 32; `max_depth` 1–4, default 1), `ceiling?` (the `bound` shape
 roots are its `extra_write_dirs`, which must be absolute, since a root has
 no `cwd`; absent, the tree has no ceiling; §4.3), `idempotency_key?` (the
 `spawn` key rule, in a namespace of its own, kept for the root's
-lifetime). `deadline_ms` is refused `invalid_params` until the aggregate
-deadline lands; out-of-range limits are `invalid_params` naming
-`limits.max_children` or `limits.max_depth`, and a malformed ceiling
-names `ceiling`.
+lifetime), `deadline_ms?` (a positive integer of milliseconds from the
+receipt, converted once to the absolute `deadline_at`; a replay returns
+the original). A `deadline_ms` that is not a positive integer, or ends
+past the year 9999, is `invalid_params` naming `deadline_ms`; out-of-range
+limits are `invalid_params` naming `limits.max_children` or
+`limits.max_depth`, and a malformed ceiling names `ceiling`.
 
 ```json
 {"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
@@ -866,6 +873,29 @@ else under the key is `idempotency_conflict`. Errors: `invalid_params`
 `daemon_stopping`, `store_error` (after the Store latch, without data; or
 the root's own write failed, with `commit_outcome` as a `spawn` receipt's,
 §8.1).
+
+**Aggregate deadline (ownership §6.3).** `deadline_at` is absolute and
+immutable: it survives retries, resumes and restarts, and cannot be
+extended. At or after it:
+
+- a child `spawn` (§3.2) or a `resume` of a tree session (§3.3) is
+  `tree_deadline_passed`; a keyed retry of an earlier receipt still
+  replays;
+- every queued turn of the tree without submission ends
+  `failed(deadline_tree)` with `cancel: null`, its notice and no vendor I/O,
+  whether or not it is waiting for a harness-process or lane permit. A head
+  its dispatcher already claimed is refused by the submission transaction
+  and resolved once by that dispatcher, never submitted (§7.2);
+- a running turn runs under the earlier of its own wall deadline and
+  `deadline_at`; when the tree's is earlier it ends as a Core deadline does
+  (§7.6), class `deadline_tree`, `cancel` filled.
+
+A durable stop wins over expiry: a queued turn whose session is `closing`
+(a plain `close` committed first) is left to that close, which ends it
+`cancelled`. A deadline that passes while the daemon is down is applied at
+the next start, before admission opens. `deadline_tree` tells the caller
+that more time on a resume will not help: a caller that needs more time
+opens a new root and spawns replacement sessions there.
 
 ### 3.16 `mailbox` — completion notices
 
@@ -967,8 +997,9 @@ the Store's **submission transaction** (the commit of `submitted_at` and
 dispatcher's memory. That transaction refuses, as known not committed and
 without a Store failure, a turn whose session has admission `closing` (a
 durable plain close or a tree close's bulk mark) or lies in the subtree of
-an open tree operation's node. A cancel on session node N therefore never
-gates N's own turns. The Store's single writer serializes the gate with the
+an open tree operation's node, and only then a tree turn at or after its
+tree's `deadline_at` (§3.15): a stop wins over expiry. A cancel on session
+node N therefore never gates N's own turns. The Store's single writer serializes the gate with the
 intent commit: a submission committed first makes the turn `running`
 before acceptance, so it is a running target and gets a cancel order; one
 attempted after cannot commit. A refused turn is still durably `queued`;
@@ -1409,6 +1440,7 @@ and the next `resume` reopens the vendor session (`session.reopened`).
 | `running/submitting` | `running/accepted` | vendor acceptance committed (`accepted_at`) |
 | `running/submitting` | `failed` (`submit_failed`) | the submission was rejected before acceptance, by the vendor with a definite error or by the adapter before any vendor submission |
 | `queued` | `cancelled` | cancel, close, predecessor `unknown` (P6) |
+| `queued` | `failed` (`deadline_tree`) | the tree's `deadline_at` passed before submission (§3.15): `cancel: null`, no vendor I/O |
 | `running` | `completed` / `failed` / `cancelled` / `unknown` | §7.6 disposition |
 | `unknown` | terminal | late evidence (§7.6), never a resend |
 
@@ -1487,7 +1519,7 @@ that does not prove its submitted work had no effect.
 | Vendor terminal error with cancel-specific markers after a VIA cancel (Claude `aborted_tools`; Pi's abort marker with its reply) | running | `cancelled`, `acknowledged` |
 | Vendor terminal `completed` | running | `completed`; `stop_reason` from vendor |
 | Vendor terminal `failed` | running | `failed`, class from vendor code (§8.2) |
-| Core deadline | running | Core cancels (§7.4); result `failed`, class `deadline_wall`/`deadline_idle`, `cancel` filled |
+| Core deadline | running | Core cancels (§7.4); result `failed`, class `deadline_wall`/`deadline_idle`, or `deadline_tree` when the tree's `deadline_at` (§3.15) was earlier than the turn's own wall deadline; `cancel` filled |
 | Force deadline, private process | running | Host proved the live vendor stopped: `cancelled`, outcome `forced`, cleanup `quiescent` only after verified group absence, else `uncertain`. No vendor could have launched (start never sent): `cancelled`, outcome `requested`. A vendor may have launched but neither a stop nor a terminal is proved: `unknown`, outcome `requested`. Outcome and cleanup certainty are independent (§7.5). If a turn event already failed to commit, the result is `failed(store)` instead, with `cancel` still filled |
 | Force deadline, shared server | running | `unknown`, outcome `unknown` |
 | Process exited without terminal result (Host-confirmed) | running | `failed(process_exited)` |
@@ -1550,7 +1582,7 @@ queued cancellation whose retry commits stays `cancelled`.
 | -32022 | `root_not_found` | an `r_` id that does not exist (§3.2, §3.7, §3.16, §3.17) |
 | -32023 | `bound_exceeds_parent` | a tree receipt whose bound exceeds a governing bound (§4.3); `data: {field, dimension, ancestor}`, `field` `bound` or `vendor_args`, `dimension` ∈ `mode`, `network`, `write_roots`, `unstated`, `passthrough`; `ancestor` is the session or root that refuses |
 | -32024 | `tree_limit` | a child spawn at a tree cap (§3.2); `data: {limit, max}`, `limit` ∈ `max_children`, `max_depth`, `tree_sessions` |
-| -32025 | `tree_deadline_passed` | a receipt in a tree whose `deadline_at` has passed; `data.deadline_at` (reserved until the aggregate deadline lands) |
+| -32025 | `tree_deadline_passed` | a receipt in a tree whose `deadline_at` has passed; `data.deadline_at` (§3.15) |
 | -32026 | `children_open` | plain `close` of a session with open children (§3.6); `data.open_children` |
 
 Ownership reuses `invalid_handle` (`data.field: "parent_handle"`),
@@ -1567,6 +1599,7 @@ receipt. An unkeyed caller must not resend the request.
 | Class | Meaning | Set by |
 |---|---|---|
 | `deadline_wall`, `deadline_idle` | Core deadline | Core |
+| `deadline_tree` | the tree's aggregate deadline (§3.15): a running turn clamped to it, or a queued turn expired at it before submission | Core |
 | `submit_failed` | the submission was rejected before acceptance, either by the vendor or by the adapter before any vendor submission (a failed handshake check, a parameter the discovered catalog rejects, an earlier launch of the session not proven gone, C2 §5; or a launch, handshake or transport failure before any of the turn was sent, §7.6); `failure.data` names the adapter-side reason | Core (from adapter rejection or observation) |
 | `resume_mismatch` | vendor returned a different or fresh session | Adapter observation |
 | `vendor_error` | vendor turn failure; `vendor_code` keeps the vendor's code | Adapter |

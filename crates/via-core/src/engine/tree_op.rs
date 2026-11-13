@@ -694,6 +694,10 @@ impl Engine {
                     slot.cancel_failed(*turn, cancelled.published());
                 }
             }
+            // A joined owner's rollback, a plain cancel's or the tree
+            // deadline's expiry Store refuses under this operation (§6.3:
+            // the stop wins), leaves the turn `Waiting` the same way: the
+            // gate's stop check settles it with this operation's cause.
         }
         // The early reply waits for every queued target's cancellation
         // owner: this task's, a joined one's, or the dispatcher's whose

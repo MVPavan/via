@@ -19,10 +19,11 @@ use via_store::{
     CancelCause, QueuedTurn, StoreClient, StoreError, SubmissionGate, SubmitFailedRecord,
 };
 
+use super::deadline::Expiry;
 use super::drive::{Cancelled, Step, SubmitFailure};
 use super::journal::Head;
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
-use super::queue::{Owner, Slot};
+use super::queue::{Claim, Owner, Slot};
 use super::terminal::terminal_envelope;
 use super::{Engine, FailureNote, Terminal, TurnRecord, failure};
 use crate::api::{Event, EventBody, FailureClass, Timestamps, Usage, rfc3339};
@@ -200,12 +201,25 @@ impl Engine {
             }
             SubmitFailure::Corrupt(queueing) => (queueing, FailureSite::CorruptRow, CORRUPT_ROW),
             SubmitFailure::Gated(gate) => {
-                // Ownership §3.8: no agent I/O and no Store failure; the
-                // dispatcher now owns the turn's cancellation.
+                // Ownership §3.8, §6.3: no agent I/O and no Store failure;
+                // the harness-process slot is released first. A stop's
+                // refusal makes the dispatcher the turn's cancellation
+                // owner, with the stop's cause; the deadline's expires it.
                 drop(connection);
                 let cause = match gate {
-                    SubmissionGate::Closing | SubmissionGate::TreeClose => CancelCause::Close,
                     SubmissionGate::TreeCancel => CancelCause::Cancel,
+                    SubmissionGate::Closing | SubmissionGate::TreeClose => CancelCause::Close,
+                    SubmissionGate::TreeDeadline => {
+                        if !slot.take_expiring(turn, Claim::Claimed) {
+                            // A stop holds the turn: its owner settles it.
+                            slot.rollback(turn);
+                            return Step::Next;
+                        }
+                        return match self.expire_owned(slot, session, turn).await {
+                            Expiry::Unread => Step::Unread(turn),
+                            Expiry::Done | Expiry::Latched => Step::Next,
+                        };
+                    }
                 };
                 slot.gated(turn, cause);
                 return Step::Next;

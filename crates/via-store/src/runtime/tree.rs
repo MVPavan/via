@@ -3,11 +3,14 @@
 //! cursor, tree operations and the outstanding-cleanup evidence read. The
 //! batches enforce §7.1's cross-row rules; the SQL is in `tree_sql`.
 
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
 use serde_json::value::RawValue;
 
 use super::{
     Command, Identity, ReceiptRecord, ResumeRecord, SessionId, SpawnKey, SpawnRecord, StoreClient,
-    StoreError, TurnNumber, Value, encoded, oneshot,
+    StoreError, TerminalRecord, TurnNumber, Value, encoded, oneshot,
 };
 use crate::{Node, RootId};
 
@@ -246,6 +249,45 @@ pub enum TreeRefusal {
     BoundExceeded,
 }
 
+/// [`StoreClient::commit_tree_expiry`]'s refusal reason: a durable stop
+/// intent holds the turn (ownership §6.3), so its stop's owner settles it.
+pub const EXPIRY_STOPPED: &str = "a stop intent holds the turn";
+
+/// The tree deadline clock (ownership §6.3): now, Unix ms. Core gives the
+/// Store the clock its deadline timers keep ([`super::Store::set_deadline_clock`]),
+/// and every deadline comparison reads it inside its transaction: the
+/// submission gate, the child spawn and tree resume receipts, and the
+/// expiry batch. Unset, the Store reads the wall clock.
+#[derive(Clone)]
+pub struct DeadlineClock(Arc<dyn Fn() -> i64 + Send + Sync>);
+
+impl DeadlineClock {
+    /// A clock reading `now_ms`.
+    pub fn new(now_ms: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        Self(Arc::new(now_ms))
+    }
+
+    /// Now, Unix ms.
+    #[must_use]
+    pub fn now_ms(&self) -> i64 {
+        (self.0)()
+    }
+}
+
+/// Now on the Store's deadline clock: the one set, else the wall clock.
+pub(super) fn deadline_now(clock: &OnceLock<DeadlineClock>) -> i64 {
+    clock.get().map_or_else(
+        || {
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()
+                .and_then(|since| i64::try_from(since.as_millis()).ok())
+                .unwrap_or(0)
+        },
+        DeadlineClock::now_ms,
+    )
+}
+
 /// A tree receipt batch's outcome.
 #[derive(Debug)]
 pub enum TreeReceipt<T> {
@@ -427,9 +469,10 @@ pub struct CleanupEvidence {
     pub incomplete: bool,
 }
 
-/// Why the submission gate refused a queued turn (ownership §3.8, §7.1):
-/// nothing was written and it is not a Store failure; the turn stays
-/// durably `queued` for its cancellation owner.
+/// Why the submission gate refused a queued turn (ownership §3.8, §6.3,
+/// §7.1): nothing was written and it is not a Store failure; the turn
+/// stays durably `queued`. A stop's refusal goes to the turn's
+/// cancellation owner; the deadline's to expiry.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SubmissionGate {
     /// The session has admission `closing`: a plain close or a tree close's
@@ -441,6 +484,9 @@ pub enum SubmissionGate {
     /// The session is in the subtree of an open tree close's node (cause
     /// `close`).
     TreeClose,
+    /// No stop covers the turn and the submission is at or after its tree's
+    /// `deadline_at`: the turn ends `failed(deadline_tree)`.
+    TreeDeadline,
 }
 
 /// The submission transaction's outcome (runtime §6 write order step 2).
@@ -634,6 +680,36 @@ impl StoreClient {
     ) -> Result<TreeReceipt<()>, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Resume(record, Some(guard), reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Commits a tree turn's expiry at its tree's deadline (ownership
+    /// §6.3): `queued → failed(deadline_tree)` for a turn never submitted,
+    /// with its `turn.ended` and its notice, in one transaction and with no
+    /// vendor I/O. Only a `failed` envelope of class `deadline_tree`, for a
+    /// turn of a tree whose deadline has passed on the deadline clock, is
+    /// accepted; anything else is a constraint failure. A turn whose session
+    /// is `closing` or closed, or lies in the subtree an open tree operation
+    /// stops (a cancel or close on the root or an ancestor, or a close of
+    /// the session itself), is refused [`StoreError::Refused`] with
+    /// [`EXPIRY_STOPPED`], nothing written: the stop intent wins and its
+    /// owner settles the turn.
+    pub async fn commit_tree_expiry(&self, record: TerminalRecord) -> Result<(), StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TreeExpiry(record, reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// The queued turns of `root`'s tree that its deadline expires
+    /// (ownership §6.3): never submitted, in open sessions with admission
+    /// `open` and no covering open tree operation. Bounded by the tree's
+    /// open sessions and their queues; closed history is never read.
+    pub async fn tree_expirable(
+        &self,
+        root: &RootId,
+    ) -> Result<Vec<(SessionId, TurnNumber)>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TreeExpirable(root.clone(), reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 

@@ -52,12 +52,12 @@ async fn spawn_refused(engine: &Engine, (parent, parent_handle): (&str, &str)) -
     engine.spawn(params, &raw.to_string()).await.unwrap_err()
 }
 
-async fn tree_cancel(engine: &Engine, raw: &Value) -> Result<Value, ApiError> {
+pub(super) async fn tree_cancel(engine: &Engine, raw: &Value) -> Result<Value, ApiError> {
     let params = serde_json::from_value(raw.clone()).unwrap();
     engine.tree_cancel(params, &raw.to_string()).await
 }
 
-async fn tree_close(engine: &Engine, raw: &Value) -> Result<Value, ApiError> {
+pub(super) async fn tree_close(engine: &Engine, raw: &Value) -> Result<Value, ApiError> {
     let params = serde_json::from_value(raw.clone()).unwrap();
     engine.tree_close(params, &raw.to_string()).await
 }
@@ -85,7 +85,7 @@ fn serve_starts(engine: &Arc<Engine>) -> tokio::task::AbortHandle {
 }
 
 /// The tree's operation row under `lookup`.
-async fn op_row(engine: &Engine, lookup: TreeOpLookup) -> Option<via_store::TreeOpRow> {
+pub(super) async fn op_row(engine: &Engine, lookup: TreeOpLookup) -> Option<via_store::TreeOpRow> {
     engine.store.tree_op(lookup).await.unwrap()
 }
 
@@ -110,7 +110,7 @@ fn db(root: &Path) -> rusqlite::Connection {
     db
 }
 
-fn cancel_cause(root: &Path, session: &SessionId, n: u32) -> Option<String> {
+pub(super) fn cancel_cause(root: &Path, session: &SessionId, n: u32) -> Option<String> {
     db(root)
         .query_row(
             "SELECT cancel_cause FROM turns WHERE session_id=?1 AND number=?2",
@@ -149,7 +149,12 @@ fn unix_ms() -> i64 {
 
 /// A tree operation's intent committed directly, as acceptance commits it
 /// before a crash: no owner task, no in-memory close order.
-async fn commit_intent(engine: &Engine, node: Node, kind: TreeOpKind, key: Option<TreeOpKey>) {
+pub(super) async fn commit_intent(
+    engine: &Engine,
+    node: Node,
+    kind: TreeOpKind,
+    key: Option<TreeOpKey>,
+) {
     engine
         .store
         .commit_tree_op(TreeOpIntent {

@@ -338,6 +338,9 @@ pub struct SessionRoute {
     /// The session is in an ownership tree: each terminal or revision of
     /// its turns carries a notice (ownership §5.1, §7.1).
     pub in_tree: bool,
+    /// Its tree's absolute deadline, Unix ms (ownership §6.3); `None`
+    /// outside a tree or for a tree without one.
+    pub tree_deadline_ms: Option<i64>,
 }
 
 /// Durable state of a turn's predecessors, from which Core decides dispatch.
@@ -1144,6 +1147,8 @@ pub struct Store {
     open_sessions: u64,
     /// Read by the SQLite worker; set once by [`Store::on_read_corruption`].
     read_corruption: ReadCorruption,
+    /// Read by the SQLite worker; set once by [`Store::set_deadline_clock`].
+    deadline_clock: Arc<std::sync::OnceLock<DeadlineClock>>,
     /// Released after `Drop` joined the workers: the last field.
     _lock: StoreLock,
 }
@@ -1270,6 +1275,11 @@ pub(crate) enum Command {
     ),
     SteerIntentsResolved(Value, oneshot::Sender<Result<u64, StoreError>>),
     SubmitFailed(SubmitFailedRecord, oneshot::Sender<Result<(), StoreError>>),
+    TreeExpiry(TerminalRecord, oneshot::Sender<Result<(), StoreError>>),
+    TreeExpirable(
+        RootId,
+        oneshot::Sender<Result<Vec<(SessionId, TurnNumber)>, StoreError>>,
+    ),
     FailureResolution(
         FailureResolutionRecord,
         oneshot::Sender<Result<(), StoreError>>,
@@ -1624,7 +1634,7 @@ impl Command {
             Self::SteerIntentsResolved(result, _) | Self::TreeOpDone(_, result, _, _) => {
                 (encoded(result), 0, 0)
             }
-            Self::Terminal(record, _, _) => {
+            Self::Terminal(record, _, _) | Self::TreeExpiry(record, _) => {
                 let (payload, envelope) = record.sizes();
                 (payload, envelope, 1)
             }
@@ -1761,7 +1771,9 @@ impl Command {
                 0,
                 0,
             ),
-            Self::Root(root, _) | Self::RootStatus(root, _) => (root.as_str().len(), 0, 0),
+            Self::Root(root, _) | Self::RootStatus(root, _) | Self::TreeExpirable(root, _) => {
+                (root.as_str().len(), 0, 0)
+            }
             Self::AuthenticateNode(node, _, _)
             | Self::MailAck(node, _, _)
             | Self::CleanupEvidence(node, _, _)
@@ -1902,6 +1914,10 @@ impl Store {
 
     /// [`Store::open_locked`] with the WAL thresholds of daemon config
     /// (Task 4 design §5.4, §5.5).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear open: schema checks, then the writer thread and the state it shares"
+    )]
     pub fn open_with_limits(
         state: &Path,
         lock: StoreLock,
@@ -1982,6 +1998,8 @@ impl Store {
         let read_corruption = ReadCorruption::default();
         let observer = read_corruption.clone();
         let (writer_lanes, writer_blobs) = (Arc::clone(&lanes), blobs.clone());
+        let deadline_clock = Arc::new(std::sync::OnceLock::new());
+        let writer_clock = Arc::clone(&deadline_clock);
         // The writer thread owns the only sender: its end, unwinding
         // included, closes the channel and wakes every subscriber. The
         // sender drops after `writer_loop`'s death guard, so a woken
@@ -1997,6 +2015,7 @@ impl Store {
                     &writer_blobs,
                     wal,
                     &commit_signal,
+                    &writer_clock,
                 );
             })
             .map_err(|error| StoreError::Open(error.to_string()))?;
@@ -2013,6 +2032,7 @@ impl Store {
             writer_join: Some(writer_join),
             open_sessions: u64::try_from(open_sessions).unwrap_or(0),
             read_corruption,
+            deadline_clock,
             _lock: lock,
         })
     }
@@ -2024,6 +2044,13 @@ impl Store {
     /// first, when one is already registered.
     pub fn on_read_corruption(&self, observer: impl Fn() + Send + Sync + 'static) -> bool {
         self.read_corruption.0.set(Box::new(observer)).is_ok()
+    }
+
+    /// Sets the tree deadline clock (ownership §6.3) the SQLite worker
+    /// reads inside each deadline-bearing transaction. Returns false,
+    /// keeping the first, when one is already set.
+    pub fn set_deadline_clock(&self, clock: DeadlineClock) -> bool {
+        self.deadline_clock.set(clock).is_ok()
     }
 
     /// Sessions whose state was not `closed` when the Store opened (Task 4
@@ -2352,9 +2379,11 @@ impl StoreClient {
     }
 
     /// Commits submission intent before any agent I/O is authorized, unless
-    /// the submission gate refuses the turn (ownership §3.8): its session
-    /// is `closing`, or in the subtree of an open tree operation's node.
-    /// A gated turn stays `queued`, with nothing written.
+    /// the one submission gate (ownership §3.8, §6.3) refuses the turn,
+    /// read inside the transaction on the deadline clock: its session is
+    /// `closing`, or in the subtree of an open tree operation's node, or its
+    /// tree's `deadline_at` has passed. A gated turn stays `queued`, with
+    /// nothing written.
     pub async fn commit_submission(
         &self,
         record: SubmissionRecord,
@@ -3121,6 +3150,7 @@ pub use tree::{
     TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
     TreeReceipt, TreeRefusal, TreeSettle, TreeTargets,
 };
+pub use tree::{DeadlineClock, EXPIRY_STOPPED};
 
 use anchor::{
     commit_anchor_identified, commit_anchor_intent, commit_arm_intent, commit_group_absence,

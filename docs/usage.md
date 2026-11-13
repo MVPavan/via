@@ -738,13 +738,13 @@ via models --harness claude
 ### `root open`: a root that owns children
 
 ```bash
-via root open --label auth-fixes --max-children 8 --handle-file root.handle
+via root open --label auth-fixes --max-children 8 --deadline-ms 3600000 --handle-file root.handle
 ```
 
 ```json
 {"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
- "limits":{"max_children":8,"max_depth":1},"deadline_at":null,"ceiling":null,
- "created_at":"…","handle":"h_…"}
+ "limits":{"max_children":8,"max_depth":1},"deadline_at":"2026-11-13T18:00:00.000Z",
+ "ceiling":null,"created_at":"…","handle":"h_…"}
 ```
 
 `--max-children N` (1 to 32, default 32) caps each parent's open children.
@@ -756,6 +756,17 @@ it the root sets no limit. Like `spawn`, it generates a handle when
 none is given and prints it once; `--idempotency-key K` makes a retry
 return the original receipt. Keep the root's handle: it is what lets you
 manage the children and acknowledge the mailbox.
+
+`--deadline-ms N` gives the whole tree one deadline, `N` milliseconds from
+now; the receipt shows it as `deadline_at`, and each child's receipt as
+`effective.tree_deadline_at`. It cannot be extended. When it passes, queued
+child turns that have not started end `failed` with class `deadline_tree`
+(each with its notice), a running child turn is stopped the same way when
+its own `--wall-ms` would end later, and new `spawn` or `resume` requests in
+the tree are refused `tree_deadline_passed`. A child you closed before the
+deadline is cancelled by its close instead. A deadline that passes while
+the daemon is down is applied when it starts again. To keep working, open a
+new root.
 
 ### `mailbox`: completion notices
 
@@ -834,7 +845,8 @@ final text last). Abbreviated:
 | `revision` | starts at 0; an `unknown` turn can later be revised when late vendor evidence arrives, so re-read it if you care |
 
 Failure classes (`failure.class`): `deadline_wall`, `deadline_idle` (raise
-`--wall-ms`/`--idle-ms`), `submit_failed` (rejected before the vendor accepted
+`--wall-ms`/`--idle-ms`), `deadline_tree` (the root's `--deadline-ms`
+passed; more time on a resume will not help, open a new root), `submit_failed` (rejected before the vendor accepted
 it; `failure.data.reason` says why, e.g. `handshake_refused`,
 `launch_failed`), `auth` (log in to the vendor CLI again), `rate_limit`
 (the vendor account hit a rate or usage limit; retry after it resets),
@@ -881,6 +893,7 @@ Common errors (`data.kind`) and what to do:
 | `session_not_found`, `turn_not_found` | check the ID; `via list` |
 | `root_not_found` | check the `r_` ID from `via root open` |
 | `tree_limit` | the parent already has `max_children` open children, or the child would be deeper than `max_depth` (`data.limit`, `data.max`); close finished children, then spawn again |
+| `tree_deadline_passed` | the tree's deadline (`data.deadline_at`) has passed; open a new root with a later `--deadline-ms` |
 | `bound_exceeds_parent` | the turn's bound is wider than an ancestor's or the root's ceiling (`data.dimension`, `data.ancestor`); pass a narrower `--bound` ([Bounds](#bounds)) |
 | `children_open` | `close` of a session with open children (`data.open_children`); close the children first |
 | `session_closed` | the session is closed or closing; spawn a new one |

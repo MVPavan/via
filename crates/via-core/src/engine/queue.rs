@@ -67,6 +67,8 @@ pub(super) enum Owner {
     Request,
     /// The dispatcher: a rollback with an order, the close pass or force.
     Dispatcher,
+    /// The tree's deadline timer, from `Waiting` only (ownership §6.3).
+    Expiry,
 }
 
 /// A queue entry's claim (design §3.1). Claims move only under slot state,
@@ -876,8 +878,10 @@ impl Slot {
             let mut state = lock(&self.state);
             if let Some(entry) = state.entry(turn) {
                 entry.outcome.send_replace(Some(outcome));
-                let rollback = entry.claim == Claim::Cancelling(Owner::Request)
-                    && outcome != QueuedOutcome::Uncertain;
+                let rollback = matches!(
+                    entry.claim,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry)
+                ) && outcome != QueuedOutcome::Uncertain;
                 if rollback {
                     entry.claim = Claim::Waiting;
                     entry.outcome = watch::Sender::new(None);
@@ -924,7 +928,9 @@ impl Slot {
                         next = Sweep::Cancel(entry.turn, entry.cause.clone());
                         break;
                     }
-                    Claim::Cancelling(Owner::Request) | Claim::Claimed => waiting = true,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry) | Claim::Claimed => {
+                        waiting = true;
+                    }
                 }
             }
             if waiting && matches!(next, Sweep::Done) {
@@ -937,6 +943,37 @@ impl Slot {
             self.wake();
         }
         sweep
+    }
+
+    /// Takes `turn` for the tree deadline's expiry (ownership §6.3): from
+    /// `Waiting`, for the timer's sweep, whatever permit its dispatcher
+    /// waits for, or from `Claimed`, for the dispatcher whose submission
+    /// the gate refused. Not while a close order is set, or a stop order is
+    /// attached to the claim: the stop's owner settles the turn, and its
+    /// stop wins over expiry. Wakes: a claim change.
+    pub(super) fn take_expiring(&self, turn: TurnNumber, from: Claim) -> bool {
+        {
+            let mut state = lock(&self.state);
+            if state.close.is_some() {
+                return false;
+            }
+            let Some(entry) = state.entry(turn) else {
+                return false;
+            };
+            if entry.claim != from
+                || entry
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.order.borrow().is_some())
+            {
+                return false;
+            }
+            entry.stop = None;
+            entry.claim = Claim::Cancelling(Owner::Expiry);
+            entry.outcome = watch::Sender::new(None);
+        }
+        self.wake();
+        true
     }
 
     /// Whether the dispatcher owns a cancellation of `turn`
