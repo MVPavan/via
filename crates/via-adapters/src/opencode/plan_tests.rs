@@ -119,10 +119,10 @@ async fn opencode_plan_declares_the_packet_capabilities() {
             "params": {
                 "instructions": {"support": "native"},
                 "output_schema": {"support": "unsupported",
-                    "reason": "No structured-output field on opencode-serve 2.0.22"},
+                    "reason": "No structured-output field on opencode-serve"},
                 "effort": {"support": "native"},
                 "max_steps": {"support": "unsupported",
-                    "reason": "No per-turn step limit on opencode-serve 2.0.22"},
+                    "reason": "No per-turn step limit on opencode-serve"},
             },
             "bounds": ["full"],
             "network_control": false,
@@ -393,4 +393,76 @@ fn opencode_version_status_follows_the_checked_series() {
     for refused in ["2.1.0", "3.0.0", "1.0.22", "2.0.26-beta"] {
         assert_eq!(status(Some(refused)), json!("refused"), "{refused}");
     }
+}
+
+/// §4.5: a 2.2.x managed source is detected as the vendor tests it: the
+/// system path as a directory, a preference plist as a file, global or one
+/// level under the preferences root.
+#[test]
+fn opencode_managed_sources_are_detected_as_the_vendor_reads_them() {
+    use super::plan::{ManagedSources, managed_present};
+    let root = tempfile::tempdir().unwrap();
+    let (system, preferences) = (root.path().join("system"), root.path().join("preferences"));
+    let sources = |preferences: Option<&std::path::Path>| {
+        managed_present(&ManagedSources {
+            system: system.clone(),
+            preferences: preferences.map(std::path::Path::to_path_buf),
+        })
+    };
+    assert!(!sources(None), "absent");
+    std::fs::write(&system, b"{}").unwrap();
+    assert!(!sources(None), "a file is not the system directory");
+    std::fs::remove_file(&system).unwrap();
+    std::fs::create_dir(&system).unwrap();
+    assert!(sources(None), "the system directory, even empty");
+    std::fs::remove_dir(&system).unwrap();
+    std::fs::create_dir_all(preferences.join("user")).unwrap();
+    assert!(!sources(Some(&preferences)), "no plist");
+    let per_user = preferences.join("user").join("ai.opencode.managed.plist");
+    std::fs::write(&per_user, b"").unwrap();
+    assert!(sources(Some(&preferences)), "a user's plist");
+    std::fs::remove_file(&per_user).unwrap();
+    std::fs::write(preferences.join("ai.opencode.managed.plist"), b"").unwrap();
+    assert!(sources(Some(&preferences)), "the global plist");
+}
+
+/// §4.5: 2.0.x has no managed settings; every other series may read them.
+#[test]
+fn opencode_only_2_0_never_loads_managed_settings() {
+    use super::plan::loads_managed;
+    assert!(!loads_managed("2.0.22"));
+    assert!(!loads_managed("2.0.26"));
+    for version in ["2.2.5", "2.2.6", "2.1.0"] {
+        assert!(loads_managed(version), "{version}");
+    }
+}
+
+/// §4.5: the per-turn warning follows the serving generation's version and
+/// the source as it exists at that turn, and names `managed_settings`
+/// (requested off, effective on) in `config_switch_unverified`.
+#[test]
+fn opencode_managed_warning_is_decided_from_the_turns_generation() {
+    use super::plan::{ManagedSources, managed_warning};
+    let root = tempfile::tempdir().unwrap();
+    let sources = ManagedSources {
+        system: root.path().join("managed"),
+        preferences: None,
+    };
+    assert!(managed_warning("2.2.5", &sources).is_none(), "no source");
+    std::fs::create_dir(&sources.system).unwrap();
+    assert!(
+        managed_warning("2.0.22", &sources).is_none(),
+        "2.0.x reads none"
+    );
+    let warning = managed_warning("2.2.5", &sources).expect("2.2.x with a source");
+    assert_eq!(warning.code, "config_switch_unverified");
+    assert_eq!(
+        warning.data.unwrap()["categories"],
+        json!([{"category": "managed_settings", "requested": "off", "effective": "on"}])
+    );
+    std::fs::remove_dir(&sources.system).unwrap();
+    assert!(
+        managed_warning("2.2.5", &sources).is_none(),
+        "removed since"
+    );
 }

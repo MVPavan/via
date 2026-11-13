@@ -642,6 +642,78 @@ fn oc11_the_variant_is_judged_per_location_in_run_turn() {
     run(case.all_gone());
 }
 
+/// OC11 (§5, 2.2.x): a location catalog that answers 503 because its
+/// plugins have not activated within the vendor's 5 s refuses the turn
+/// before anything is created or sent, `submit_failed` with the vendor's
+/// tag and no vendor text; the caller's retried turn is admitted. A first
+/// session without an effort keeps the one server live between them.
+#[test]
+fn oc11_a_catalog_503_refuses_the_turn_before_anything_is_sent() {
+    let case = Case::new(&json!({}));
+    let (keeper, cwd) = (case.cwd("k"), case.cwd("a"));
+    let mut fixture = with_session(server(&keeper, None), "ses_via0002", &cwd, None);
+    fixture = with_route(
+        fixture,
+        route(
+            "GET",
+            &location_target(&cwd),
+            json!([
+                {"status": 503, "json": {"_tag": "ServiceUnavailableError",
+                    "message": "Location plugins did not finish activating", "service": "plugin"}},
+                {"status": 200, "json": {"data": [catalog_entry(&["high"])]}}
+            ]),
+        ),
+    );
+    fixture = with_route(
+        fixture,
+        route(
+            "POST",
+            "/api/session",
+            json!([
+                {"status": 200, "json": session_info(&keeper, "default", &rules(false))},
+                {"status": 200, "json": session_info_for("ses_via0002", &cwd, "default", &rules(false))},
+            ]),
+        ),
+    );
+    fixture = with_route(
+        fixture,
+        route(
+            "GET",
+            "/api/session/ses_via0002",
+            json!([{"status": 200, "json": session_info_for("ses_via0002", &cwd, "high", &rules(false))}]),
+        ),
+    );
+    case.fixture(&fixture);
+    run(async {
+        let daemon = case.daemon();
+        let (first, _) = daemon.spawn(&keeper, &json!({})).await;
+        setup_succeeded(&daemon.wait(&first, 1).await);
+        let (session, _) = daemon.spawn(&cwd, &json!({"effort": "high"})).await;
+        let envelope = daemon.wait(&session, 1).await;
+        assert_eq!(class(&envelope), "submit_failed", "{envelope}");
+        assert_eq!(
+            envelope["failure"]["vendor_code"],
+            json!("ServiceUnavailableError"),
+            "{envelope}"
+        );
+        assert!(
+            !envelope.to_string().contains("did not finish activating"),
+            "no vendor text: {envelope}"
+        );
+        assert_eq!(case.creates().len(), 1, "nothing created for it");
+        prompt_count(&case, 1);
+        daemon
+            .try_resume(&session, &json!({"effort": "high"}))
+            .await
+            .expect("the retry is accepted");
+        setup_succeeded(&daemon.wait(&session, 2).await);
+        assert_eq!(case.requests_to("GET", &location_target(&cwd)).len(), 2);
+        prompt_count(&case, 2);
+        daemon.stop().await;
+    });
+    run(case.all_gone());
+}
+
 /// OC11 (C2 §5): `effort: "default"` is omitting it: no catalog fetch, no
 /// switch of a variant already clear, even where the location's catalog
 /// lists no `default`.
@@ -883,6 +955,44 @@ fn oc01_an_untested_patch_runs_with_a_warning() {
     run(case.all_gone());
 }
 
+/// OC01 (§12, via-w4a): 2.2.5 is checked, so it runs `tested` with no
+/// warning, and another 2.2.x patch runs `untested` with
+/// `vendor_version_untested`, both at the version check and at `/api/info`.
+#[test]
+fn oc01_the_checked_2_2_series_runs() {
+    for (version, version_status) in [("2.2.5", "tested"), ("2.2.6", "untested")] {
+        let case = Case::new(&json!({}));
+        let cwd = case.cwd("a");
+        let mut fixture = with_route(
+            server(&cwd, None),
+            route(
+                "GET",
+                "/api/info",
+                json!([{"status": 200, "json": {"version": version, "pid": "$PID"}}]),
+            ),
+        );
+        fixture["version"] = json!({"output": format!("opencode v{version}")});
+        case.fixture(&fixture);
+        run(async {
+            let daemon = case.daemon();
+            let (session, _) = daemon.spawn(&cwd, &json!({})).await;
+            let envelope = daemon.wait(&session, 1).await;
+            setup_succeeded(&envelope);
+            assert_eq!(envelope["vendor_version"], version, "{envelope}");
+            let untested = envelope["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|warning| warning["code"] == "vendor_version_untested");
+            assert_eq!(untested, version_status == "untested", "{envelope}");
+            let status = daemon.status(&session).await;
+            assert_eq!(status["version_status"], version_status, "{status}");
+            daemon.stop().await;
+        });
+        run(case.all_gone());
+    }
+}
+
 /// OC01 (§2.2): a transient startup failure (`/api/info` 5xx) is
 /// `submit_failed`/`launch_failed` and is not cached: the next spawn is
 /// admitted and set up.
@@ -1012,3 +1122,169 @@ mod core_opencode_turns;
 
 #[path = "support/core_opencode_controls.rs"]
 mod core_opencode_controls;
+
+/// `vendors/opencode.md` §4.5 (via-w4a): the managed-settings warning is
+/// decided per turn, from the generation that serves the turn and a
+/// presence check at that turn; nothing frozen at spawn or cached by path
+/// decides it.
+#[cfg(feature = "test-failpoints")]
+mod managed {
+    use super::core_opencode::{Case, prompt_response, success_events};
+    use super::{SES, route, run, server, setup_succeeded, with_route};
+    use serde_json::{Value, json};
+
+    /// The one `config_switch_unverified` of `envelope`, and whether it
+    /// names `managed_settings`.
+    fn managed_warned(envelope: &Value) -> bool {
+        let switches: Vec<&Value> = envelope["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|warning| warning["code"] == "config_switch_unverified")
+            .collect();
+        assert!(switches.len() <= 1, "one per code: {envelope}");
+        switches.first().is_some_and(|warning| {
+            warning["data"]["categories"].as_array().unwrap().contains(
+                &json!({"category": "managed_settings", "requested": "off", "effective": "on"}),
+            )
+        })
+    }
+
+    /// A compatible server reporting `version`, whose prompts answer
+    /// `prompts` in order.
+    fn serving(cwd: &str, version: &str, prompts: Vec<Value>) -> Value {
+        let mut fixture = with_route(
+            server(cwd, None),
+            route(
+                "GET",
+                "/api/info",
+                json!([{"status": 200, "json": {"version": version, "pid": "$PID"}}]),
+            ),
+        );
+        fixture = with_route(
+            fixture,
+            route(
+                "POST",
+                &format!("/api/session/{SES}/prompt"),
+                Value::Array(prompts),
+            ),
+        );
+        fixture["version"] = json!({"output": format!("opencode v{version}")});
+        fixture
+    }
+
+    /// (a) A 2.0.22 generation live while the binary at its path is
+    /// replaced by 2.2.5, with a managed source present: its later turn is
+    /// still served by 2.0.22 and has no warning. Once it retires, the next
+    /// turn, on a 2.2.5 generation, has the warning.
+    #[test]
+    fn a_live_old_generation_does_not_hide_the_new_ones_managed_settings() {
+        let case = Case::new(&json!({}));
+        let cwd = case.cwd("a");
+        let managed = tempfile::tempdir().unwrap();
+        let system = managed.path().join("opencode");
+        std::fs::create_dir(&system).unwrap();
+        // Generation 1 closes its event stream after its second turn's terminal.
+        let mut closing = success_events("second");
+        closing.push(json!({"close": true}));
+        case.fixture(&serving(
+            &cwd,
+            "2.0.22",
+            vec![
+                prompt_response(success_events("first")),
+                prompt_response(closing),
+            ],
+        ));
+        run(async {
+            let daemon = case.daemon_managed(&system);
+            let (session, receipt) = daemon.spawn(&cwd, &json!({})).await;
+            assert!(!managed_warned(&receipt), "{receipt}");
+            let first = daemon.wait(&session, 1).await;
+            setup_succeeded(&first);
+            assert_eq!(first["vendor_version"], "2.0.22", "{first}");
+            assert!(!managed_warned(&first), "2.0.x reads none: {first}");
+            case.fixture(&serving(
+                &cwd,
+                "2.2.5",
+                vec![prompt_response(success_events("third"))],
+            ));
+            case.replace_program();
+            daemon.try_resume(&session, &json!({})).await.unwrap();
+            let second = daemon.wait(&session, 2).await;
+            assert_eq!(second["state"], "completed", "{second}");
+            assert_eq!(
+                second["vendor_version"], "2.0.22",
+                "the old generation: {second}"
+            );
+            assert!(!managed_warned(&second), "{second}");
+            assert!(
+                daemon
+                    .wait_no_servers(std::time::Duration::from_secs(10))
+                    .await,
+                "generation 1 retired"
+            );
+            daemon.try_resume(&session, &json!({})).await.unwrap();
+            let third = daemon.wait(&session, 3).await;
+            assert_eq!(third["state"], "completed", "{third}");
+            assert_eq!(
+                third["vendor_version"], "2.2.5",
+                "a new generation: {third}"
+            );
+            assert!(managed_warned(&third), "{third}");
+            assert_eq!(case.starts(), 2);
+            daemon.stop().await;
+        });
+        run(case.all_gone());
+    }
+
+    /// (b) A session spawned on 2.0.22 with no warning; its generation
+    /// retires with the daemon; the binary is now 2.2.5 and a managed
+    /// source exists: the resume, which reopens the session on a 2.2.5
+    /// generation, has the warning on that turn, and loses it once the
+    /// source is gone.
+    #[test]
+    fn a_session_reopened_on_2_2_reports_managed_settings() {
+        let case = Case::new(&json!({}));
+        let cwd = case.cwd("a");
+        let managed = tempfile::tempdir().unwrap();
+        let system = managed.path().join("opencode");
+        case.fixture(&serving(
+            &cwd,
+            "2.0.22",
+            vec![prompt_response(success_events("first"))],
+        ));
+        let session = run(async {
+            let daemon = case.daemon_managed(&system);
+            let (session, _) = daemon.spawn(&cwd, &json!({})).await;
+            let first = daemon.wait(&session, 1).await;
+            setup_succeeded(&first);
+            assert!(!managed_warned(&first), "{first}");
+            daemon.stop().await;
+            session
+        });
+        run(case.all_gone());
+        std::fs::create_dir(&system).unwrap();
+        case.fixture(&serving(
+            &cwd,
+            "2.2.5",
+            vec![prompt_response(success_events("again"))],
+        ));
+        case.replace_program();
+        run(async {
+            let daemon = case.daemon_managed(&system);
+            daemon.recover().await;
+            daemon.try_resume(&session, &json!({})).await.unwrap();
+            let second = daemon.wait(&session, 2).await;
+            assert_eq!(second["state"], "completed", "{second}");
+            assert_eq!(second["vendor_version"], "2.2.5", "{second}");
+            assert!(managed_warned(&second), "{second}");
+            std::fs::remove_dir(&system).unwrap();
+            daemon.try_resume(&session, &json!({})).await.unwrap();
+            let third = daemon.wait(&session, 3).await;
+            assert_eq!(third["state"], "completed", "{third}");
+            assert!(!managed_warned(&third), "checked at each turn: {third}");
+            daemon.stop().await;
+        });
+        run(case.all_gone());
+    }
+}

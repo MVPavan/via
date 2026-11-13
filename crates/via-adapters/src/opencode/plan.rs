@@ -5,6 +5,7 @@
 //! in-memory facts; starts and writes nothing.
 
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 use super::{ADAPTER_VERSION, CHECKED, HARNESS, OpenCodeAdapter};
 use crate::capabilities::{BoundMode, Capabilities, ParamSupport, Support, UsageSupport, Verbs};
@@ -13,7 +14,7 @@ use crate::passthrough::{self, VendorArgs};
 use crate::plan::{
     Bound, Category, CategoryDecl, DescribeRequest, Inherit, ModelChoice, ParamSizes, Refusal,
     RefusalKind, RoutePlan, ServerKey, Switch, TurnCheck, TurnParams, VendorOptions, VersionStatus,
-    effective_inherit,
+    Warning, effective_inherit,
 };
 
 /// §9: the largest admitted `json_len(prompt) + json_len(cwd)`.
@@ -77,11 +78,11 @@ pub(crate) fn capabilities() -> Capabilities {
         params: ParamSupport {
             instructions: Support::Native,
             output_schema: Support::Unsupported {
-                reason: "No structured-output field on opencode-serve 2.0.22".to_owned(),
+                reason: "No structured-output field on opencode-serve".to_owned(),
             },
             effort: Support::Native,
             max_steps: Support::Unsupported {
-                reason: "No per-turn step limit on opencode-serve 2.0.22".to_owned(),
+                reason: "No per-turn step limit on opencode-serve".to_owned(),
             },
         },
         bounds: vec![BoundMode::Full],
@@ -132,6 +133,71 @@ pub(crate) fn version_status(version: Option<&str>) -> VersionStatus {
         Some(_) => VersionStatus::Refused,
         None => VersionStatus::Untested,
     }
+}
+
+/// §4.5: where 2.2.x reads host-managed settings, which load after VIA's
+/// configuration (upstream `packages/core/src/config/discovery.ts`): the
+/// platform system directory and, on macOS, the MDM preference plist,
+/// global or under a user's directory.
+#[derive(Clone, Debug)]
+pub(crate) struct ManagedSources {
+    pub(crate) system: PathBuf,
+    pub(crate) preferences: Option<PathBuf>,
+}
+
+/// The managed preference plist's name.
+const MANAGED_PLIST: &str = "ai.opencode.managed.plist";
+
+impl ManagedSources {
+    /// The host's sources, as 2.2.x looks for them.
+    pub(crate) fn host() -> Self {
+        #[cfg(not(target_os = "macos"))]
+        let (system, preferences): (&str, Option<&str>) = ("/etc/opencode", None);
+        #[cfg(target_os = "macos")]
+        let (system, preferences) = (
+            "/Library/Application Support/opencode",
+            Some("/Library/Managed Preferences"),
+        );
+        Self {
+            system: PathBuf::from(system),
+            preferences: preferences.map(PathBuf::from),
+        }
+    }
+}
+
+/// Whether a managed source exists as 2.2.x tests it: the system
+/// directory is a directory, a plist a file (symlinks followed).
+pub(crate) fn managed_present(sources: &ManagedSources) -> bool {
+    sources.system.is_dir()
+        || sources.preferences.as_ref().is_some_and(|root| {
+            root.join(MANAGED_PLIST).is_file()
+                || std::fs::read_dir(root).is_ok_and(|entries| {
+                    entries
+                        .flatten()
+                        .any(|entry| entry.path().join(MANAGED_PLIST).is_file())
+                })
+        })
+}
+
+/// 2.0.x has no managed settings; every other series may read them.
+pub(crate) fn loads_managed(version: &str) -> bool {
+    via_routes::opencode::series(version) != Some("2.0")
+}
+
+/// §4.5, per turn: the generation serving the turn, whose handshake read
+/// `version`, loads a managed source that exists now, which VIA neither
+/// requested nor can switch off. Decided afresh on every turn, from that
+/// generation alone: no version or presence is cached.
+pub(crate) fn managed_warning(version: &str, sources: &ManagedSources) -> Option<Warning> {
+    (loads_managed(version) && managed_present(sources)).then(|| Warning {
+        code: "config_switch_unverified",
+        message:
+            "the vendor loads host-managed settings, which VIA can neither switch off nor verify"
+                .to_owned(),
+        data: Some(serde_json::json!({"categories": [
+            {"category": "managed_settings", "requested": "off", "effective": "on"}
+        ]})),
+    })
 }
 
 /// The route this adapter serves, as refusals name it.

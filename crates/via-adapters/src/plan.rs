@@ -810,6 +810,7 @@ impl AdapterSet {
                 Arc::clone(&instances),
                 config.env().var("PATH"),
                 Arc::clone(&runtime),
+                config.opencode_managed(),
             ))
         });
         Ok(Self {

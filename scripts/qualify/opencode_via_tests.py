@@ -500,11 +500,24 @@ class RealViaTests(unittest.TestCase):
                 fixture.expect_spending_latch=True
 
     def test_models_only_lists_and_unoffered_effort_retires_the_acquisition(self):
+        def retired(d):
+            # Anchor rows are kept; a retired generation's recorded vendor is gone.
+            by=time.monotonic()+5
+            while time.monotonic()<by:
+                rows=d._anchor_rows()
+                if rows and all(pid and not os.path.exists('/proc/%d'%pid) for *_,pid in rows): return
+                time.sleep(.01)
+            self.fail('FAKE unleased generation did not retire')
         for kind in ('release','failpoints'):
             with self.subTest(build=kind), ViaFixture(kind) as fixture:
                 d=fixture.driver
-                self.assertEqual(d.via(['models','--harness','opencode'])['models'],[])
+                # VIA 0.1.1 (via-l47.2): a listing with no known catalog discovers it from a
+                # server started for the listing and stopped right after it.
                 self.assertEqual(d._anchor_rows(),[])
+                listed=d.via(['models','--harness','opencode'])['models']
+                self.assertEqual([row['model'] for row in listed],[safety.MOCK_IDENTITY])
+                retired(d)
+                listing=len(d._anchor_rows())
                 command=['spawn','--harness','opencode','--model',safety.MOCK_IDENTITY,
                          '--cwd',str(fixture.project),'--bound','full','--network',
                          '--effort',runtime.METADATA_EFFORT,'--background','--prompt','FAKE metadata']
@@ -521,11 +534,8 @@ class RealViaTests(unittest.TestCase):
                 self.assertEqual(result['failure']['data']['field'],'effort')
                 self.assertIsNone(result['vendor_session_id'])
                 self.assertFalse(any(row['method']=='POST' for row in fixture.requests()))
-                by=time.monotonic()+5
-                while time.monotonic()<by:
-                    if d.via(['models','--harness','opencode'])['models']==[]: break
-                    time.sleep(.01)
-                else: self.fail('FAKE unleased metadata generation did not retire')
+                self.assertGreater(len(d._anchor_rows()),listing)
+                retired(d)
 
     def test_credential_fence_is_exercised_by_real_via_spawn(self):
         for kind in ('release','failpoints'):

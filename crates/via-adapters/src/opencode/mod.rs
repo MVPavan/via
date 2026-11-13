@@ -51,6 +51,7 @@ mod plan_tests;
 mod serve_tests;
 
 pub(crate) use driver::{OpenCodeSession, connection_id, run_turn};
+pub(crate) use plan::ManagedSources;
 
 /// The harness this adapter serves, a [`crate::HARNESSES`] name.
 pub(crate) const HARNESS: &str = "opencode";
@@ -59,7 +60,7 @@ pub(crate) const HARNESS: &str = "opencode";
 pub(crate) const ADAPTER_VERSION: &str = "1";
 
 /// The `tested` versions; any patch of their series runs (§12).
-pub(crate) const CHECKED: &[&str] = &["2.0.22"];
+pub(crate) const CHECKED: &[&str] = &["2.0.22", "2.2.5"];
 
 /// The adapter version a session's turns record (AD12).
 pub(crate) fn adapter_version() -> String {
@@ -74,22 +75,27 @@ pub(crate) struct OpenCodeAdapter {
     instances: Arc<InstanceCache>,
     /// The one server's recipe and the registry.
     servers: OpenCodeServers,
+    /// Where 2.2.x's managed settings are looked for, on every turn (§4.5).
+    pub(crate) managed: plan::ManagedSources,
 }
 
 impl OpenCodeAdapter {
     /// The adapter of `binary`, whose server gets `path` as its `PATH`
-    /// (the daemon's, as Codex's does), over the Route runtime.
+    /// (the daemon's, as Codex's does), over the Route runtime, looking
+    /// for managed settings in `managed`.
     pub(crate) fn new(
         binary: PathBuf,
         instances: Arc<InstanceCache>,
         path: Option<&OsStr>,
         runtime: Arc<RouteRuntime>,
+        managed: plan::ManagedSources,
     ) -> Self {
         let servers = OpenCodeServers::new(&binary, path, Servers::new(runtime));
         Self {
             binary,
             instances,
             servers,
+            managed,
         }
     }
 

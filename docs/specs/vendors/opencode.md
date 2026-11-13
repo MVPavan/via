@@ -4,7 +4,10 @@ Status: **design candidate rev7 for 2.x, 2026-10-06, via-4sw.3** (an
 owner-approved cut-down: no mechanisms for unobserved problems; each
 hypothetical risk is a named live qualification item, §13). Pinned to
 **OpenCode 2.0.22**, SHA-256
-`32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122`.
+`32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122`, and
+**2.2.5**, SHA-256
+`8d060e1d2fbb9bb44cf09ae6ed1f3f6a7cff070b5227e2f90970132b23a92050`
+(via-w4a, 2026-11-07; §12 records what changed).
 Scope: one VIA-owned, private, shared `opencode serve --stdio` for all of
 VIA (owner, 2026-10-06), reusing the [Codex packet](codex.md)'s
 shared-server machinery by reference. Design plus evidence only. Revision
@@ -27,8 +30,8 @@ gone before ARM. The
 `"opencode:<namespace>:<generation>"` `owner_server` label is withdrawn
 (it did not fit `ServerId`; this supersedes decision C-1 of
 `scratchpad/execution/c2-gap/report.md`), and no Store schema change is
-needed. Only patches of a checked version's series (2.0.x) run, refused
-at the handshake otherwise (§12; owner, 2026-10-10, superseding the
+needed. Only patches of a checked version's series (2.0.x, and 2.2.x
+since via-w4a) run, refused at the handshake otherwise (§12; owner, 2026-10-10, superseding the
 checked-only rule). `vendor_args` stays refused (§2.2). Changed:
 §§2.2, 2.3, 3, 4.1–4.5, 5, 6, 7.1, 7.3, 8, 9, 10, 11, 12, 13 (OC01, OC02,
 OC02b, OC04, OC07, OC09, OC10, OC11, OC12b, L4, L5, L9, L11, L14), 14 and
@@ -60,8 +63,8 @@ boundary C1 §2 already excludes (§4.4).
 
 | Item | Value |
 |---|---|
-| Binary | `opencode` 2.0.22, Bun single-file ELF x86-64, SHA-256 above |
-| Served OpenAPI | 3.1.0, SHA-256 `540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241` (E7) |
+| Binary | `opencode` 2.0.22 and 2.2.5, Bun single-file ELF x86-64, SHA-256s above |
+| Served OpenAPI | 3.1.0, SHA-256 `540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241` (E7); 2.2.5: `f5c4571bf7e9afc22a440875a746f593f988c4c31bf824f602601c04b20e6c8e` (isolated serve probe, via-w4a) |
 | Platform | WSL2, Linux 6.6 x86-64; macOS deferred (§13) |
 | Model access | No login; the vendor's no-key free catalog (`apiKey:"public"`); live turns used `opencode/mimo-v2.6-flash-free` (E9) |
 | Probes | 20 cases, 36 private servers, each with a private `HOME`, every XDG root under the case directory and a fresh password; all stopped and confirmed absent; the owner's background service was never contacted |
@@ -93,7 +96,7 @@ rejected: tools would inherit the password.
 | Launch | Host's anchor starts `<resolved program> serve --stdio --hostname 127.0.0.1 --port 0` as a process that dies with its anchor (§3.2; runtime §5, `die_with_anchor`), cwd = the namespace directory (§3.2), environment exactly §4.1, stdin a pipe VIA holds open and never writes, stdout a pipe, stderr drained and counted only, never persisted (§4.3; runtime §4) | E2, E3 |
 | URL handoff | The first stdout line, at most 4 KiB, must be a JSON object whose `url` is `http://127.0.0.1:<1–65535>` with no path, credentials or query. Later stdout bytes are read, counted and discarded | E4 |
 | Authentication | HTTP Basic `opencode:<password>` to that exact origin only; no proxies, no redirects, no unauthenticated fallback | E5 |
-| Identity and version | `GET /api/info` must be 200 JSON with string `version` and integer `pid`; `pid` must equal the vendor child pid in Host's `Spawned` report, which Host passes up as passive data (runtime §5 `AcquiredProcess.vendor_pid`, through Wire to the route); `version` must be a patch of a checked version's series, 2.0.x (§12), else the server is refused before publication (owner, 2026-10-10) | E5 |
+| Identity and version | `GET /api/info` must be 200 JSON with string `version` and integer `pid`; `pid` must equal the vendor child pid in Host's `Spawned` report, which Host passes up as passive data (runtime §5 `AcquiredProcess.vendor_pid`, through Wire to the route); `version` must be a patch of a checked version's series, 2.0.x or 2.2.x (§12), else the server is refused before publication (owner, 2026-10-10) | E5 |
 | Credential state | §4.3 | E41 |
 | Catalog | `GET /api/model` (no location) repeated 200 ms apart until non-empty, decoded through §4.3's allow-list; cached per server generation with the version for `models`; effort is checked in `run_turn` against a fresh per-location fetch instead (§5) | E10 |
 | Events | `GET /api/event` (SSE) opened; `server.connected` received before the server is published | E18 |
@@ -526,6 +529,7 @@ environment wholesale and is lost on restart (E36, E32).
 {"$schema":"https://opencode.ai/config.json","autoupdate":false,"share":"disabled",
  "default_agent":"via",
  "tool_output":{"max_bytes":51200,"max_lines":2000},
+ "experimental":{"schedules":false,"artifacts":false},
  "permission":{"*":"allow","question":"deny"},
  "agent":{"via":{"mode":"primary","description":"VIA",
                  "permission":{"*":"allow","question":"deny"}}}}
@@ -538,6 +542,47 @@ pins the vendor's preview defaults (E55); the largest tool event observed
 was 55,022 bytes (E18), a measurement, not a guarantee. Keys VIA does not
 set (a project's `instructions`, `plugins`, `mcp`, extra agent fields) still
 always come from the project (§4.5). No `steps` (§5).
+
+`experimental` (via-w4a) turns off two 2.2.x features whose effects reach
+beyond a VIA turn. **Schedules** persist and wake a session with a prompt
+later, without a VIA turn, including after a server restart; the scheduler
+runs in every `serve`. **Artifacts** are project-scoped: a session can read,
+replace, adopt or delete another session's artifact. 2.2.x reads each flag
+through `Config.latest(entries, "experimental")`: the whole `experimental`
+object of the highest-ranked document that has one, with no per-key merge
+(2.2.5 `core/src/config.ts`). `OPENCODE_CONFIG_CONTENT` ranks above every
+global and project document; only managed settings (§4.5) rank above it. So
+a project that sets `experimental.schedules` or `experimental.artifacts`
+cannot turn either back on. The same flag gates the tools
+(`core/src/tool/plugin/schedule.ts`, `artifact.ts`: not registered while
+off), schedule creation and firing (`core/src/schedule.ts`: `DisabledError`;
+a due schedule is marked `disabled`), and the artifact HTTP routes (403
+`ForbiddenError`). The claim is that VIA turns schedules off, so no schedule
+can be created or fire in VIA's server state. That state is VIA-private
+(§3.2): the server runs on a cleared environment whose `HOME` and XDG roots
+are the namespace's, and 2.2.5 keeps its schedules and inbox in the
+database under `XDG_DATA_HOME` (`util/src/global-roots.ts`,
+`cli/src/database-path.ts`). 2.2.x's start-up `rewake`
+(`core/src/schedule.ts`) restarts a scheduled prompt left pending in the
+inbox without checking the flag. That needs a schedule row, which VIA's
+state holds only if a server ran on it with schedules enabled: 2.0.x has no
+schedules, released VIA accepted only 2.0.x, and every 2.2.x server VIA
+starts has them off unless managed settings (§4.5) turn them on. The
+argument therefore covers VIA state never served under schedule-enabling
+managed settings; schedules created under such settings can persist after
+the settings are removed, and that case is part of §4.5's stated
+limitation.
+
+Side effect: VIA's `experimental` object wins whole, so the project's
+values are lost for every key read through `Config.latest(entries,
+"experimental")`: `todo`, `background_compaction` and `media_blob` (off),
+and `subagent_depth` (its default 1; a project's 0 no longer stops
+subagents). Keys read by searching the documents for that field still
+come from the project: `location_idle_timeout`
+(`core/src/location-activity.ts`) and `image_generate`
+(`core/src/tool/plugin/image-generate.ts`). 2.0.22 does not know either key
+and drops both when it normalizes the configuration. The isolation phase's
+`config` case checks this live (§13).
 
 ### 4.3 Credentials and provider configuration (owner rules, 2026-10-05 and 2026-10-06)
 
@@ -555,7 +600,10 @@ secret values (doc, E41). Stored credentials live in the namespace database
   location). On 2.0.22 its connection entries are typed
   `{type:"credential", id, label, method}` or `{type:"env", name}` with no
   value field (doc), and a stored synthetic credential's value was absent
-  from the response (Boolean, E41).
+  from the response (Boolean, E41). 2.2.5 adds the `external` method and an
+  optional `status` problem to the same two types, still with no value
+  field (source `schema/src/connection.ts`; L11, via-w4a); VIA reads only
+  each connection's `type`, so the shape is the known one.
   - Known shape with any connection: refuse startup,
     `unexpected_credential_state` (evidence of a stored credential); the
     acquiring turn fails through the acquisition path naming only
@@ -563,8 +611,8 @@ secret values (doc, E41). Stored credentials live in the namespace database
   - Known shape, no connection: proceed.
   - Unknown shape: skip the check, proceed, and add the warning
     `credential_state_unchecked` to every turn on that server generation.
-    Only 2.0.x runs (§12), so this needs a 2.0.x version's response to
-    differ from its known shape.
+    Only 2.0.x and 2.2.x run (§12), so this needs such a version's
+    response to differ from its known shape.
 - Keep no state file.
 
 **Project provider configuration (owner, 2026-10-06).** A session
@@ -631,6 +679,38 @@ a second server on the one data root (§3.2), so VIA never sets it.
 User-level sources are VIA's private, empty ones; the user's own OpenCode
 configuration is never read (§3.2; revisit R1, §14).
 
+**2.2.x managed settings (via-w4a).** 2.2.x also reads host-managed
+settings: the system directory (`/etc/opencode` on Linux,
+`/Library/Application Support/opencode` on macOS) and, on macOS, the MDM
+plist `ai.opencode.managed.plist` under `/Library/Managed Preferences`
+(global or per user). They load after every other source, VIA's generated
+configuration (§4.2) included, so they override it, and their `policies`
+outrank all others (2.2.5 `core/src/config.ts` `load`,
+`core/src/config/discovery.ts`). `serve` has no switch for them. VIA does
+not refuse such a host. It decides the warning on every turn, from the
+generation that serves the turn: once that generation's handshake is read,
+a version outside 2.0.x (which has no managed settings) makes VIA check
+whether a managed source exists at that turn, as 2.2.x does (the system path
+as a directory, a plist as a file, symlinks followed). When one does, the
+turn carries `config_switch_unverified` listing
+`{category:"managed_settings", requested:"off", effective:"on"}`, joined to
+the session's own categories in the envelope's one
+`config_switch_unverified`. Nothing about it is cached by binary path or
+frozen at spawn, so spawn, resume and reopen decide it alike: a turn on a
+2.0.x generation has none, even after the binary at its path was replaced,
+and the first turn on a 2.2.x generation has it. Receipts, made before any
+generation serves the turn, and `status`, which reports the session, do not
+carry it; the turn's envelope and its `warning` event do.
+
+**Stated limitation:** managed settings can change anything a configuration
+can, including permissions (and so the never-ask rule, §11), MCP servers,
+plugins, providers and their endpoints or inline credentials, instructions,
+agents, and the `experimental` switches of §4.2. VIA neither reads nor
+validates them, so its guarantees on such a host depend on them. L11 sees
+stored connections, not inline provider keys. No qualification covers a
+managed host (none exists on the qualification host). Revisit when a
+managed host is in scope.
+
 `on` keeps C2 §6.2's meaning for every harness: the user's configuration
 applies. Here only its project-level part can, so a requested `on` is
 `unknown` for every category, instruction files and skills included, with
@@ -675,7 +755,7 @@ category `on` while user-level sources stay private. Only skills requested
 | Setting | Request and rule | Evidence |
 |---|---|---|
 | Model identity | `POST /api/session` `model:{providerID,id}`; the frozen identity is `(providerID, id)`; readback must match on every reopen | E7, E16, E32 |
-| Effort (variant) | Per-turn state. An effort of `"default"` is first normalized to null, before any catalog step (C2 §5: omitted and `"default"` are the same value). Effort null ⇔ variant omitted ⇔ readback `"default"` (E46). A turn whose effort is still non-null fetches `GET /api/model?location[directory]=<canonical cwd>` fresh in `run_turn`, just before the variant step (no cache, no retry), and the requested variant must be in that response's `variants` for the session's model, else `Rejected(InvalidParam{field:"effort"})`, nothing sent. The check is needed because an unknown variant is accepted and stored silently, so the readback cannot reject it (E46); it is per location because project configuration applies per location (E54) and `/api/model` takes a location (doc). The vendor says a snapshot may precede plugin settlement (doc), so a location whose plugins have not settled can transiently refuse a variant they add: a clear `submit_failed` naming `effort` that the caller may retry. When the session model readback's `variant` differs from the request, `POST /api/session/{id}/model {model:{providerID,id,variant?}}` (omitting `variant` clears it), then read back: the readback's `variant` must equal the request (`"default"` for null), else the just-sent rule below (an ignored switch) | E9, E33, E46 |
+| Effort (variant) | Per-turn state. An effort of `"default"` is first normalized to null, before any catalog step (C2 §5: omitted and `"default"` are the same value). Effort null ⇔ variant omitted ⇔ readback `"default"` (E46). A turn whose effort is still non-null fetches `GET /api/model?location[directory]=<canonical cwd>` fresh in `run_turn`, just before the variant step (no cache, no retry), and the requested variant must be in that response's `variants` for the session's model, else `Rejected(InvalidParam{field:"effort"})`, nothing sent. The check is needed because an unknown variant is accepted and stored silently, so the readback cannot reject it (E46); it is per location because project configuration applies per location (E54) and `/api/model` takes a location (doc). On 2.0.x the vendor says a snapshot may precede plugin settlement (doc), so a location whose plugins have not settled can transiently refuse a variant they add: a clear `submit_failed` naming `effort` that the caller may retry. 2.2.x waits for plugin activation instead, and answers 503 `ServiceUnavailableError` after 5 s: `submit_failed` with that `vendor_code`, nothing created or sent, which the caller may retry (OC11). When the session model readback's `variant` differs from the request, `POST /api/session/{id}/model {model:{providerID,id,variant?}}` (omitting `variant` clears it), then read back: the readback's `variant` must equal the request (`"default"` for null), else the just-sent rule below (an ignored switch) | E9, E33, E46 |
 | Agent | `agent:"via"` at creation; readback `via` (unknown names are accepted silently, E32) | E11 |
 | Instructions | `PUT /api/experimental/session/{id}/instructions/entries/via {value}` after creation; readback must equal; null puts nothing. A context block the model sees (E12), not a system-prompt replacement. Vendor limit: **262,144 UTF-8 bytes of the JSON-encoded value** (E45); `plan` refuses more via `ParamSizes.instructions_json`, `InvalidParam{field:"instructions"}` | E12, E32, E45 |
 | Permission rules | At creation: `{*,*,allow}`, `{question,*,deny}`, `{opencode_session_move,*,deny}`, `{opencode_session_rename,*,deny}`, `{opencode_list_mcp_resources,*,deny}`, `{opencode_read_mcp_resource,*,deny}`, plus `{skill,*,deny}` when skills are off; readback must equal exactly; never patched later. A tool whose last matching rule denies it is removed from the turn's tool snapshot (E42, E43) | E15, E42, E43 |
@@ -1130,29 +1210,30 @@ never used. Child sessions are excluded. Cost: the summed `cost`, same
 scope, `reported`; never priced from tables. Missing values are
 unavailable, not zero.
 
-**Class hints** (`error.type`, `status`; E34):
+**Class hints** (`error.type`, `status`; E34), first matching row:
 
 | Vendor error | Class |
 |---|---|
 | `provider.auth`, or `status` 401/403 | `auth` (observed 403, E29) |
+| `provider.quota`, or a 2.2.x usage limit (`provider.free-limit`, `provider.go-limit`, `provider.budget-limit`, `provider.model-budget-limit`, `provider.chatgpt-limit`), whatever its `status` | `budget_exceeded` (source; the 2.2.x limits refine `provider.quota` and carry 429, 2.2.5 `core/src/session/to-session-error.ts`, via-w4a) |
 | `provider.rate-limit` or `status` 429 | `rate_limit` (source) |
-| `provider.quota` | `budget_exceeded` (source) |
 | `provider.no-route`, other `provider.*`, unknown | `vendor_error` (no-route observed, E33) |
 
 A bad model is accepted at creation and fails after acceptance (E33).
 `session.retry.scheduled` is activity, never authority to resubmit.
 
 **Version (owner, 2026-10-10; supersedes the 2026-10-06 checked-only
-rule).** `/api/info.version` is reported. `checked = {"2.0.22"}` holds the
-versions that passed every gate (L4, L5, L11, L14); they report `tested`.
-Any other patch of a checked version's series (2.0.x: a version whose text
-after its last `.` is digits and whose text before it is a checked
-version's) runs as `untested` with C2 §5's `vendor_version_untested`
-warning, as Claude, Codex and Pi do. Any other version (2.1.0, 3.x, 1.x,
-or a malformed one such as `2.0.26-beta`) is refused at the handshake
-before the server is published (§2.2): `handshake_refused`, cached by
-binary identity, with a message naming the version, the accepted range
-(`2.0.x`) and the checked set, and the server is retired through Host.
+rule).** `/api/info.version` is reported. `checked = {"2.0.22", "2.2.5"}`
+holds the versions that passed every gate (L4, L5, L11, L14); they report
+`tested`. Any other patch of a checked version's series (2.0.x or 2.2.x: a
+version whose text after its last `.` is digits and whose text before it
+is a checked version's) runs as `untested` with C2 §5's
+`vendor_version_untested` warning, as Claude, Codex and Pi do. Any other
+version (2.1.x, 2.3.x, 3.x, 1.x, or a malformed one such as `2.2.6-beta`)
+is refused at the handshake before the server is published (§2.2):
+`handshake_refused`, cached by binary identity, with a message naming the
+version, the accepted range (`2.0.x, 2.2.x`) and the checked set, and the
+server is retired through Host.
 The range is narrower than OD1's because one server carries every
 OpenCode session, and another minor's protocol and behaviour (event
 routing, the execution rule, permission and secrecy behaviour, dying with
@@ -1160,10 +1241,10 @@ its anchor) are not qualified, and a handshake cannot show them.
 `allow_untested` does not waive the refusal. The pre-launch version check
 (§2.2) and the `/api/info.version` check apply the same rule. `describe`
 starts no process and reports the last version seen: `tested` for a
-checked version, `untested` for another 2.0.x patch or none seen,
+checked version, `untested` for another 2.0.x or 2.2.x patch or none seen,
 `refused` outside the range.
 
-Limitation: a version outside the range, or an untested 2.0.x patch, could
+Limitation: a version outside the range, or an untested patch, could
 migrate VIA's private database to its own schema, and a checked version
 restored later (the natural workaround for a refusal or odd behaviour)
 would then meet that schema. Untested patches run by the owner's decision,
@@ -1178,6 +1259,50 @@ lock is the anchor's, and the server dies with it or, past §3.2's limits,
 is fenced by the record). Revisit when an untested patch is observed to
 break the database or the protocol.
 
+**2.2.5 against 2.0.22 (via-w4a, 2026-11-07).** Upstream source at both
+tags, the served schemas and an isolated serve probe; the live gates are
+in §13.
+
+| Surface | 2.2.5 |
+|---|---|
+| `serve --stdio`, password, URL line | Unchanged: the URL line, `OPENCODE_PASSWORD` removed from the server's environment before serving, stdin end stops it (`cli/src/server-process.ts`); `/api/info.pid` equals the spawned pid (probe) |
+| `/api/info` | Adds optional `hostname` and `capabilities`; `version` and `pid` unchanged |
+| `/api/integration` (L11) | Adds the `external` method and a connection `status`; no value field (§4.3) |
+| `/api/model` | The allow-listed fields are unchanged; the free catalog still lists `opencode/mimo-v2.6-flash-free` (probe). The listing now waits for the location's plugins to activate, and answers 503 `ServiceUnavailableError` after 5 s (`server/src/handlers/model.ts`, `server/src/location.ts` `awaitPlugins`): at the handshake a transient `launch_failed`, as for any 5xx (§2.2); at the per-turn effort check (§5) `submit_failed` with `vendor_code` `ServiceUnavailableError`, nothing created or sent (OC11) |
+| Session, prompt, inbox, interrupt, model, permission reply, instructions | Same operations and request bodies; 404 bodies may also be `LocationNotFoundError`, which VIA's prompt decoder treats as inconclusive, as before for any untyped 404 (§8) |
+| Events | Same names and the fields VIA reads; adds `session.archived`, `session.unarchived`, `artifact.updated`, `persistent-pty.updated` (unknown types are ignored, §7.1); `providerState`/`state` fields renamed `native`, unread |
+| Error types | Adds the usage limits in the class-hint table and `tool.input-incomplete` |
+| Tools | Adds `todowrite` (behind `experimental.todo`), `experimental_image_generate` and `opencode.worktree_*` (session location only); `opencode.schedule_*` (calling session's schedules) and `opencode.artifact_*` (any artifact of the project) exist only when `experimental.schedules` or `experimental.artifacts` is on, which VIA's configuration turns off (§4.2) |
+| Lifecycle | Schedules: a scheduler runs in every `serve` and fires persisted schedules without a VIA turn (`server/src/process.ts`, `core/src/schedule.ts`); off by §4.2, so its shell-check spawns (`core/src/schedule/check.ts`) never run, and its start-up `rewake` has nothing to restart in VIA's private state (§4.2). Persistent terminals: a detached daemon (`core/src/persistent-pty/daemon.ts`, `detached`, `unref`) that outlives the server, started only by `POST /api/experimental/session/{id}/terminal` (`persistentPty.create`); VIA never sends it, plugins can only read terminals, and the model's tools cannot reach the password-protected API, so a VIA session never starts one; L14 checks no daemon registered (§13) |
+| Configuration | Adds managed settings (system directory, macOS MDM plist), which rank above VIA's configuration (§4.5); `experimental.schedules`, `artifacts`, `todo` and other switches (§4.2); a `.claude` switch VIA does not set |
+
+2.2.5 joined `checked` after its live gates passed (via-w4a, 2.2.5
+qualification attempt 4, 2026-11-07, `scripts/qualify/opencode.py --live
+--acquire --opencode-version 2.2.5`; private evidence
+`scratchpad/w4a-live/run4/summary.json`): result `pass`, 16/16 gate cases
+(among them L2, L3, L4, L5, L11 and L14, whose 13 anchor-kill samples all
+passed), record-only L7, L8 and L9 passed, and L1, L6, L10 and L12 deferred
+with the same reasons as 2.0.22; the acquired binary and the served schema
+matched the pin above, public turns ran on `opencode/mimo-v2.6-flash-free`
+under the zero-cost hard stop, and cleanup was proven. Attempts 1 to 3
+stopped before any vendor start: on a self-test that VIA 0.1.1's model
+discovery had made stale and on the runner's fetch worker, both fixed in
+the same change, and on a flaky real-VIA self-test (bead via-gzw).
+
+After the review fixes (schedules and artifacts off, managed-settings
+warning, PTY check), qualification attempt 10, 2026-11-07, passed again
+(private evidence `scratchpad/w4a-live/run10/summary.json`): 16/16 gate
+cases. Both `config` fixtures enabled schedules and artifacts in project
+configuration; the effective configuration had both off, schedule creation
+and the artifact list answered 403 "disabled", and no top-level schedule
+or artifact tool was offered (§13 says what that check does not show). L4 passed, and all 13 L14 samples passed with no
+persistent-PTY daemon registered. Attempts 5 to 9 were blocked by runner
+races, each fixed in the runner: a descriptor closed between its fdinfo
+open and read (attempt 5); `net/tcp` growing past the per-file bound on a
+busy host (7); and the idle-exit guard rejecting the exiting daemon's own
+repeated lock row (8 and 9; attempt 6's earlier lock-ownership block had no
+diagnostic yet).
+
 **Declared capability** after its tests pass:
 
 | Surface | Declaration |
@@ -1189,9 +1314,9 @@ break the database or the protocol.
 | Recover | unsupported (P12) |
 | Instructions | native session instruction entry, at most 262,144 encoded bytes |
 | Effort | native only for a variant of the model in the session location's catalog, checked in `run_turn` (§5) |
-| Version | `checked` (2.0.22) is `tested`; other 2.0.x patches run `untested` with `vendor_version_untested`; any other version is refused at the handshake (`handshake_refused`) before publication |
+| Version | `checked` (2.0.22, 2.2.5) is `tested`; other 2.0.x and 2.2.x patches run `untested` with `vendor_version_untested`; any other version is refused at the handshake (`handshake_refused`) before publication |
 | Output schema | unsupported |
-| Max steps | `params.max_steps:{support:"unsupported",reason:"No per-turn step limit on opencode-serve 2.0.22"}`; non-null refused by Core preflight before server acquisition or vendor I/O |
+| Max steps | `params.max_steps:{support:"unsupported",reason:"No per-turn step limit on opencode-serve"}`; non-null refused by Core preflight before server acquisition or vendor I/O |
 | Bound | `full` with `network:true` only; nonempty `extra_write_dirs` → `invalid_params` |
 | Prompt size | encoded prompt plus cwd at most 1 MiB − 8 KiB |
 | Usage / cost | scope `turn`, or `vendor_interval` with a compaction sample until G21; `reported` |
@@ -1207,8 +1332,8 @@ pinned binary and a free model.
 
 | Fixture | Required observation |
 |---|---|
-| OC01 handshake | URL line not JSON, wrong shape, non-loopback or oversized; `/api/info` HTML, non-JSON, missing fields → incompatible, cached; a fake vendor whose server is fully compatible but whose `/api/info.version` is `2.0.23` → `submit_failed`/`handshake_refused` naming `2.0.23` and the checked set, the server retired through Host before publication, no session created and nothing prompted, cached by binary identity, and the same path replaced by a `2.0.22` binary → admitted at once; best-effort version check: a fake binary whose `--version` prints `opencode v2.0.23` → `handshake_refused` at configuration, cached, no ARM intent, the lock never taken and the namespace directory unchanged (no file created or modified), only the probe root touched; a `--version` that sleeps past 2 s, exits non-zero or overflows 256 bytes → transient `launch_failed`, not cached, and an immediate retry with a well-behaved binary admits; the anchor killed alone while `--version` hangs → the probe process is gone within 1 s (it dies with its anchor); a fake vendor that prints a synthetic secret on stderr at startup and then reports `2.0.23` at `/api/info` → refused, and the secret appears in no file, Store row, log, diagnostic or envelope (stderr is counted only); `allow_untested:true` does not waive any of it; URL line missing or exit before it → transient; `pid` mismatch, timeout, empty catalog, 5xx → transient, not cached; wrong password → 401; no proxy or redirect |
-| OC02 namespace and credentials | Sessions with different inherited-configuration requests share one process and slot; the default request → every category `unknown` and one `config_switch_unverified` listing all six; instruction files or skills requested on → `unknown`, never `on`; instruction files requested off → same server, `unknown`; skills off → `off` by session rule and absent from the warning; the launch environment never has `OPENCODE_DISABLE_PROJECT_CONFIG`; private roots only; fresh namespace proceeds; known integration shape with a synthetic credential → `unexpected_credential_state`; known shape, none → proceeds; unknown shape → proceeds with `credential_state_unchecked`; Boolean scan: the synthetic value never appears in any byte VIA read; `GET /api/credential` never requested |
+| OC01 handshake | URL line not JSON, wrong shape, non-loopback or oversized; `/api/info` HTML, non-JSON, missing fields → incompatible, cached; a fake vendor whose server is fully compatible but whose `/api/info.version` is `2.1.0` → `submit_failed`/`handshake_refused` naming `2.1.0` and the checked set, the server retired through Host before publication, no session created and nothing prompted, cached by binary identity, and the same path replaced by a `2.0.22` binary → admitted at once; an accepted patch (`2.0.26`, `2.2.6`) → runs `untested` with `vendor_version_untested`, and `2.2.5` → `tested`; best-effort version check: a fake binary whose `--version` prints `opencode v2.1.0` → `handshake_refused` at configuration, cached, no ARM intent, the lock never taken and the namespace directory unchanged (no file created or modified), only the probe root touched; a `--version` that sleeps past 2 s, exits non-zero or overflows 256 bytes → transient `launch_failed`, not cached, and an immediate retry with a well-behaved binary admits; the anchor killed alone while `--version` hangs → the probe process is gone within 1 s (it dies with its anchor); a fake vendor that prints a synthetic secret on stderr at startup and then reports `2.1.0` at `/api/info` → refused, and the secret appears in no file, Store row, log, diagnostic or envelope (stderr is counted only); `allow_untested:true` does not waive any of it; URL line missing or exit before it → transient; `pid` mismatch, timeout, empty catalog, 5xx → transient, not cached; wrong password → 401; no proxy or redirect |
+| OC02 namespace and credentials | Sessions with different inherited-configuration requests share one process and slot; the default request → every category `unknown` and one `config_switch_unverified` listing all six; instruction files or skills requested on → `unknown`, never `on`; instruction files requested off → same server, `unknown`; skills off → `off` by session rule and absent from the warning; the launch environment never has `OPENCODE_DISABLE_PROJECT_CONFIG`; the generated configuration turns `experimental.schedules` and `experimental.artifacts` off (§4.2); a managed source on a 2.2.x generation → `managed_settings` joins the turn's warning, decided per turn from the serving generation (§4.5); private roots only; fresh namespace proceeds; known integration shape with a synthetic credential → `unexpected_credential_state`; known shape, none → proceeds; unknown shape → proceeds with `credential_state_unchecked`; Boolean scan: the synthetic value never appears in any byte VIA read; `GET /api/credential` never requested |
 | OC03 full path | Live spawn/result, background/wait, events/logs on a free model; close never deletes vendor history |
 | OC04 continuity and settings | Two-turn context answer; idle retirement then reopen with one identity read; missing or mismatching ID → `resume_mismatch`, no create; reopen settings mismatch → `SettingsMismatch` → `submit_failed`/`settings_mismatch`, not cached; just-sent readback differing → `handshake_refused`, cached under the session refusal digest: after a skills-off session's permission readback is refused, a default session with otherwise equal inputs and the same binary is admitted and runs, and a second skills-off session is refused from the cache; the server stays published throughout; variant readback: a non-default variant read back as sent; null clears it to `"default"`; a fake vendor that ignores a switch (readback still the previous variant) → `handshake_refused` for that turn, nothing prompted |
 | OC05 execution rule | Interrupt still in flight when the predecessor ends naturally blocks the successor (replays E51); predecessor terminal not yet on the stream blocks it; 400/404 and never-sent predecessors release it; a terminal before own delivery is not `protocol`; a vendor-originated execution racing dispatch is not the turn's; a driver reopened on the same generation (idle close, overflow) dispatches from the server-scoped state; leftover VIA input at reopen is cancelled once and revises nothing; `session_busy` after 30 s |
@@ -1240,7 +1365,7 @@ stands. Items that gate route enablement (L4, L5, L14) say so.
 | L10 macOS | Platform deferred | Run OC01–OC12 on macOS under the platform contract |
 | L11 new-version credential shape | A new version's `/api/integration` may change shape or carry values | Before a version joins `checked`, rerun E41's synthetic-credential probe with every other gate (L4, L5, L14) |
 | L12 other unobserved | `superseded` and `inactivity` interrupt reasons; agent `steps`; durable replay; `OPENCODE_DISABLE_AUTOUPDATE` behaviour; truncated-body handling (E56) | Probe each at the next pin review |
-| L14 (gate) server dies with its anchor | The fence (§3.2) holds only while the server keeps the parent-death signal Host set, stays the process Host spawned, and never holds `server.lock`; OC02b shows Host's side with a fake vendor, not the real server's behaviour | **Gates route enablement and every pin review.** With the pinned real OpenCode, each sample is one server generation started through the real Host launch with a test barrier, e.g. SIGSTOP of the private daemon, holding Host and the route from retiring the generation or closing its stdin, and driven to a point in its life: just after publication, during and after each spawn path (the model's tool runner, location and session shells, a project MCP stdio server, LSP when offered by the pinned configured-read probe, and a plugin spawn), after each reload the version offers (for example a project configuration change or instance disposal, where the API has one), and after a long run. At each point: (1) a scan of every readable same-uid `/proc/*/fdinfo` finds the `server.lock` flock line only on the anchor's descriptor, never on the server or any descendant; anchor, server and all descendants must be fully readable; an unreadable outsider is excluded only with verified pre-run/pre-first-generation birth and ancestry, retaining PID/start ticks, fixed comm class and errno; (2) `/api/info.pid` equals the spawned pid, and the server record names it; (3) `SIGKILL` the anchor's pid alone, never its group; (4) the server process (pid and start ticks) is gone within 1 s, and a new generation's configuration admits after its predecessor check. Step 4 after the reload points shows the parent-death signal still in force at the tested life points; it observes the effect directly, where `exe`, `comm` and the start ticks cannot (a self re-exec from a worker leaves all three unchanged). It does not prove that the server never executes from a non-leader thread (§3.2), only that no sampled point lost the signal. **Pass:** every sample. **Fail:** any server surviving its anchor, any lock line outside the anchor, or a server whose pid differs from the spawned one; OpenCode qualification then fails until resolved |
+| L14 (gate) server dies with its anchor | The fence (§3.2) holds only while the server keeps the parent-death signal Host set, stays the process Host spawned, and never holds `server.lock`; OC02b shows Host's side with a fake vendor, not the real server's behaviour | **Gates route enablement and every pin review.** With the pinned real OpenCode, each sample is one server generation started through the real Host launch with a test barrier, e.g. SIGSTOP of the private daemon, holding Host and the route from retiring the generation or closing its stdin, and driven to a point in its life: just after publication, during and after each spawn path (the model's tool runner, location and session shells, a project MCP stdio server, LSP when offered by the pinned configured-read probe, and a plugin spawn), after each reload the version offers (for example a project configuration change or instance disposal, where the API has one), and after a long run. At each point: (1) a scan of every readable same-uid `/proc/*/fdinfo` finds the `server.lock` flock line only on the anchor's descriptor, never on the server or any descendant; anchor, server and all descendants must be fully readable; an unreadable outsider is excluded only with verified pre-run/pre-first-generation birth and ancestry, retaining PID/start ticks, fixed comm class and errno; (2) `/api/info.pid` equals the spawned pid, and the server record names it; (3) `SIGKILL` the anchor's pid alone, never its group; (4) the server process (pid and start ticks) is gone within 1 s, and a new generation's configuration admits after its predecessor check. After the samples, no 2.2.x persistent-PTY daemon registration (`<namespace>/state/opencode/pty/*/service.*`) exists: that detached daemon would outlive the anchor, so one registering is a failure; a VIA session never starts it (§12 2.2.5 table, Lifecycle), and the schedule check spawn is unreachable while schedules are off (§4.2). Step 4 after the reload points shows the parent-death signal still in force at the tested life points; it observes the effect directly, where `exe`, `comm` and the start ticks cannot (a self re-exec from a worker leaves all three unchanged). It does not prove that the server never executes from a non-leader thread (§3.2), only that no sampled point lost the signal. **Pass:** every sample. **Fail:** any server surviving its anchor, any lock line outside the anchor, or a server whose pid differs from the spawned one; OpenCode qualification then fails until resolved |
 
 ### Qualification runner
 
@@ -1250,7 +1375,13 @@ does not pass any live row. Live invocation is explicitly opt-in with `--live`,
 two prebuilt VIA artifacts (`--via` for release and `--via-failpoints` for the
 test-only build), a new private `--evidence` directory in the worktree's
 scratchpad, and either `--opencode` for the verified read-only pin or `--acquire`
-for official exact-version acquisition. Both VIA hashes are recorded. Seam
+for official exact-version acquisition. `--opencode-version` chooses the
+reviewed pin (`scripts/qualify/opencode_pins.py`: 2.0.22, the default, or
+2.2.5); every version-bound check (archive anchors, binary SHA-256, E7, the
+version VIA must report) follows the chosen pin, and no other version can
+be selected. Offline self-tests run under the default pin, whose fixtures
+they model, and the run's pin is restored before acquisition. Both VIA
+hashes are recorded. Seam
 cases use the test-only build; L14 and the other gates use release VIA.
 When all three built artifacts (release VIA, failpoints VIA and
 `via-fake-agent`) are present, self-tests also run the real VIA CLI interaction
@@ -1266,12 +1397,13 @@ The runner carries `claude.py`'s cooperative same-user threat model, strict
 reply schemas, bounded loops, deferred signals, pid plus start-tick identities,
 positive stop proofs and rule that unverifiable evidence never passes. Pinned
 acquisition uses plain HTTPS, never npm/npx. Registry SHA-512 and unpacked size
-must equal the runner's reviewed constants before the archive is fetched; the
-archive SHA-512 is verified before decompression, and the packet's binary
-SHA-256 follows extraction. The reviewed unpacked size is 204482252 bytes.
+must equal the chosen pin's reviewed constants before the archive is fetched;
+the archive SHA-512 is verified before decompression, and the pin's binary
+SHA-256 follows extraction. The reviewed unpacked sizes are 204482252 bytes
+(2.0.22) and 252713371 bytes (2.2.5).
 An alternative npm platform archive needs the same reviewed archive anchors;
 unanchored GitHub fallback is disabled. A read-only binary/directory and an
-end re-hash apply. The owner's 2.0.24 on PATH stays refused. System `rg` and
+end re-hash apply. A copy on PATH is never substituted for the acquired pin. System `rg` and
 `python3` are checked before acquisition.
 
 The qualification-only password exception reads the exact password key once
@@ -1699,12 +1831,29 @@ history still exists. Inheritance is frozen by daemon configuration: requested
 states use fresh private daemons, two locations with the same fixed inheritance
 share one server, and the cross-request same-server case retains OC02 fake
 proof. No daemon reload command or new per-request CLI setting is introduced.
+On a 2.2.x pin both `config` fixtures also set
+`experimental:{schedules:true,artifacts:true}`. For each fixture's default
+request, the case checks five things. `/api/config` at the location must
+show the project document enabling both, and the last document with an
+`experimental` object (2.2.x's rule) setting both false. `POST
+/api/experimental/schedule` for the session must answer 403
+`ForbiddenError` with 2.2.5's fixed "disabled" message. `GET
+/api/experimental/artifacts` must answer the same. The mock provider must
+have been offered tools. None of the offered tool names may contain
+`schedule` or `artifact`. That check reads top-level tool names only: 2.2.x
+offers `codemode` functions, which include the schedule and artifact
+tools, behind the one top-level `execute` tool (`core/src/tool.ts`), so their
+absence there does not show they were unregistered. The evidence that both
+features are off is the effective `false` and the two exact 403 answers. On 2.0.x the case records that there is nothing to
+turn off. The anchor case then requires that no persistent-PTY daemon
+registered under any VIA state root (§13 L14).
 
 A configured fake LSP receives a custom fixture extension and an attempted
 native file-read tool call through the mock provider. Served config, the actual
 read attempt and mock receipt establish the probe; a bounded absence of its
 spawn marker records
-`lsp: not offered by pinned 2.0.22 (read trigger; 5 s readiness window)`.
+`lsp: not offered by pinned <version> (read trigger; 5 s readiness window)`,
+`<version>` being the selected pin's.
 That exception skips only L5/L14 LSP checks. A positive probe requires a read and observed LSP spawn
 in the L5 fixture and each L14 LSP sample. Missing read-attempt evidence blocks
 the probe. Other lifecycle points come from observed process/API/config evidence. An absent

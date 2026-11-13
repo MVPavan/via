@@ -33,6 +33,7 @@ import time
 import urllib.parse
 
 import opencode_safety as safety
+import opencode_pins as pins
 from opencode_safety import OwnedHTTP
 from opencode_ownership import OwnershipRegistry
 from opencode_catalog import catalog_record
@@ -796,9 +797,10 @@ class Driver:
             if not idle_exit_pending:return
             def owned_release():
                 holders=self._lock_rows()
+                # Released or held only by this daemon; /proc/locks may list it twice.
                 if set(holders)!=set(self._lock_paths()) or any(
-                        rows not in ([],[(identity.pid,'FLOCK')]) for rows in holders.values()):
-                    raise Blocked('CLI daemon generation lock ownership changed')
+                        (pid,kind)!=(identity.pid,'FLOCK') for rows in holders.values() for pid,kind in rows):
+                    self._lock_ownership_block(identity,holders)
             self._await_gone([identity],'daemon idle exit did not complete',guard=owned_release)
             alive=self.proc.alive(identity)
         if alive is not False:
@@ -861,6 +863,13 @@ class Driver:
                 result[ids[fields[5]]].append((int(fields[4]),fields[1]))
         return result
 
+    def _lock_ownership_block(self,identity,holders):
+        # Diagnostic only (via-gzw): which pids and lock kinds were seen.
+        self._record('lock-ownership-block',{'daemon_pid':identity.pid,
+            'holders':{Path(path).name:[[pid,kind] for pid,kind in rows]
+                       for path,rows in holders.items()}})
+        raise Blocked('CLI daemon generation lock ownership changed')
+
     def _locks_owned(self,pid):
         return all(rows==[(pid,'FLOCK')] for rows in self._lock_rows().values())
 
@@ -870,10 +879,9 @@ class Driver:
             if self._daemon_start_status:return  # start() verifies and registers this status.
             raise Blocked('CLI requires registered daemon generation')
         identity=self.daemon;holders=self._lock_rows()
-        if set(holders)!=set(self._lock_paths()):
-            raise Blocked('CLI daemon generation lock ownership changed')
-        if any((pid,kind)!=(identity.pid,'FLOCK') for rows in holders.values() for pid,kind in rows):
-            raise Blocked('CLI daemon generation lock ownership changed')
+        if set(holders)!=set(self._lock_paths()) or any(
+                (pid,kind)!=(identity.pid,'FLOCK') for rows in holders.values() for pid,kind in rows):
+            self._lock_ownership_block(identity,holders)
         alive=self.proc.alive(identity)
         if alive is False:
             # Only clean idle evidence can end this generation; never adopt an
@@ -1445,7 +1453,7 @@ class Driver:
             status,raw=self._request('GET','/api/info',timeout=deadline-time.monotonic())
             value=self._json(raw)
             _typed(value,{'pid':I,'version':S},'vendor info')
-            matches=value['pid']==identity.pid and value['version']=='2.0.22'
+            matches=value['pid']==identity.pid and value['version']==pins.ACTIVE.version
             self._record('vendor-info',{'status':status,'identity_version_match':matches,
                                        'body_sha256':hashlib.sha256(raw).hexdigest()})
             if not matches or status not in {200,503}:
@@ -1795,6 +1803,58 @@ class Driver:
         with os.fdopen(fd,'w') as output: json.dump(config,output,allow_nan=False)
         self._endpoint_reloads[project]={'identity':binding,'previous':previous,'expected':expected}
 
+    # Upstream 2.2.5 core/src/schedule.ts and core/src/artifact.ts DisabledError messages.
+    SCHEDULES_DISABLED='Scheduled tasks are disabled; set experimental.schedules in config'
+    ARTIFACTS_DISABLED='Artifacts are disabled; set experimental.artifacts in config'
+
+    @reply_check
+    def _experimental_features(self,target):
+        """§4.2/§13: a project enabling 2.2.x schedules and artifacts still gets neither."""
+        if type(target) is dict: target=target.get('session')
+        if not isinstance(target,str): raise Blocked('experimental observation session missing')
+        sid=self._vendor_sid(target); project=Path(self.project)
+        name=next((key for key,row in self.fixtures.items() if row['path']==project),None)
+        provider=self.mock_providers.get(name) if name is not None else None
+        if provider is None: raise Blocked('experimental observation needs an owned mock provider')
+        query=urllib.parse.urlencode({'location[directory]':str(project)})
+        config=self.vendor('GET','/api/config?'+query)
+        body=config['body']
+        entries=body.get('data') if type(body) is dict else body
+        if config['status']!=200 or type(entries) is not list:
+            raise Blocked('effective configuration sources unobservable')
+        documents=[entry.get('info') for entry in entries
+                   if type(entry) is dict and entry.get('type')=='document']
+        if any(type(info) is not dict for info in documents):
+            raise Blocked('configuration document missing info')
+        # Config.latest: the last document defining `experimental` wins whole.
+        flags=[info['experimental'] for info in documents if info.get('experimental') is not None]
+        if any(type(row) is not dict for row in flags): raise Blocked('experimental configuration shape unknown')
+        last=flags[-1] if flags else {}
+        schedule=self.vendor('POST','/api/experimental/schedule',
+                             {'sessionID':sid,'when':{'in':'24 hours'},'prompt':'VIA schedule probe'})
+        artifacts=self.vendor('GET','/api/experimental/artifacts?'+query)
+        def disabled(reply,message):
+            body=reply['body']
+            return reply['status']==403 and type(body) is dict and body.get('_tag')=='ForbiddenError' \
+                and body.get('message')==message
+        with provider._lock: offered=sorted(provider.offered_tools)
+        return {'complete':True,
+                'project_enables':any(row.get('schedules') is True and row.get('artifacts') is True
+                                      for row in flags),
+                'effective_schedules':last.get('schedules'),'effective_artifacts':last.get('artifacts'),
+                'schedule_create_disabled':disabled(schedule,self.SCHEDULES_DISABLED),
+                'artifacts_disabled':disabled(artifacts,self.ARTIFACTS_DISABLED),
+                'tools_offered':len(offered),
+                'scheduling_or_artifact_tools':[tool for tool in offered
+                                                 if 'schedule' in tool or 'artifact' in tool]}
+
+    def _pty_daemons(self):
+        """§13 L14: 2.2.x's detached persistent-PTY daemon registers under the server's state."""
+        roots={self.state,*[root.path for root in self.ownership.ordered() if root.state]}
+        found=[path for root in sorted(roots) for path in Path(root).glob(
+            'vendor/opencode/*/state/opencode/pty/*/service.*')]
+        return {'complete':True,'registrations':len(found)}
+
     def _effective_configuration(self,project):
         """§13/E54: merge only allow-listed selectors and provider configuration in memory."""
         query=urllib.parse.urlencode({'location[directory]':str(project)})
@@ -1876,7 +1936,7 @@ class Driver:
             return self._pinned_schema
         status,raw=self._request('GET','/openapi.json')
         digest=hashlib.sha256(raw).hexdigest()
-        if status!=200 or digest!='540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241':
+        if status!=200 or digest!=pins.ACTIVE.openapi_sha256:
             raise Blocked('pinned served OpenAPI differs from packet E7')
         schema=self._json(raw)
         if type(schema) is not dict or type(schema.get('paths')) is not dict:
@@ -1900,7 +1960,7 @@ class Driver:
                                   or value<0 or value>0):
             self.guard.stopped=True; raise Blocked('positive or invalid cost hard stop')
         vendor=envelope['vendor_version']
-        if vendor is not None and vendor!='2.0.22':
+        if vendor is not None and vendor!=pins.ACTIVE.version:
             self.guard.stopped=True; raise Blocked('unapproved vendor identity')
 
     def _vendor_sid(self,session):
@@ -2115,6 +2175,10 @@ class Driver:
                     'evidence_scan_complete':scan['complete'],'evidence_password_absent':scan['secret_absent'],
                     'tool_password_key_absent':all(row['password_key_absent'] for row in helpers),
                     'password_changed':self._last_rotation}
+        if kind=='experimental_features':
+            return self._experimental_features(target)
+        if kind=='pty_daemons':
+            return self._pty_daemons()
         if kind=='configuration_states':
             if type(target) is dict: target=target.get('session')
             if not isinstance(target,str): raise Blocked('configuration observation session missing')
@@ -2826,7 +2890,7 @@ class Driver:
             status,raw=self._request('GET','/api/info',client=http)
             info=self._json(raw)
             if type(info) is not dict or info.get('pid')!=identity.pid \
-                    or info.get('version')!='2.0.22' or status not in {200,503}:
+                    or info.get('version')!=pins.ACTIVE.version or status not in {200,503}:
                 raise Blocked('L11 direct identity/version mismatch')
             if status==200: return
             time.sleep(min(.02,max(0,deadline-time.monotonic())))
@@ -2915,6 +2979,7 @@ class Driver:
     def _generated_vendor_config():
         return {'$schema':'https://opencode.ai/config.json','autoupdate':False,'share':'disabled',
                 'default_agent':'via','tool_output':{'max_bytes':51200,'max_lines':2000},
+                'experimental':{'schedules':False,'artifacts':False},
                 'permission':{'*':'allow','question':'deny'},
                 'agent':{'via':{'mode':'primary','description':'VIA',
                                 'permission':{'*':'allow','question':'deny'}}}}
@@ -3066,7 +3131,8 @@ class Driver:
         """Create reviewed local mock/helpers from case descriptors, never install packages."""
         from opencode_cases import LoopbackProvider, HOSTILE_RESPONSES
         config={key:value for key,value in description.items() if key in
-                {'providers','model','agents','permissions','lsp','mcp','plugins','instructions','compaction'}}
+                {'providers','model','agents','permissions','lsp','mcp','plugins','instructions','compaction',
+                 'experimental'}}
         descriptors={'provider','response','hostile_keys','context','helper','separate_group','fake_lsp',
                      'subagent','subagent_permission','skills','instructions','large_fields','script','mcp','plugin','hook','cache_read','cache_write','script_after_setup','response_hold'}
         unknown=set(description)-set(config)-descriptors
@@ -3153,7 +3219,7 @@ class Driver:
             directory=self._directory(plugins/'via-fixture','vendor-private')
             plugin_helper=self._helper_fixture(project,'plugin')
             hook_helper=self._helper_fixture(project,'hook') if description.get('hook') else None
-            # Pinned v2.0.22 promise/plugin.ts defines {id,setup}; an absolute
+            # Pinned v2.0.22 and v2.2.5 promise/plugin.ts define {id,setup}; an absolute
             # directory/index.js is accepted by core/plugin/module.ts without npm.
             code="import { spawn } from 'node:child_process';\nexport default {\n" \
                 +" id: 'via-private-fixture',\n async setup(ctx) {\n" \
@@ -4221,7 +4287,7 @@ def fail_closed(error,reached):
                     'read_attempted':True,'readiness_checked':True,'pin_owned':True,
                     'readiness_seconds':5.0 if not spawned else time.monotonic()-beginning,
                     'readiness_elapsed_seconds':time.monotonic()-beginning,
-                    'disposition':'offered' if spawned else 'lsp: not offered by pinned 2.0.22 (read trigger; 5 s readiness window)'}
+                    'disposition':'offered' if spawned else 'lsp: not offered by pinned '+pins.ACTIVE.version+' (read trigger; 5 s readiness window)'}
         finally:
             try:
                 if prepared:
@@ -4272,13 +4338,13 @@ def fail_closed(error,reached):
         points['reload']=core and type(reload) is dict and 'requestBody' not in reload
         disposal=any('dispose' in path for path in paths)
         points['disposal']=False  # No reviewed live-pin operation recipe is implemented.
-        notes={'reload':('reload: not offered by pinned 2.0.22 (served schema)' if type(reload) is not dict
+        notes={'reload':('reload: not offered by pinned '+pins.ACTIVE.version+' (served schema)' if type(reload) is not dict
                          else 'reload: deferred; offered schema has no reviewed held-pin recipe'),
                'disposal':('disposal: deferred; offered operation has no reviewed held-pin recipe' if disposal
-                           else 'disposal: not offered by pinned 2.0.22 (served schema)')}
+                           else 'disposal: not offered by pinned '+pins.ACTIVE.version+' (served schema)')}
         return {'source_schema_proven':True,'points':points,'lsp_probe':probe,'notes':notes,
                 'optional_offered':{'reload':type(reload) is dict,'disposal':disposal},
-                'schema_sha256':'540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241'}
+                'schema_sha256':pins.ACTIVE.openapi_sha256}
 
     def _bounded_probe(self,item,limit):
         if type(limit) is not int or not 0<limit<=12: raise Blocked('probe attempt cap invalid')

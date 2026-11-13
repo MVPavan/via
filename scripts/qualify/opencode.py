@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Maintainer qualification of pinned OpenCode 2.0.22 (vendor packet §13).
+"""Maintainer qualification of a pinned OpenCode version (vendor packet §13).
 
 Import and --self-test are offline. Live execution is separately opt-in and uses
 only the frozen anonymous free model or labelled owned loopback mocks. Supply
 prebuilt release and test-failpoints VIA binaries; this runner never builds VIA.
-No candidate on PATH is substituted for the packet's pinned binary.
+No candidate on PATH is substituted for the packet's pinned binary. The pinned
+version is chosen with --opencode-version from opencode_pins (default 2.0.22).
 """
 
 import argparse
@@ -23,6 +24,7 @@ import time
 import unittest
 
 import opencode_cases as cases
+import opencode_pins as pins
 import opencode_safety as safety
 import opencode_runroot as runroots
 import opencode_diagnostic as diagnostic
@@ -47,15 +49,16 @@ FAKE_GATE_TESTS = (
 FAKE_GATES = ("fmt", "clippy", "clippy-failpoints", "nextest-default", "nextest-failpoints",
               "layers", "harness-literals", "deny-cached", "release-build", "release-features",
               "diff-check")
-VERSION = "2.0.22"
-E7_SHA256 = "540fdf565da27de9df69b6c3864582344e74ac4ffa225c283b289481d215d241"
+VERSION = pins.ACTIVE.version
+E7_SHA256 = pins.ACTIVE.openapi_sha256
 TEST_MODULES = ("opencode_safety_tests", "opencode_cases_tests", "opencode_driver_tests", "opencode_readiness_tests",
                 "opencode_barrier_tests", "opencode_runtime_tests", "opencode_tests", "opencode_ownership_tests", "opencode_via_tests",
                 "opencode_reply_tests", "opencode_review_tests", "opencode_config_tests", "opencode_isolation_tests",
                 "opencode_event_tests", "opencode_runroot_tests", "opencode_daemon_tests", "opencode_c1_tests",
                 "opencode_diagnostic_tests", "opencode_round31_tests", "opencode_lockscan_tests", "opencode_round44_tests",
                 "opencode_eventbound_tests", "opencode_ocr1_tests",
-                "opencode_mock_policy_tests", "opencode_ocr2_tests", "opencode_anchor_tests")
+                "opencode_mock_policy_tests", "opencode_ocr2_tests", "opencode_anchor_tests",
+                "opencode_pins_tests")
 _ACQUISITION_ROOT = None
 
 
@@ -68,7 +71,18 @@ def test_identity(value):
 
 
 def self_test():
-    """Run offline checks, including the optional real-VIA/scripted-fake audit (§13)."""
+    """Run offline checks, including the optional real-VIA/scripted-fake audit (§13).
+
+    The offline fixtures model the default pin; the run's own pin is restored after."""
+    run_pin = pins.ACTIVE.version
+    select_pin(pins.DEFAULT)
+    try:
+        return _self_test()
+    finally:
+        select_pin(run_pin)
+
+
+def _self_test():
     suite = unittest.TestSuite()
     audit = importlib.import_module('opencode_via_tests')
     audit.CLEANUP_PROOFS.clear()
@@ -101,6 +115,8 @@ def arguments(argv=None):
     parser.add_argument("--via-failpoints", type=Path)
     parser.add_argument("--opencode", type=Path, help="separately acquired read-only pinned binary")
     parser.add_argument("--acquire", action="store_true", help="fetch the official pin in private HOME")
+    parser.add_argument("--opencode-version", choices=sorted(pins.PINS), default=pins.DEFAULT,
+                        help="the reviewed pin to qualify")
     parser.add_argument("--evidence", type=Path, help="new private worktree scratchpad directory")
     parser.add_argument("--fake-gate-manifest", type=Path, default=FAKE_GATE_MANIFEST,
                         help="saved fake gates bound to both VIA builds and current Rust source")
@@ -343,8 +359,18 @@ def runner_source_manifest():
     return {'sha256': digest, 'files': files}
 
 
+def select_pin(version):
+    """Make one reviewed pin the run's pin before any acquisition or start (§13)."""
+    global VERSION, E7_SHA256
+    pin = pins.select(version)
+    VERSION, E7_SHA256 = pin.version, pin.openapi_sha256
+    return pin
+
+
 def main(argv=None):
     args = arguments(argv)
+    if not args.self_test:
+        select_pin(getattr(args, 'opencode_version', pins.DEFAULT))
     if args.self_test:
         failures, count = self_test()
         print(json.dumps({"self_test": "pass" if not failures else "fail", "tests": count,

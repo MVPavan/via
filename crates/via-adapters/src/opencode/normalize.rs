@@ -503,13 +503,24 @@ fn model_progress() -> Observation {
     })
 }
 
+/// The usage-limit error types (§12): `provider.quota` and its 2.2.x
+/// refinements, typed ahead of the 429 status a limit carries.
+const BUDGET_CODES: [&str; 6] = [
+    "provider.quota",
+    "provider.free-limit",
+    "provider.go-limit",
+    "provider.budget-limit",
+    "provider.model-budget-limit",
+    "provider.chatgpt-limit",
+];
+
 fn class_hint(error: &VendorError) -> ClassHint {
     if matches!(error.status, Some(401 | 403)) || error.code == "provider.auth" {
         ClassHint::Auth
+    } else if BUDGET_CODES.contains(&error.code.as_str()) {
+        ClassHint::BudgetExceeded
     } else if error.status == Some(429) || error.code == "provider.rate-limit" {
         ClassHint::RateLimit
-    } else if error.code == "provider.quota" {
-        ClassHint::BudgetExceeded
     } else {
         ClassHint::VendorError
     }

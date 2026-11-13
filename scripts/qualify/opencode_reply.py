@@ -23,6 +23,9 @@ VENDOR_ERROR_NAMES = frozenset({'provider.auth','provider.rate-limit','provider.
     'provider.invalid-request','provider.unsupported-operation','provider.no-route',
     'provider.timeout','provider.unknown','provider.error','aborted','unknown',
     'permission.rejected','tool.execution','tool.interrupted',
+    # 2.2.5 additions (core/src/session/to-session-error.ts, runner/publish-llm-event.ts).
+    'provider.free-limit','provider.go-limit','provider.budget-limit',
+    'provider.model-budget-limit','provider.chatgpt-limit','tool.input-incomplete',
     # Hash-verified 2.0.22 SessionV1 error union at executable offset 144406910.
     'MessageOutputLengthError','ProviderAuthError','MessageAbortedError',
     'StructuredOutputError','APIError','ContextOverflowError','ContentFilterError',

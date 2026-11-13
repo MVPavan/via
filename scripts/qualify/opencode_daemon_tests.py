@@ -165,6 +165,26 @@ class DaemonGenerationTests(unittest.TestCase):
                     d.via(['daemon','status'])
                 d.execute.assert_called_once();d.start.assert_not_called()
 
+    def test_idle_exit_guard_rejects_only_another_holder(self):
+        # Live attempt 9 (via-w4a): store.lock listed the exiting daemon's pid
+        # twice; no successor held it. The guard matches _bind_cli_generation.
+        cases=(([],None),([(123,'FLOCK')],None),([(123,'FLOCK'),(123,'FLOCK')],None),
+               ([(123,'FLOCK'),(125,'FLOCK')],'lock ownership changed'),
+               ([(123,'POSIX')],'lock ownership changed'))
+        for rows,error in cases:
+            with self.subTest(rows=rows),tempfile.TemporaryDirectory(prefix='via-oc-daemon-') as root:
+                d,_=self.fixture(root);d.proc.alive.return_value=True
+                d._lock_rows=mock.Mock(return_value={path:rows for path in d._lock_paths()})
+                def gone(_identities,_reason,*,guard):
+                    guard();d.proc.alive.return_value=False
+                d._await_gone=mock.Mock(side_effect=gone)
+                if error is None:
+                    d._refresh_daemon(restart=False,idle_exit_pending=True)
+                    self.assertIsNone(d.daemon)
+                else:
+                    with self.assertRaisesRegex(safety.Blocked,error):
+                        d._refresh_daemon(restart=False,idle_exit_pending=True)
+
     def test_stopped_daemon_fd_snapshot_skips_closed_entries_and_keeps_identity_checks(self):
         with tempfile.TemporaryDirectory(prefix='via-oc-daemon-') as root:
             d,_=self.fixture(root)

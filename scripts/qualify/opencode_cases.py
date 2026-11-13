@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import http.server
 import json
+import opencode_pins as pins
 import math
 import secrets
 import socket
@@ -254,7 +255,7 @@ class DriverAdapter:
             if member(raw, "status", int) != 200:
                 raise EvidenceUnavailable("owned server info unavailable")
             info = member(raw, "body", dict)
-            if member(info, "version", str) != "2.0.22":
+            if member(info, "version", str) != pins.ACTIVE.version:
                 raise QualificationFailure("checked vendor info version changed")
             return {"pid": member(info, "pid", int)}
         if operation == "lsp_probe":
@@ -405,7 +406,7 @@ def turn(driver: CaseDriver, project: str, prompt: str, *, session=None,
 def completed(case: Case, result: dict, *, public=False) -> dict:
     envelope = member(result, "envelope", dict)
     case.check("completed terminal envelope", member(envelope, "state", str) == "completed")
-    case.check("checked vendor version", member(envelope, "vendor_version", str) == "2.0.22")
+    case.check("checked vendor version", member(envelope, "vendor_version", str) == pins.ACTIVE.version)
     member(envelope, "vendor_session_id", str)
     member(envelope, "final_text", str)
     model = member(result, "model", str)
@@ -596,7 +597,7 @@ def usage_ledger(events: list, session: str, execution: str, input_id: str) -> d
         if kind not in {"session.step.ended", "session.step.failed",
                         "session.compaction.ended", "session.compaction.failed"}:
             continue
-        # 2.0.22 carries assistant/inbox keys, not a universal executionID.
+        # 2.0.22 and 2.2.5 carry assistant/inbox keys, not a universal executionID.
         # Ownership is the delivered-input-to-terminal interval (§7.1). If a
         # future vendor supplies an execution key it must agree, never replace
         # the mandatory interval evidence.
@@ -682,7 +683,12 @@ def case_auth(driver: CaseDriver, case: Case) -> None:
 
 def case_config(driver: CaseDriver, case: Case) -> None:
     expected_categories = {"agents", "hooks", "instruction_files", "mcp_servers", "plugins", "skills"}
-    projects = [fixture(driver, name, provider="mock") for name in ("config-a", "config-b")]
+    # §4.2: both projects enable the 2.2.x schedules and artifacts VIA turns off.
+    projects = [fixture(driver, name, provider="mock",
+                        experimental={"schedules": True, "artifacts": True})
+                for name in ("config-a", "config-b")]
+    if pins.ACTIVE.version.startswith("2.0."):
+        case.limitations.append("2.0.x has no schedules or artifacts to turn off.")
     case.limitations.append("Changing inheritance uses a fresh private daemon because C1 spawn/resume "
                             "have no inheritance override and daemon config has no reload. "
                             "Cross-request server sharing remains OC02 fake proof.")
@@ -713,11 +719,28 @@ def case_config(driver: CaseDriver, case: Case) -> None:
             expected_warning = expected_categories - ({"skills"} if requested.get("skills") == "off" else set())
             case.check("warning lists exact unknown categories",
                        {member(row, "category", str) for row in categories} == expected_warning)
+            if not requested and not pins.ACTIVE.version.startswith("2.0."):
+                experimental_off(case, driver.execute("experimental_features",
+                                                      session=result["session_id"]))
             identity = driver.execute("owned_server_identity")
             current = member(identity, "pid", int)
             if pid is not None:
                 case.check("two locations with fixed inheritance share same server", current == pid)
             pid = current
+
+
+def experimental_off(case: Case, observed: dict) -> None:
+    """§4.2: VIA's configuration outranks a project enabling 2.2.x schedules/artifacts."""
+    case.check("project enables schedules and artifacts", member(observed, "project_enables", bool))
+    for key in ("effective_schedules", "effective_artifacts"):
+        if key not in observed:
+            raise EvidenceUnavailable("missing " + key)
+        case.check(key + " false", observed[key] is False)
+    case.check("schedule creation disabled", member(observed, "schedule_create_disabled", bool))
+    case.check("artifacts disabled", member(observed, "artifacts_disabled", bool))
+    case.check("tools offered", member(observed, "tools_offered", int) > 0)
+    case.check("no schedule or artifact tool offered",
+               member(observed, "scheduling_or_artifact_tools", list) == [])
 
 
 HOSTILE_RESPONSES = ("error", "malformed", "oversized", "truncated")
@@ -784,6 +807,8 @@ class LoopbackProvider:
         self.script = [] if script is None else list(script)
         self.script_cursor = 0
         self.scripted_tools = set()
+        # Names of the tools requests offered (§4.2: no 2.2.x schedule/artifact tool).
+        self.offered_tools = set()
         self.read_calls = []
         self.retain_exchanges = retain_exchanges
         self._exchanges = []
@@ -1007,6 +1032,13 @@ class LoopbackProvider:
                         # cannot consume a primary tool recipe. Their physical
                         # requests still consume the shared admission budget.
                         scripted = None
+                        if type(value.get("tools")) is list:
+                            with provider._lock:
+                                for item in value["tools"][:256]:
+                                    function = item.get("function") if type(item) is dict else None
+                                    name = function.get("name") if type(function) is dict else None
+                                    if type(name) is str and len(name) <= 128 and len(provider.offered_tools) < 256:
+                                        provider.offered_tools.add(name)
                         if not summary and value.get("tools") and provider.script_cursor < len(provider.script):
                             scripted = provider.script[provider.script_cursor]
                             provider.script_cursor += 1
@@ -1279,7 +1311,8 @@ def checked_lsp_probe(case: Case, raw: dict) -> bool:
     if not 0 <= seconds <= 5:
         raise EvidenceUnavailable("LSP readiness probe exceeds its bound")
     spawned = member(raw, "spawned", bool)
-    expected = "offered" if spawned else "lsp: not offered by pinned 2.0.22 (read trigger; 5 s readiness window)"
+    expected = "offered" if spawned else ("lsp: not offered by pinned " + pins.ACTIVE.version
+                                          + " (read trigger; 5 s readiness window)")
     if member(raw, "disposition", str) != expected:
         raise EvidenceUnavailable("LSP disposition disagrees with the configured-read probe")
     if not spawned and expected not in case.limitations:
@@ -1735,6 +1768,11 @@ def case_anchor(driver: CaseDriver, case: Case) -> None:
         case.check("positive predecessor admission", member(successor, "admitted", bool))
         case.check("no parallel server", member(successor, "parallel_servers", int) == 0)
         case.check("password changed in memory", member(successor, "password_changed", bool))
+    # §13 L14: the samples cover every server spawn path a VIA session reaches;
+    # 2.2.x's detached persistent-PTY daemon starts only on an HTTP terminal
+    # create VIA never sends, and none registered.
+    pty = driver.execute("pty_daemons")
+    case.check("no persistent-PTY daemon registered", member(pty, "registrations", int) == 0)
     # SIGPIPE on stderr is an alternate death cause when the anchor's read end
     # closes. Every sample records this limit. A negative fake writes to stderr
     # after anchor death with SIGPIPE ignored and must still survive the window.

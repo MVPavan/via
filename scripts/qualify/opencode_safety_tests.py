@@ -925,6 +925,13 @@ class SafetyTests(unittest.TestCase):
         self.assertEqual(stderr.getvalue(), b"blocked\n")
 
 
+    def test_fetch_worker_starts_isolated_as_the_supervisor_runs_it(self):
+        # via-w4a: `-I -S` leaves sibling modules off the path; the worker must still start.
+        result = subprocess.run([str(safety._known_interpreter()), "-I", "-S",
+                                 str(Path(safety.__file__).resolve()), "--fetch-worker"],
+                                input=b"{}", capture_output=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, b"", b"blocked\n"))
+
     def test_supervised_fetch_reaps_blocked_dns_worker(self):
         started = time.monotonic()
         self.assertBlocked(lambda: self.supervised_fake("import time; time.sleep(10)"), 'supervised official fetch absolute deadline exceeded')
@@ -1066,6 +1073,26 @@ class SafetyTests(unittest.TestCase):
             self.assertBlocked(wrong_stop, "positive cost hard stop")
 
 
+    def test_a_descriptor_closed_after_its_fdinfo_open_names_the_file(self):
+        # Live L14 (via-w4a run5): read(), not open(), returned ENOENT, without a filename.
+        (self.root/'proc/71/fdinfo').mkdir()
+        (self.root/'proc/71/fdinfo/8').write_bytes(b'flags: 01\n')
+        class Closed:
+            def __enter__(self): return self
+            def __exit__(self,*_args): return False
+            def read(self,_limit): raise FileNotFoundError(safety.errno.ENOENT,'FAKE closed descriptor')
+        real,opened=safety.os.fdopen,[]
+        def fdopen(descriptor,mode):
+            opened.append(descriptor)
+            # The identity check's stat read stays real; the fdinfo read closes.
+            return Closed() if len(opened)==2 else real(descriptor,mode)
+        with mock.patch.object(safety.os,'fdopen',side_effect=fdopen):
+            with self.assertRaises(safety.Blocked) as caught:
+                self.proc.read(self.identity,'fdinfo/8')
+        safety.os.close(opened[1])
+        cause=caught.exception.__cause__
+        self.assertEqual((cause.errno,cause.filename),(safety.errno.ENOENT,'fdinfo/8'))
+
     def test_owned_listener_skips_a_descriptor_closed_after_listing(self):
         directory=self.root/'proc/71'
         (directory/'fd').mkdir(); (directory/'net').mkdir()
@@ -1081,6 +1108,17 @@ class SafetyTests(unittest.TestCase):
                 with mock.patch.object(safety.os,'listdir',return_value=['8','7']), \
                      mock.patch.object(safety.os,'readlink',side_effect=observed):
                     self.assertEqual(self.proc.listener(self.identity),'http://127.0.0.1:4660')
+
+    def test_owned_listener_reads_a_busy_hosts_socket_table(self):
+        # net/tcp lists the whole namespace; a busy host passes PROC_BYTES.
+        directory=self.root/'proc/71'
+        (directory/'fd').mkdir(); (directory/'net').mkdir()
+        (directory/'fd/7').symlink_to('socket:[7788]')
+        filler='9: 0100007F:0050 0100007F:9999 01 0:0 00:0 0 1000 0 1\n'
+        rows=filler*(safety.PROC_BYTES//len(filler)+1)
+        (directory/'net/tcp').write_text(
+            'header\n'+rows+'0: 0100007F:1234 00000000:0000 0A 0:0 00:0 0 1000 0 7788\n')
+        self.assertEqual(self.proc.listener(self.identity),'http://127.0.0.1:4660')
 
     def test_owned_listener_closed_only_descriptor_is_pending(self):
         directory=self.root/'proc/71'

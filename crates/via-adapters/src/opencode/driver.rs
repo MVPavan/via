@@ -578,6 +578,7 @@ async fn set_up(
     }
     facts.saw_version(&server_facts.version);
     unchecked_credentials(facts, &server_facts).await?;
+    managed_settings(facts, &server_facts).await?;
     let variant_checked = facts.driver.state().identity.is_none();
     if variant_checked && let Some(variant) = &settings.variant {
         effort_offered(facts, &server, settings, variant).await?;
@@ -704,6 +705,17 @@ async fn unchecked_credentials(facts: &Turn<'_>, server: &ServerFacts) -> Result
             data: None,
         }))
         .await
+}
+
+/// §4.5: every turn whose serving generation loads a managed source that
+/// exists at this turn carries `config_switch_unverified` naming
+/// `managed_settings`, decided from that generation's handshake version.
+async fn managed_settings(facts: &Turn<'_>, server: &ServerFacts) -> Result<(), Box<TurnEnd>> {
+    let Some(warning) = plan::managed_warning(&server.version, &facts.session.adapter.managed)
+    else {
+        return Ok(());
+    };
+    facts.emit(Observation::Warning(warning)).await
 }
 
 /// §7.2, §8: request accounting survives cancellation and driver replacement.

@@ -191,6 +191,8 @@ fn assemble(
     {
         warnings.push(Warning::CANCEL_CLEANUP_UNCERTAIN);
     }
+    // A turn's own `config_switch_unverified` joins the session's.
+    Warning::merge_switches(&mut warnings);
     // Design §6.4: one entry per code; a repeated code keeps its first.
     let mut codes = std::collections::HashSet::new();
     warnings.retain(|warning| codes.insert(warning.code()));

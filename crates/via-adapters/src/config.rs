@@ -307,6 +307,10 @@ pub struct AdapterConfig {
     env: BootstrapEnv,
     fake: Option<FakeFixture>,
     harnesses: HarnessSettings,
+    /// Test builds: the directory standing in for `OpenCode`'s managed
+    /// settings (`vendors/opencode.md` §4.5); the host's otherwise.
+    #[cfg(feature = "test-failpoints")]
+    opencode_managed: Option<std::path::PathBuf>,
 }
 
 impl AdapterConfig {
@@ -353,7 +357,38 @@ impl AdapterConfig {
             env,
             fake,
             harnesses,
+            #[cfg(feature = "test-failpoints")]
+            opencode_managed: None,
         })
+    }
+
+    /// Test builds: `system` stands in for `OpenCode`'s managed settings
+    /// directory, and no preferences root is looked at.
+    #[cfg(feature = "test-failpoints")]
+    #[must_use]
+    pub fn with_opencode_managed(mut self, system: std::path::PathBuf) -> Self {
+        self.opencode_managed = Some(system);
+        self
+    }
+
+    /// Where `OpenCode`'s managed settings are looked for: the host's,
+    /// except where a test build substitutes its own.
+    #[cfg_attr(
+        not(feature = "test-failpoints"),
+        expect(
+            clippy::unused_self,
+            reason = "only a test build substitutes the sources"
+        )
+    )]
+    pub(crate) fn opencode_managed(&self) -> crate::opencode::ManagedSources {
+        #[cfg(feature = "test-failpoints")]
+        if let Some(system) = &self.opencode_managed {
+            return crate::opencode::ManagedSources {
+                system: system.clone(),
+                preferences: None,
+            };
+        }
+        crate::opencode::ManagedSources::host()
     }
 
     /// The bootstrap environment captured at daemon start.

@@ -37,7 +37,15 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
-PINNED_SHA256 = "32cf5aa0a69a650e36277e3315d189835ddc79fb9aa1d0aef5025be5af5ad122"
+if __name__ == "__main__":
+    # The isolated fetch worker (`python3 -I -S`, below) has no sibling modules on
+    # its path and needs no pin.
+    pins = None
+else:
+    import opencode_pins as pins
+
+# The run's reviewed pin (opencode_pins.select sets these for another version).
+PINNED_SHA256 = pins.ACTIVE.binary_sha256 if pins else None
 # §13: public cancellation names only a system interpreter and a project-relative helper.
 CANCEL_HELPER_COMMAND = '/usr/bin/python3 .opencode/tool-helper.py'
 # §13: helper diagnostics are closed labels; exception messages/paths are never retained.
@@ -47,11 +55,10 @@ HELPER_EXCEPTION_CLASSES = frozenset({'PermissionError','FileNotFoundError','Pro
     'ChildProcessError','NotADirectoryError','IsADirectoryError','TimeoutError','ZeroDivisionError'})
 HELPER_FAILURE_STEPS = frozenset({'initialization','fork','session','identity','readiness',
                                 'protocol','barrier','release','complete'})
-NPM_URL = "https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.0.22.tgz"
+NPM_URL = pins.ACTIVE.npm_url if pins else None
 # Packet §§2, 13 qualification acquisition: reviewed unpacked archive size.
-NPM_UNPACKED_SIZE = 204482252
-NPM_SHA512 = ("DlV1qgEDDnVqpTWMPqv7tCHCcXodzZBFaMcxjsiYdY6E5gHH2Q68JfasVksyQ1n"
-              "u6m1887WQKGhOsepE+oKyYw==")
+NPM_UNPACKED_SIZE = pins.ACTIVE.npm_unpacked_size if pins else None
+NPM_SHA512 = pins.ACTIVE.npm_sha512 if pins else None
 # Qualification plan acquisition and packet §9 observation bounds.
 ARCHIVE_BYTES = 256 * 1024 * 1024
 # Packet §13 embedded-runtime search: bounded file, windows, candidates and time.
@@ -61,6 +68,8 @@ EMBEDDED_SEARCH_SEED = 256
 EMBEDDED_SEARCH_CANDIDATES = 1024
 EMBEDDED_SEARCH_SECONDS = 30
 PROC_BYTES = 256 * 1024
+# net/tcp lists every socket in the host namespace, not one process (~150 B each).
+NET_TCP_BYTES = 16 * 1024 * 1024
 HTTP_BYTES = 16 * 1024 * 1024
 # Qualification §13 OC01: bound route normalization work and ambiguity.
 API_PATH_BYTES = 8 * 1024
@@ -262,7 +271,12 @@ class ProcReader:
         with self.opened(identity) as fd:
             try:
                 with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd), "rb") as file:
-                    raw = file.read(limit + 1)
+                    try:
+                        raw = file.read(limit + 1)
+                    except OSError as error:
+                        # Name the file as an open error does: an fdinfo whose
+                        # descriptor closed after the open reads ENOENT.
+                        raise OSError(error.errno, error.strerror, name) from error
             except OSError as error:
                 raise Blocked("owned process observation unreadable") from error
             if len(raw) > limit:
@@ -333,7 +347,7 @@ class ProcReader:
                     os.close(socket_fd)
             except OSError as error:
                 raise Blocked("owned listener descriptor evidence unavailable") from error
-        raw = self.read(identity, "net/tcp")
+        raw = self.read(identity, "net/tcp", limit=NET_TCP_BYTES)
         candidates = set()
         for line in raw.decode("ascii", "strict").splitlines()[1:]:
             fields = line.split()
@@ -486,8 +500,9 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def verify_binary(path, expected_sha=PINNED_SHA256, expected_size=None):
+def verify_binary(path, expected_sha=None, expected_size=None):
     """Check immutable dedicated binary/directory and pin before any start (§2)."""
+    expected_sha = expected_sha or PINNED_SHA256
     path = Path(path)
     try:
         info = path.lstat()
@@ -509,7 +524,7 @@ def verify_binary(path, expected_sha=PINNED_SHA256, expected_size=None):
             "device": info.st_dev, "inode": info.st_ino}
 
 
-def verify_daemon_program(config, pinned, expected_sha=PINNED_SHA256, expected_size=None):
+def verify_daemon_program(config, pinned, expected_sha=None, expected_size=None):
     """Explicit daemon harness program must resolve to the pin before every start."""
     if not isinstance(config, dict):
         try:
@@ -797,10 +812,13 @@ def _fetch_worker():
         return 2
 
 
-def extract_pinned_npm(archive, directory, *, integrity=NPM_SHA512,
-                       unpacked_size=NPM_UNPACKED_SIZE, expected_sha=PINNED_SHA256,
+def extract_pinned_npm(archive, directory, *, integrity=None,
+                       unpacked_size=None, expected_sha=None,
                        binary_name="package/bin/opencode"):
     """Verify SHA-512 before bounded regular-entry extraction, then packet SHA-256."""
+    integrity = NPM_SHA512 if integrity is None else integrity
+    unpacked_size = NPM_UNPACKED_SIZE if unpacked_size is None else unpacked_size
+    expected_sha = expected_sha or PINNED_SHA256
     if not isinstance(integrity, str) or integrity.removeprefix("sha512-") != NPM_SHA512 \
             or type(unpacked_size) is not int or unpacked_size != NPM_UNPACKED_SIZE:
         raise Blocked("npm metadata does not match reviewed pin")
@@ -849,8 +867,9 @@ def extract_pinned_npm(archive, directory, *, integrity=NPM_SHA512,
     return binary_path
 
 
-def extract_pinned_release(archive, directory, *, expected_sha=PINNED_SHA256, archive_sha512=None):
+def extract_pinned_release(archive, directory, *, expected_sha=None, archive_sha512=None):
     """Only a separately reviewed pre-parse archive hash admits release extraction."""
+    expected_sha = expected_sha or PINNED_SHA256
     if not archive_sha512:
         raise Blocked("official release pre-parse hash required")
     if not isinstance(archive_sha512, str) or base64.b64encode(

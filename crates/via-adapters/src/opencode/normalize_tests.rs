@@ -711,6 +711,22 @@ fn oc03_terminal_finish_and_oc11_class_hints_never_use_vendor_messages() {
         ("provider.rate-limit", None, ClassHint::RateLimit),
         ("unknown", Some(429), ClassHint::RateLimit),
         ("provider.quota", None, ClassHint::BudgetExceeded),
+        // 2.2.x usage limits are quota failures, typed before any 429
+        // status they carry (§12; 2.2.5 `to-session-error.ts`).
+        ("provider.quota", Some(429), ClassHint::BudgetExceeded),
+        ("provider.free-limit", Some(429), ClassHint::BudgetExceeded),
+        ("provider.go-limit", Some(429), ClassHint::BudgetExceeded),
+        ("provider.budget-limit", None, ClassHint::BudgetExceeded),
+        (
+            "provider.model-budget-limit",
+            None,
+            ClassHint::BudgetExceeded,
+        ),
+        (
+            "provider.chatgpt-limit",
+            Some(429),
+            ClassHint::BudgetExceeded,
+        ),
         ("provider.no-route", None, ClassHint::VendorError),
     ] {
         let failed = normalizer
