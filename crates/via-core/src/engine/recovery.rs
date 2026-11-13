@@ -150,7 +150,11 @@ impl Engine {
     /// A durably `closing` session is finished before admission (design §4
     /// "Restart"): its queued turns are cancelled with cause `close`, then
     /// `Closed` commits after its lane ended and one bounded absence check
-    /// ([`Engine::finish_restart_close`]).
+    /// ([`Engine::finish_restart_close`]). Open tree operations are
+    /// replayed before both (ownership §8.2 step 2,
+    /// [`Engine::replay_tree_ops`]), and the sessions a tree close targets
+    /// or selects are left out of that completion, their stop winning over
+    /// expiry.
     ///
     /// Ownership §8.2 step 3: a queued turn of a tree whose deadline has
     /// passed, with no durable stop (its session is not `closing`) and not
@@ -171,8 +175,19 @@ impl Engine {
     /// the `unknown` barrier (C1 P6) holds for every turn behind it, across
     /// restarts too.
     pub async fn hand_off_queued(&self) -> Result<Handoff, String> {
-        let mut handoff = Handoff::default();
-        let closing = self.closing_on_disk().await?;
+        // Ownership §8.2 step 2: open tree operations first, so a tree's
+        // sessions close deepest first and the queued turns an operation
+        // stops are cancelled with its cause before step 3's expiry; the
+        // generic pass below leaves out every session a tree close targets
+        // or selects.
+        let replayed = self.replay_tree_ops().await?;
+        let mut handoff = Handoff {
+            cancelled: replayed.cancelled,
+            closed: replayed.closed,
+            ..Handoff::default()
+        };
+        let mut closing = self.closing_on_disk().await?;
+        closing.retain(|session| !replayed.excluded.contains(session));
         let mut trees = super::deadline::StartTrees::default();
         let mut after = None;
         loop {
@@ -202,18 +217,19 @@ impl Engine {
                         .as_ref()
                         .is_none_or(|cancel| cancel.cleanup != "pending")
                 });
-                let close = closing.contains(&session);
+                // A session a replayed tree close still owns is durably
+                // `closing` too: its stop wins over expiry (§8.2 step 3).
+                let close = closing.contains(&session) || replayed.excluded.contains(&session);
                 let cause = close.then(|| (CancelCause::Close, rfc3339(SystemTime::now())));
+                // Ownership §8.2 step 3, after step 2's replay: expiry.
                 if !cancel && !close && trees.expire(self, &session, turn).await? {
                     handoff.expired += 1;
                     continue;
                 }
                 if cancel || close {
-                    if self.frozen_row_corrupt(&session, turn, false).await? {
-                        self.cancel_unreadable_turn(&session, turn, cause).await?;
-                        handoff.cancelled += 1;
-                        continue;
-                    }
+                    self.restart_cancel(&session, turn, cause).await?;
+                    handoff.cancelled += 1;
+                    continue;
                 } else if !predecessors.unresolved
                     && unknown.is_none()
                     && self.frozen_row_corrupt(&session, turn, true).await?
@@ -226,31 +242,11 @@ impl Engine {
                 self.unresolved.receipt(&session, turn);
                 self.active.fetch_add(1, Ordering::AcqRel);
                 self.queued.fetch_add(1, Ordering::AcqRel);
-                if cancel || close {
-                    if !matches!(
-                        self.cancel_queued(
-                            &slot,
-                            &session,
-                            (turn, Owner::Dispatcher),
-                            false,
-                            cause
-                        )
-                        .await,
-                        Cancelled::Committed(_)
-                    ) {
-                        return Err(format!(
-                            "store_error: queued turn {session}/{} could not be cancelled",
-                            turn.get()
-                        ));
-                    }
-                    handoff.cancelled += 1;
-                } else {
-                    if slot.enqueue(turn) {
-                        self.request_start(session.clone());
-                    }
-                    trees.enqueued(&session);
-                    handoff.enqueued += 1;
+                if slot.enqueue(turn) {
+                    self.request_start(session.clone());
                 }
+                trees.enqueued(&session);
+                handoff.enqueued += 1;
             }
             if !full {
                 break;
@@ -262,8 +258,43 @@ impl Engine {
                 handoff.closed += 1;
             }
         }
+        // Ownership §8.2 step 5: owners resume once admission opens: the
+        // tree operations replay left open get their owner tasks, and each
+        // tree with a deadline ahead and work handed to dispatch its timer.
+        self.start_replayed(replayed.owners).await;
         trees.arm(self);
         Ok(handoff)
+    }
+
+    /// Commits a queued turn the restart cancels `queued → cancelled` with
+    /// `cause` (C1 P6, its session's close, or a tree operation's replay,
+    /// ownership §8.2): through the dispatcher's cancellation, or from its
+    /// committed history when Store cannot read its row. Not certainly
+    /// durable, it fails startup.
+    pub(super) async fn restart_cancel(
+        &self,
+        session: &SessionId,
+        turn: TurnNumber,
+        cause: Option<(CancelCause, String)>,
+    ) -> Result<(), String> {
+        if self.frozen_row_corrupt(session, turn, false).await? {
+            return self.cancel_unreadable_turn(session, turn, cause).await;
+        }
+        let slot = self.slot_for(session);
+        self.unresolved.receipt(session, turn);
+        self.active.fetch_add(1, Ordering::AcqRel);
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        if !matches!(
+            self.cancel_queued(&slot, session, (turn, Owner::Dispatcher), false, cause)
+                .await,
+            Cancelled::Committed(_)
+        ) {
+            return Err(format!(
+                "store_error: queued turn {session}/{} could not be cancelled",
+                turn.get()
+            ));
+        }
+        Ok(())
     }
 
     /// Whether `turn`'s queued row holds a frozen value that is present but

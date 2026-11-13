@@ -61,8 +61,7 @@ fn o1_a_failed_root_closure_writes_none_of_its_parts() {
                 node: Node::Root(root.clone()),
                 kind: TreeOpKind::Close(CloseMode::Force),
                 key: None,
-                deadline_ms: 10,
-                created_ms: 2,
+                after_ms: 8,
             })
             .await
             .unwrap();

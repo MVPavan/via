@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use via_store::{
-    Bounds, ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, EXPIRY_STOPPED, Node,
-    ResumeRecord, RootId, RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError,
-    SubmissionGate, SubmissionRecord, TerminalRecord, TreeGuard, TreeLimits, TreeOpIntent,
+    Bounds, ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, Node, ResumeRecord, RootId,
+    RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError, SubmissionGate,
+    SubmissionRecord, Submitted, TerminalRecord, TreeExpiry, TreeGuard, TreeLimits, TreeOpIntent,
     TreeOpKind, TreeReceipt, TreeRefusal, TurnNumber,
 };
 
@@ -253,11 +253,7 @@ fn expiry(id: &str, seq: u64) -> TerminalRecord {
     }
 }
 
-fn stopped(result: &Result<(), StoreError>) -> bool {
-    matches!(result, Err(StoreError::Refused(reason)) if *reason == EXPIRY_STOPPED)
-}
-
-fn constraint(result: &Result<(), StoreError>) -> bool {
+fn constraint<T>(result: &Result<T, StoreError>) -> bool {
     matches!(result, Err(StoreError::Constraint(_)))
 }
 
@@ -266,39 +262,41 @@ fn op(kind: TreeOpKind, node: Node) -> TreeOpIntent {
         node,
         kind,
         key: None,
-        deadline_ms: AT_MS + 10_000,
-        created_ms: AT_MS,
+        after_ms: 10_000,
     }
 }
 
 /// Ownership §3.8, §6.3 (fix round 1 #1): the submission transaction
 /// reads the deadline clock itself. Every submission carries an event time
 /// before the deadline; with the clock at or past it the tree turn is
-/// refused, as known not committed with the gate's reason, writing nothing.
-/// Before it, and outside a deadline, it commits.
+/// gated, `TreeDeadline`, writing nothing. Before it, and outside a
+/// deadline, it commits.
 #[test]
 fn o5_the_submission_gate_reads_the_clock_in_its_transaction() {
     let fixture = Fixture::new();
     let client = fixture.client();
     for now in [DEADLINE_MS, DEADLINE_MS + 1] {
         fixture.at(now);
-        let refused = fixture
-            .run(client.commit_submission(submission(A)))
-            .unwrap_err();
         assert_eq!(
-            SubmissionGate::of(&refused),
-            Some(SubmissionGate::TreeDeadline),
-            "{refused:?}"
+            fixture
+                .run(client.commit_submission(submission(A)))
+                .unwrap(),
+            Submitted::Gated(SubmissionGate::TreeDeadline)
         );
     }
-    fixture
-        .run(client.commit_submission(submission(C)))
-        .unwrap();
+    assert_eq!(
+        fixture
+            .run(client.commit_submission(submission(C)))
+            .unwrap(),
+        Submitted::Committed
+    );
     fixture.at(DEADLINE_MS - 1);
-    fixture
-        .run(client.commit_submission(submission(B)))
-        .unwrap();
-    assert_eq!(SubmissionGate::of(&StoreError::Refused("other")), None);
+    assert_eq!(
+        fixture
+            .run(client.commit_submission(submission(B)))
+            .unwrap(),
+        Submitted::Committed
+    );
     assert_eq!(
         fixture.turns(),
         format!("{A}/1:queued:- {B}/1:running:turn.submitted {C}/1:running:turn.submitted")
@@ -470,7 +468,7 @@ fn o5_the_expiry_batch_refuses_any_other_transition() {
 
 /// Ownership §6.3: a durable stop intent wins over expiry. A `closing`
 /// session's queued turn, and one in the subtree of an open operation on
-/// the root, are refused with [`EXPIRY_STOPPED`], nothing written; a
+/// the root, are [`TreeExpiry::Stopped`], nothing written; a
 /// cancel on a session node is not that session's own stop.
 #[test]
 fn o5_a_durable_stop_intent_wins_over_expiry() {
@@ -483,9 +481,12 @@ fn o5_a_durable_stop_intent_wins_over_expiry() {
             operation: None,
         }))
         .unwrap();
-    assert!(stopped(
-        &fixture.run(client.commit_tree_expiry(expiry(A, 2)))
-    ));
+    assert_eq!(
+        fixture
+            .run(client.commit_tree_expiry(expiry(A, 2)))
+            .unwrap(),
+        TreeExpiry::Stopped(SubmissionGate::Closing)
+    );
     let on_b = fixture
         .run(client.commit_tree_op(op(TreeOpKind::Cancel, Node::Session(sid(B)))))
         .unwrap();
@@ -501,11 +502,53 @@ fn o5_a_durable_stop_intent_wins_over_expiry() {
     fixture
         .run(client.commit_tree_op(op(TreeOpKind::Cancel, root())))
         .unwrap();
-    assert!(stopped(
-        &fixture.run(client.commit_tree_expiry(expiry(B, 2)))
-    ));
+    assert_eq!(
+        fixture
+            .run(client.commit_tree_expiry(expiry(B, 2)))
+            .unwrap(),
+        TreeExpiry::Stopped(SubmissionGate::TreeCancel)
+    );
     assert_eq!(fixture.turns().matches(":queued:-").count(), 3);
     assert_eq!(fixture.mail(), "");
+}
+
+/// Ownership §3.8, §6.3 (O4 with O5): one submission gate, its stop
+/// conditions first, so a stop wins over expiry. Past the deadline, a
+/// `closing` session's turn is gated `Closing`, and one an open cancel on
+/// the root covers `TreeCancel`; once that operation is done, the deadline
+/// gates it, `TreeDeadline`. An open close marks its subtree `closing` in
+/// its acceptance, so it gates it `Closing`. Nothing is written by any of
+/// them.
+#[test]
+fn o4_o5_the_one_gate_puts_a_stop_before_the_deadline() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    fixture.at(DEADLINE_MS);
+    let gate = |id: &str| {
+        fixture
+            .run(client.commit_submission(submission(id)))
+            .unwrap()
+    };
+    fixture
+        .run(client.commit_closing(ClosingRecord {
+            session_id: sid(A),
+            operation: None,
+        }))
+        .unwrap();
+    assert_eq!(gate(A), Submitted::Gated(SubmissionGate::Closing));
+    let cancel = fixture
+        .run(client.commit_tree_op(op(TreeOpKind::Cancel, root())))
+        .unwrap();
+    assert_eq!(gate(B), Submitted::Gated(SubmissionGate::TreeCancel));
+    fixture
+        .run(client.commit_tree_op_done(cancel.id, json!({}), AT_MS))
+        .unwrap();
+    assert_eq!(gate(B), Submitted::Gated(SubmissionGate::TreeDeadline));
+    fixture
+        .run(client.commit_tree_op(op(TreeOpKind::Close(CloseMode::Graceful), root())))
+        .unwrap();
+    assert_eq!(gate(B), Submitted::Gated(SubmissionGate::Closing));
+    assert_eq!(fixture.turns().matches(":queued:-").count(), 3);
 }
 
 /// The sweep's rows for [`ROOT`], `session/number`, sorted.

@@ -92,6 +92,9 @@ impl Engine {
                 .map_err(|_| ApiError::STORE)?
                 .ok_or(ApiError::STORE);
         }
+        // Ownership §3.8: a session an open tree close covers is closed by
+        // that operation's owner, deepest first, never by a plain close.
+        self.tree_op_fence(&session, true, &admission).await?;
         // Step 4: the stop fence [r1.5, r3.2]: final shutdown was entered,
         // whatever the stop mode, or an idle or force stop was accepted.
         if self.final_shutdown()
@@ -206,7 +209,7 @@ impl Engine {
     /// Subscribes to the close attempt under `admission`, releases it, and
     /// awaits the outcome [r4.6]. The attempt's watch retains its outcome,
     /// so a publication before the subscription still counts [r5.8, r6.6].
-    async fn await_close(
+    pub(super) async fn await_close(
         &self,
         watch: CloseWatch,
         admission: Admission<'_>,
@@ -273,12 +276,18 @@ impl Engine {
                 }
             }
         }
+        // The order again: a joining tree close may have escalated its mode
+        // or deadline (ownership §3.8) while the sweep ran. The slot's order
+        // is the one control state; read here, before any cleanup starts.
+        let task = slot.close_task().unwrap_or(task);
         // Step 4: the bounded absence check, selecting on force [r5.9].
         // C2 §2 Close: the session's driver closes first, releasing any
         // connection it holds, by the same bound.
         let bound = task
             .deadline
             .min(tokio::time::Instant::now() + CLOSE_ALLOWANCE);
+        #[cfg(test)]
+        lock(&self.faults.close_cleanup).push((task.mode, bound));
         let mode = match task.mode {
             CloseMode::Graceful => via_adapters::CloseMode::Graceful,
             CloseMode::Force => via_adapters::CloseMode::Force,
@@ -299,12 +308,17 @@ impl Engine {
             _ = force.wait_for(Option::is_some) => return Some(Step::Next),
             _report = self.close_lane(session, mode, Deadline::at(bound)) => {}
         }
+        // An escalation during the driver close shortens the absence
+        // check's bound; the driver close keeps the mode it started with
+        // (C2 §3: a lane's ending is set once; runtime §6.3's narrow
+        // exception).
+        let bound = escalated(Some(slot), bound);
         tokio::select! {
             biased;
             _ = force.wait_for(Option::is_some) => return Some(Step::Next),
             // The hook has recorded a failed proof write, and `Closed`
             // derives its cleanup from the durable proofs.
-            _ = self.absence_check(session, bound) => {}
+            _ = self.absence_check(session, bound, Some(slot)) => {}
         }
         #[cfg(test)]
         self.hold(&self.faults.hold_before_closed).await;
@@ -352,6 +366,12 @@ impl Engine {
     /// still unproved leaves the close's cleanup `uncertain`, which `Closed`
     /// derives from the durable proofs; that is not a failure.
     ///
+    /// A live close's `slot` carries a joining tree close's escalation
+    /// (ownership §3.8): the order is read again right before every pass,
+    /// so no pass starts on a superseded bound, and an escalation wakes the
+    /// poll sleep. A pass in progress keeps the bound it started with: it
+    /// owns its proof writes, which are never abandoned.
+    ///
     /// # Errors
     ///
     /// The Store failure of a proof write, as the failure hook classified it,
@@ -363,10 +383,15 @@ impl Engine {
     async fn absence_check(
         &self,
         session: &SessionId,
-        bound: tokio::time::Instant,
+        mut bound: tokio::time::Instant,
+        slot: Option<&Slot>,
     ) -> Result<(), WriteOutcome> {
         let mut failed = None;
         loop {
+            // Right before the pass, whichever way the sleep below ended.
+            bound = escalated(slot, bound);
+            #[cfg(test)]
+            lock(&self.faults.absence_bounds).push(bound);
             // Host ends the pass by `bound` itself, and reports a proof
             // commit that outlived it as uncertain: a second timeout at
             // `bound` here would race that report and could drop it.
@@ -388,11 +413,30 @@ impl Engine {
                 Err(_) => break,
                 Ok(_) => {}
             }
+            bound = escalated(slot, bound);
             let now = tokio::time::Instant::now();
             if now >= bound {
                 break;
             }
-            tokio::time::sleep_until(bound.min(now + ABSENCE_POLL)).await;
+            let poll = now + ABSENCE_POLL;
+            loop {
+                let until = bound.min(poll);
+                let Some(slot) = slot else {
+                    tokio::time::sleep_until(until).await;
+                    break;
+                };
+                #[cfg(test)]
+                self.hold(&self.faults.hold_absence_poll).await;
+                // Any wake re-reads the order; only an escalation moves the
+                // bound, and the sleep then keeps the earlier one. With the
+                // timer and a wake both ready the timer wins: the read
+                // before the next pass takes the escalation either way.
+                tokio::select! {
+                    biased;
+                    () = tokio::time::sleep_until(until) => break,
+                    () = slot.woken() => bound = escalated(Some(slot), bound),
+                }
+            }
         }
         failed.map_or(Ok(()), Err)
     }
@@ -510,7 +554,7 @@ impl Engine {
         // `admission` and fails startup before any write here [O1.D9].
         self.latched_before_closed(session, &self.admission.lock().await)?;
         // A failed proof write fails startup before `Closed` [O1.D9].
-        if let Err(outcome) = self.absence_check(session, bound).await {
+        if let Err(outcome) = self.absence_check(session, bound, None).await {
             return Err(format!(
                 "store_error: closing session {session} could not be closed: \
                  an absence proof was not recorded ({outcome:?})"
@@ -537,4 +581,11 @@ impl Engine {
             )),
         }
     }
+}
+
+/// `bound`, or the earlier deadline a joining tree close escalated `slot`'s
+/// close order to (ownership §3.8).
+fn escalated(slot: Option<&Slot>, bound: tokio::time::Instant) -> tokio::time::Instant {
+    slot.and_then(Slot::close_task)
+        .map_or(bound, |task| bound.min(task.deadline))
 }

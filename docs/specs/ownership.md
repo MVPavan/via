@@ -188,8 +188,8 @@ The receipt gains `parent`, `root` and `depth`; `effective` gains
 
 > **Moved to C1 §2, §3.3 and §3.6 (O3, via-dz3.3):** authority, the
 > resume bound re-check, `children_open` and the close result members.
-> The tree deadline to C1 §3.3 with O5 (via-dz3.4). Still here: the
-> tree-operation refusals (O4).
+> **Moved to C1 §3.3–§3.6 and §3.18 (O4, via-dz3.5):** the tree-operation
+> refusals. **Moved to C1 §3.3 (O5, via-dz3.4):** the tree deadline.
 
 - Authority per §2; key replay before the checks below.
 - `resume` of a child rechecks bounds (§4) against every ancestor's current
@@ -252,6 +252,8 @@ Allowed on a closing or closed parent. After the Store latch: `store_error`.
 
 ### 3.7 Tree-settled `wait`
 
+> **Moved to C1 §3.8 (O4, via-dz3.5).**
+
 CLI: `via wait --tree ID [--timeout-ms N]`
 
 Params: `session` or `root`, `tree: true`, `timeout_ms?` (as `wait`). A
@@ -280,6 +282,11 @@ release gives no liveness guarantee for such a wait; it ends at its
 `timeout_ms` like any wait (§6.1).
 
 ### 3.8 Tree operations: common rules
+
+> **Moved to C1 §3.18 (O4, via-dz3.5)**; the submission gate's Store rule
+> to runtime §6.3. O4 also refuses a plain `close` of a session that an
+> open tree close covers (`tree_operation`), so no early close breaks the
+> deepest-first order.
 
 **Coverage and targets.** For an operation on node N:
 
@@ -377,6 +384,8 @@ when the operation ends.
 
 ### 3.9 Subtree `cancel`
 
+> **Moved to C1 §3.18 (O4, via-dz3.5).**
+
 CLI: `via cancel ID --tree [--force-after MS] [--wait] [--op-key K]`
 
 Params: `session` or `root`, `handle`, `tree: true`, `force_after_ms?`,
@@ -402,6 +411,11 @@ result and `done`, which lifts the coverage.
 - `cleanup` covers **this operation's running targets**: `pending` until
   each settled, then `quiescent` only if each settled `quiescent`;
   `quiescent` when there were none, since this operation stopped nothing.
+  A target's settlement is read from its durable evidence: its `cancel`'s
+  `cleanup`, and §3.11's predicate for its own turn (an anchor of its work
+  whose absence is not proved). A target with no `cancel` (it ended on its
+  own, or settled before an order reached it) is never `quiescent` by
+  that absence alone.
 - `prior_uncertain` reports, separately, the **outstanding cleanup
   evidence** (§3.11) of N's descendants (not N), open and closed sessions
   alike, with `incomplete` and a lower-bound `total` when the read stopped
@@ -413,6 +427,8 @@ result and `done`, which lifts the coverage.
   `root_not_found` and the rules of §3.8.
 
 ### 3.10 Subtree `close`
+
+> **Moved to C1 §3.18 (O4, via-dz3.5).**
 
 CLI: `via close ID --tree [--mode graceful|force] [--deadline-ms N] [--op-key K]`;
 `via close r_…` (a root close is always a tree close).
@@ -462,8 +478,9 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 ### 3.11 `status` and `list`
 
 > **Moved to C1 §3.7 and §3.10 (O2, via-dz3.2):** the session ownership
-> fields, root `status` and the `list` filters. Still here: outstanding
-> cleanup evidence (O4).
+> fields, root `status` and the `list` filters. **Moved to C1 §3.18 (O4,
+> via-dz3.5):** outstanding cleanup evidence; root `status`'s `operation`
+> to C1 §3.7.
 
 - Session `status` adds `parent` (nullable), `root` (nullable), `depth` (0
   outside a tree), `children: {open, active}` and `mailbox: {head,
@@ -755,6 +772,8 @@ CREATE INDEX sessions_tree ON sessions(tree_root, state) WHERE tree_root IS NOT 
 CREATE INDEX sessions_children ON sessions(tree_root, parent_session, state)
   WHERE tree_root IS NOT NULL;
 CREATE INDEX turns_live ON turns(session_id, number) WHERE state IN ('queued','running');
+CREATE INDEX anchors_unproven_turn ON anchors(owner_session, owner_turn)
+  WHERE absence_time IS NULL;
 CREATE TABLE mail (
   owner TEXT NOT NULL,                   -- root id or parent session id
   seq INTEGER NOT NULL CHECK(seq >= 1),
@@ -790,7 +809,9 @@ closure check name the open states (`state IN ('active','idle')`) in
 `turns_live`; restart recovery pages open operations by root through
 `tree_ops_open`; the cleanup evidence read (§3.11) follows
 `anchors_unproven` in anchor order, so its 4,096-row limit bounds the rows
-examined, inside one server anchor's links too.
+examined, inside one server anchor's links too; a cancel target's own
+evidence (§3.9) is one seek of `anchors_unproven_turn` by its turn and one
+of its `server_turns` link, whatever other evidence exists.
 
 Rules the Store enforces in its batches (cross-row or cross-column, so not
 expressible as `ALTER TABLE` column constraints):
@@ -850,9 +871,9 @@ restart either replay it or prove it moot.
 ### 8.1 Atomic claims at spawn and resume
 
 > **Moved to C1 §3.2 and §4.3 (O3, via-dz3.3)** for the parent, depth,
-> fan-out, tree-size and bound checks and the expected-version guard; the
-> deadline check with O5 (via-dz3.4), C1 §3.2 and §3.3. Still here: the
-> tree-operation checks (O4).
+> fan-out, tree-size and bound checks and the expected-version guard.
+> **Moved to C1 §3.2 and §3.3 (O4, via-dz3.5):** the tree-operation check.
+> **Moved to C1 §3.2 and §3.3 (O5, via-dz3.4):** the deadline check.
 
 The receipt transaction re-reads, under the single writer, the parent's open
 state, the open tree operation of the tree, the parent's open children, the
@@ -865,6 +886,9 @@ re-reads and re-checks once; a second conflict is `admission_refused`
 (`data.reason: "parent_changed"`), safe to retry.
 
 ### 8.2 Restart order
+
+> **Moved to runtime §6.3 (O4, via-dz3.5, with O5, via-dz3.4):** steps
+> 1–5, step 3's expiry and step 5's deadline timers included.
 
 1. Existing turn recovery (C1 §7.5): submitted turns become `unknown`,
    queued successors of `unknown` turns are cancelled, each terminal with
@@ -909,6 +933,8 @@ re-reads and re-checks once; a second conflict is `admission_refused`
 
 ### 8.3 Interaction with `unknown`
 
+> **Moved to C1 §3.8 and §3.18 (O4, via-dz3.5).**
+
 Recovered `unknown` turns get notices in the recovery transaction. Tree
 `wait` treats them as settled; a tree cancel or close treats them as
 already terminal (not targets), and their sessions' unproven cleanup is
@@ -918,6 +944,8 @@ are open or closed. A late revision appends a notice
 
 ### 8.4 Failure during an operation
 
+> **Moved to C1 §3.18 (O4, via-dz3.5).**
+
 As §3.8 "Owner and failure": turn and session lifecycle writes keep runtime
 §7's handling. Only the operation's own metadata writes get one retry; a
 second known failure errors the operation in this daemon (waiters and later
@@ -926,6 +954,9 @@ leaves it to the next start's replay. An uncertain write latches and the
 latch's force stop applies.
 
 ### 8.5 Shutdown and idle
+
+> **Moved to runtime §6.2 and §8 (O4, via-dz3.5)** for tree operations.
+> Still here: the aggregate-deadline timers (O5).
 
 The idle predicate and `daemon/stop --drain` count an open tree operation as
 unfinished work, like a running turn or a session close: idle exit waits for

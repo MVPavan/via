@@ -63,6 +63,15 @@ pub(super) struct Main {
     pub(super) failed: usize,
 }
 
+/// Test builds: daemon main decided not to idle out, an open tree
+/// operation alone holding it (§8.5).
+#[cfg(feature = "test-failpoints")]
+const IDLE_HELD: &str = "daemon.idle.held_by_operation";
+/// Test builds: daemon main decided not to enter a drain's final shutdown,
+/// an open tree operation alone holding it (§8.5).
+#[cfg(feature = "test-failpoints")]
+const DRAIN_HELD: &str = "daemon.drain.held_by_operation";
+
 /// The idle interval: 60 s, or `VIA_TEST_IDLE_EXIT_MS` in test builds.
 pub(super) fn idle_exit_interval() -> Duration {
     #[cfg(feature = "test-failpoints")]
@@ -91,6 +100,7 @@ impl Main {
         let idle_exit = idle_exit_interval();
         let engine = Arc::clone(&self.engine);
         let mut forced = engine.force_signal();
+        let mut operations = engine.tree_operations_changed();
         let mut entering: Option<(Entering<'_>, Bound)> = None;
         let mut idle_since: Option<Instant> = None;
         loop {
@@ -100,18 +110,31 @@ impl Main {
             if entering.is_none() {
                 let enter = match stopping {
                     Some(StopMode::Force) => true,
+                    // Ownership §8.5: an open tree operation is unfinished
+                    // work, which drain runs to its end.
                     Some(StopMode::Drain | StopMode::Idle) => {
-                        engine.active() == 0 && self.drives.is_empty()
+                        engine.active() == 0
+                            && self.drives.is_empty()
+                            && engine.tree_operations() == 0
                     }
                     None => false,
                 };
+                #[cfg(feature = "test-failpoints")]
+                if stopping == Some(StopMode::Drain) && !enter {
+                    self.held_by_operation(DRAIN_HELD);
+                }
                 if enter {
                     let bound = Bound::begin(&engine);
                     entering = Some((Box::pin(engine.enter_final_shutdown()), bound));
                 }
             }
             self.reap_clients();
-            idle_since = match (stopping.is_none() && self.idle(0), idle_since) {
+            let idle = stopping.is_none() && self.idle(0);
+            #[cfg(feature = "test-failpoints")]
+            if stopping.is_none() && !idle {
+                self.held_by_operation(IDLE_HELD);
+            }
+            idle_since = match (idle, idle_since) {
                 (true, None) => Some(Instant::now()),
                 (true, since) => since,
                 (false, _) => None,
@@ -131,6 +154,8 @@ impl Main {
                     engine.retry_starts();
                 }
                 () = self.stop.notified(), if serving => {}
+                // An owner task ended: drain and idle re-check.
+                Ok(()) = operations.changed(), if serving => {}
                 _ = forced.wait_for(Option::is_some),
                     if serving && stopping != Some(StopMode::Force) => {}
                 Some(request) = self.idle_requests.recv() => self.idle_stop(request).await,
@@ -200,12 +225,18 @@ impl Main {
 
     /// The idle predicate (design §6.4), evaluated only by daemon main:
     /// no connected client beyond `excluded` (the requester of §6.2), no
-    /// active turn or dispatcher, an empty durable closing set, no pending
+    /// active turn or dispatcher, an empty durable closing set, no open
+    /// tree operation's owner task (ownership §8.5), no pending
     /// start, and no Host control or close task still owning a group this
     /// daemon launched. Host's early-stop task is not pending cleanup
     /// [r6.2]; settled `uncertain` cleanup and groups an earlier daemon
     /// left do not count [r1.16].
     fn idle(&self, excluded: usize) -> bool {
+        self.idle_but_operations(excluded) && self.engine.tree_operations() == 0
+    }
+
+    /// [`Self::idle`] without its open tree operations.
+    fn idle_but_operations(&self, excluded: usize) -> bool {
         let engine = &self.engine;
         self.clients.len() <= excluded
             && engine.active() == 0
@@ -214,6 +245,26 @@ impl Main {
             && !engine.starts_pending()
             && self.starts.is_empty()
             && engine.pending_cleanup() == 0
+    }
+
+    /// Test builds: a hit for each decision daemon main took against
+    /// idling out (`point` [`IDLE_HELD`]: the idle timer stays disarmed) or
+    /// against a drain's final shutdown ([`DRAIN_HELD`]) when an open tree
+    /// operation is all that decision counted (ownership §8.5), so a test
+    /// counts those decisions instead of waiting. The caller passes only a
+    /// decision already taken: a predicate that stopped counting the
+    /// operation decides the other way, and no hit comes.
+    #[cfg(feature = "test-failpoints")]
+    fn held_by_operation(&self, point: &'static str) {
+        let engine = &self.engine;
+        let rest_settled = if point == IDLE_HELD {
+            self.idle_but_operations(0)
+        } else {
+            engine.active() == 0 && self.drives.is_empty()
+        };
+        if rest_settled && engine.tree_operations() > 0 {
+            let _ = via_core::failpoint::hit(point);
+        }
     }
 
     /// A version-mismatched client's stop (design §6.2): accepted only when

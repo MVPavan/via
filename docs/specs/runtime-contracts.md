@@ -1187,11 +1187,11 @@ exactly:
 | `spawn_keys` | PK `key`; FK `session_id`; `identity_len`, `identity_sha256` (32 bytes checked: the exact retry identity's length and SHA-256, never its bytes); `receipt`; kept for the session's lifetime |
 | `operations` | PK (`session_id`, `op_key`); `verb` `resume`, `close` or `steer`; `identity_len`, `identity_sha256`; `turn` with FK (`session_id`, `turn`); `result`; a `resume` row is committed in the same transaction as the queued turn. A close or steer row may have a null result while in progress. A steer row is committed before the steer is checked or its input goes to the driver. Its result is committed exactly once: in the `steer.delivered` transaction, or alone for a refusal. The update must change exactly that open steer row; a missing key, another verb's key or a resolved intent is refused and rolls the transaction back. Restart recovery gives every open steer row the uncertain outcome before admission. The partial index `operations_open_steers` (verb `steer`, result null) finds these rows |
 | `events` | PK (`session_id`, `seq`), FK session; `turn` (deferred composite FK to `turns`); `type`; `event` (canonical JSON; late and time live inside it); index (`session_id`, `turn`, `seq`); `seq` allocated by Core and checked transactionally |
-| `anchors` | PK `anchor_id`; `generation`, `marker`, `socket_path`; owner: either (`owner_session`, `owner_turn`) FK turn, or `owner_server` (exactly one, checked; unique where present); `uid`, `boot_id`, `pid_namespace`; `phase` `intent`, `identified` or `arm_intent`; `record_version`; nullable identity `pid`, `pgid`, `start_ticks`; `vendor_pid`; `absence_time`. Partial index `anchors_unproven` on `anchor_id` where `absence_time IS NULL` |
+| `anchors` | PK `anchor_id`; `generation`, `marker`, `socket_path`; owner: either (`owner_session`, `owner_turn`) FK turn, or `owner_server` (exactly one, checked; unique where present); `uid`, `boot_id`, `pid_namespace`; `phase` `intent`, `identified` or `arm_intent`; `record_version`; nullable identity `pid`, `pgid`, `start_ticks`; `vendor_pid`; `absence_time`. Partial index `anchors_unproven` on `anchor_id` where `absence_time IS NULL`; from v11, partial index `anchors_unproven_turn` on (`owner_session`, `owner_turn`) under the same condition (ownership §7.1) |
 | `server_turns` | PK (`session_id`, `turn`) FK turn; `anchor_id` FK anchor (a server-owned anchor, checked at insert, for a `running` turn); `WITHOUT ROWID`; index on `anchor_id`. Written by Host before the turn's first vendor byte; deleted in the transaction that commits the turn's terminal when the turn's cleanup is `quiescent`, so a remaining link means the turn runs or may have left work on that server; read by restart recovery, final shutdown, and the close and status cleanup predicate |
 | `roots` | PK `id` (`r_` + 12 Crockford); `handle_hash` 32 bytes checked; `receipt` (the `root/open` result); `state` `open`, `closing` or `closed`; `max_children` 1–32; `max_depth` 1–4; nullable `deadline_ms` (absolute Unix ms) and `ceiling` (C1 bound JSON); `mail_head`, `mail_acked` (checked `0 ≤ mail_acked ≤ mail_head`); `close_result`; `label`; `created_ms`, `updated_ms`. Committed by the `root/open` receipt batch with its key. `closed`, its `close_result` and the root close operation's result and `done` commit in one transaction, only once no session of the tree is open, and `closed` never changes back (ownership §3.10) |
 | `root_keys` | PK `key`; FK `root_id`; `identity_len`, `identity_sha256` (32 bytes checked); `receipt`; a namespace of its own, kept for the root's lifetime |
-| `mail` | PK (`owner`, `seq`), `WITHOUT ROWID`; `seq` ≥ 1, dense per owner; `child`, `turn` with FK (`child`, `turn`) to turns; `revision` ≥ 0; `notice` (Core's notice JSON, at most 4 KiB); `at_ms`; `UNIQUE(child, turn, revision)`. Each notice commits in the transaction of its turn's terminal or revision; its `owner` is derived by the Store from the child's row (`parent_session`, else `tree_root`), whose `mail_head` advances by one. A terminal or revision batch of a tree session must carry its notice and one of a session outside every tree must not; a mismatch is a constraint failure. The aggregate deadline (ownership §6.3, C1 §3.15) is decided inside these transactions, on the daemon's one deadline clock, which Core sets on the Store and its timers read too: the submission batch of a tree turn is refused, known not committed and nothing written, at or after its root's `deadline_ms`; a child spawn and a tree session's resume receipt are refused `tree_deadline_passed` the same way, after the root-open and covering-operation checks; and the expiry batch commits a queued turn with no submission of a tree with a passed deadline `failed(deadline_tree)` with its `turn.ended` and notice, and is refused, nothing written, when the session is `closing` or closed or an open tree operation covers it, so a durable stop wins over expiry. O4 adds its `closing` and open-operation conditions to the same submission gate. The ack batch moves `mail_acked` to `max(mail_acked, through)` and refuses `through` above `mail_head` |
+| `mail` | PK (`owner`, `seq`), `WITHOUT ROWID`; `seq` ≥ 1, dense per owner; `child`, `turn` with FK (`child`, `turn`) to turns; `revision` ≥ 0; `notice` (Core's notice JSON, at most 4 KiB); `at_ms`; `UNIQUE(child, turn, revision)`. Each notice commits in the transaction of its turn's terminal or revision; its `owner` is derived by the Store from the child's row (`parent_session`, else `tree_root`), whose `mail_head` advances by one. A terminal or revision batch of a tree session must carry its notice and one of a session outside every tree must not; a mismatch is a constraint failure. The aggregate deadline (ownership §6.3, C1 §3.15) is decided inside these transactions, on the daemon's one deadline clock, which Core sets on the Store and its timers read too: the submission batch of a tree turn is refused, known not committed and nothing written, at or after its root's `deadline_ms`; a child spawn and a tree session's resume receipt are refused `tree_deadline_passed` the same way, after the root-open and covering-operation checks; and the expiry batch commits a queued turn with no submission of a tree with a passed deadline `failed(deadline_tree)` with its `turn.ended` and notice, and is refused, nothing written, when the session is `closing` or closed or an open tree operation covers it, so a durable stop wins over expiry. The same submission gate checks a `closing` session and a covering open operation first (§6.3), for the same reason. The ack batch moves `mail_acked` to `max(mail_acked, through)` and refuses `through` above `mail_head` |
 | `tree_ops` | PK `id`; FK `root`; nullable `node_session` FK session (null: the root itself); `kind` `cancel` or `close`; `op_key` with nullable `identity_len`, `identity_sha256` (`op_key` null exactly when the hash is); `mode` `graceful` or `force` (close only, escalates only to `force`); absolute `deadline_ms`; `targets` (captured at acceptance by the intent batch: turn addresses for cancel, session ids deepest first for close); `created_ms`, `done_ms`, `result`, `error`. Partial unique indexes `tree_ops_key` (`root`, `op_key`) where `op_key IS NOT NULL` and `tree_ops_open` (`root`) where `done_ms IS NULL`: one open operation per tree; restart recovery pages the open operations by root through it, never reading completed ones. A close intent marks its node and every target session admission `closing` (a root: state `closing`) in its own transaction |
 
 Target columns and tables not implemented yet, with their owners:
@@ -1432,7 +1432,23 @@ Without `drain` or `force`, a stop with active turns is refused
   them on every acquisition failure or abandonment.
 - **Drain** keeps serving reads while accepted turns finish under their own
   existing work deadlines; the drain phase gets no invented 10 s deadline.
-  When accepted and active work has settled, final shutdown begins.
+  When accepted and active work has settled, final shutdown begins. An open
+  tree operation (C1 §3.18) is accepted work: drain runs it to the end, and
+  it may still accept one. Idle and force stops refuse a new one
+  (`daemon_stopping`); a forced stop ends an open one's owner task within
+  the final shutdown bound without completing its row, which the next start
+  replays (§6.3). Idle exit waits for an open operation too, one errored in
+  this daemon (C1 §3.18) included: its intent stays open. An owner task
+  that panics is an internal fault, never retried in this daemon, handled
+  as a tree deadline timer's panic is (§8): it is a failed task in final
+  shutdown's report (`failed_tasks`), and it latches as an uncertain write
+  does (§7: `store_failure.kind` `commit_uncertain`, scope `daemon`),
+  since a write it made or admitted may or may not have committed. Its
+  waiters and joins get `store_error`; its intent, fences and `closing`
+  marks stay in Store, and the next start's replay finishes the operation
+  (§6.3). A queued target it held goes back to `Waiting`, where the latch
+  refuses its grant and the force path writes nothing for it; restart
+  recovery reads what Store has.
 - Daemon shutdown produces no leftover report (C2 §4.2 limitation).
 
 Final shutdown has **one absolute 10 s deadline** covering client closes,
@@ -1495,6 +1511,89 @@ the daemon runs as at its start; one earlier file is kept. When the new
 `via.log` cannot be opened (no file descriptor left, say), lines go on to
 `via.log.1` and each later line retries the open.
 
+### 6.3 Tree operations: submission gate and restart replay
+
+The ownership schema's `tree_ops` row (above) is a tree operation's intent
+(C1 §3.18). Two Store rules make it safe:
+
+- **Submission gate.** The submission transaction (the commit of
+  `submitted_at` and `turn.submitted` before any vendor I/O) runs one
+  Store-side check first, the single place an admission condition is
+  added. The stop conditions come first, so a stop wins over expiry: the
+  session's admission is `closing`, or an open tree operation's node is the
+  session's root or one of its ancestors (at most three parent reads); then
+  the tree's `deadline_ms` has passed on the deadline clock (C1 §3.15). A
+  gated submission is reported with its reason, known not committed, with
+  nothing written and no Store failure. Core hands a stop's still-`queued`
+  turn to its cancellation owner, which commits it `cancelled` with cause
+  `close` (a `closing` session or a tree close) or `cancel`, and its
+  notice; the deadline's is expired `failed(deadline_tree)` by its
+  dispatcher. An expiry, the dispatcher's or the deadline timer's, that a
+  stop meanwhile holds is refused by the expiry batch, which names that
+  stop as the gate does, nothing written; the turn then goes to its
+  dispatcher with the stop's cause, exactly as a gated one does, and is
+  cancelled without waiting for a harness-process slot. So is a tree
+  cancel's queued target whose cancellation by the operation's owner does
+  not commit (known not committed); one that another owner held and rolled
+  back is taken again by the operation's owner.
+- **Intent and closure.** The intent batch captures the targets (turn
+  addresses for cancel; open session ids deepest first for close), the
+  absolute deadline and, for close, the `closing` marks, in one
+  transaction. A root's `closed` state, its `close_result`, the operation's
+  result and `done` commit in one transaction, refused while a session of
+  the tree is open.
+- **Deadline and escalation.** The intent batch, and a joining close's
+  escalation batch, read the time from the deadline clock inside their
+  transaction and store the absolute deadline from it, so neither the
+  admission lock nor a writer backlog spends the allowance; Core's live
+  operation deadline is the committed value. An escalation reaches the
+  session being closed at its close pass's safe points: the order is read
+  again after the queued sweep, after the driver close, and after each
+  absence-check re-probe pass, and the absence check's poll sleep wakes on
+  it. **Narrow exception:** a driver close already started keeps the mode
+  and bound it started with and finishes once, never restarted or
+  abandoned (C2 §3: a lane's ending is set once), and a re-probe pass in
+  progress keeps its bound, since it owns its proof writes; every later
+  pass and sleep takes the escalated deadline.
+
+**Restart order.** Startup recovers before admission opens, in this order:
+
+1. Turn recovery (§7, C1 §7.5): submitted turns become `unknown`, queued
+   successors of `unknown` turns are cancelled, each terminal with its
+   notice.
+2. **Open tree operations**, paged through `tree_ops_open`, before the
+   generic `closing` completion, so a tree's sessions never close in the
+   wrong order. One pass over the queued turns cancels each captured cancel
+   target still queued (cause `cancel`) and every queued turn of a tree
+   close's target sessions **and its selected session N** (cause `close`),
+   each with its notice: the restart close helper needs a session's queued
+   turns already ended. Then a cancel's targets are all terminal, so its
+   result is rebuilt from their rows and committed with `done` and
+   `recovered: true`. A close's targets not yet closed are closed deepest
+   first through the restart close helper, each by the operation's
+   remaining deadline bounded by the restart close allowance, and then N
+   **only while N is still open** (a forced stop may have closed it, or its
+   close committed before the crash): a closed N is never closed again.
+   Once every target and N are closed, the operation completes (a root's
+   closure in one transaction). A session that did not close in time leaves
+   the operation open, its `closing` marks in place, for its owner task.
+   An operation metadata write known not committed twice errors the
+   operation in this daemon (C1 §3.18); any other Store failure fails
+   startup.
+3. Aggregate deadline expiry (ownership §6.3), in the queued pass, after
+   step 2 so a replayed stop wins: a queued tree turn with no durable stop
+   (its session neither `closing` nor left to a replayed close) and not
+   cancelled behind an `unknown` predecessor, whose tree's deadline has
+   passed, commits `failed(deadline_tree)` with its notice and is never
+   handed to dispatch.
+4. The generic queued pass and the completion of sessions left `closing`,
+   **excluding** every session a tree close targets or selects, open or
+   completed in step 2. Turns cancelled in step 2 are not handed to
+   dispatch.
+5. Admission opens; the owner tasks of the operations left open start, and
+   each tree with a deadline ahead and a turn handed to dispatch gets its
+   timer.
+
 ## 7. F12: persistent Store failure and crash reconciliation
 
 A Store write has one of three outcomes:
@@ -1518,7 +1617,10 @@ latches. Other requests, turns and sessions are unaffected.
 
 Core latches daemon health to `StoreFailed` when any write's outcome is
 uncertain, when a turn's resolution write or terminal retry fails in any
-way (a revision known not to have committed excepted), or when SQLite reports corruption. The latch broadcasts through a
+way (a revision known not to have committed excepted), when SQLite reports corruption,
+or when a task that writes Store panics (a tree deadline timer, §8, or a
+tree operation's owner task, §6.2): its writes' outcomes are then
+unknown, so it latches as an uncertain write does (`commit_uncertain`). The latch broadcasts through a
 reserved watch channel and stops admission and dispatch immediately. A
 watcher is independent of Store's work queue.
 
@@ -1610,6 +1712,7 @@ payload limits count encoded bytes plus separately bounded decoded structure.
 | `vendor_args` (C1 §4) | 64 arguments, 16 KiB in total (UTF-8), no NUL | `invalid_params` naming `vendor_args` before any receipt; a launch past Host's 64 KiB request is refused by its route (C2 §6.3) |
 | Queued turns | 8/session, 128 daemon-wide | `queue_full` / `admission_refused` before commit |
 | Ownership trees (C1 §3.2, §3.15–§3.17) | Per root: `max_children` open children, at most 32; `max_depth` 1–4 (default 1); 256 open sessions per tree. A notice is at most 4 KiB; a mailbox page at most 1,000 notices and 1 MiB | A child spawn past a cap is `tree_limit`, checked in its receipt transaction; a page stops at its count or bytes. Tree counts read open sessions only, through `sessions_tree` and `sessions_children` |
+| Tree operations (C1 §3.18) | One open operation per tree; one absolute deadline per operation shared by its targets; a cancel result lists at most 64 turns; an outstanding-cleanup-evidence read examines at most 4,096 evidence rows daemon-wide and names at most 64 sessions | Another request on the tree joins or is `tree_operation`; a target reached after the deadline gets the expired behaviour; past the scan bound the read is `incomplete` and never proves quiescence |
 | Tree deadline timers (C1 §3.15) | One Core timer per tree that has a deadline and a queued or running turn, holding no sessions: armed by the receipt, or the restart handoff, that gives the tree such a turn; disarmed when a read of the tree, at the timer's start or after a turn's resolution, finds it settled with no receipt meanwhile (a read that fails is retried after 250 ms doubling to 5 s, not left for the next resolution), or when its sweep ends. Its task holds its registration: however it ends, the registration leaves with it. A timer that panics is an internal fault, never retried: it is a failed task in final shutdown's report (`failed_tasks`) and it latches, as an uncertain resolution write does (§7.2; `store_failure.kind` `commit_uncertain`, naming the turn it held), so admission and dispatch stop and `health` is `store_failed`; a turn it held goes back to `Waiting` for the latch's force path and restart recovery. None for an empty or settled tree, so the live count is bounded by the queued and unresolved-turn bounds, not by the number of roots. The deadline clock is the wall time at the daemon's start plus the monotonic time since; Store's deadline checks read the same clock | At the deadline the timer sweeps the tree's queued, never-submitted turns that no durable stop holds, read from Store through index seeks of the tree's sessions and their live turns, and commits each `Waiting` one `failed(deadline_tree)` without a permit. A turn not yet published to Core, claimed or held by another owner, or in a session with a close order, and a failed read, are retried after 250 ms doubling to 5 s; the sweep repeats until Store names none, and Store refuses receipts after the deadline, so the tree gains no new queued turn meanwhile. An expiry write that did not commit is retried once at the same sequence with the same record, the session head held across both attempts; a failed retry latches, as row 9's does (§7.2). Final shutdown, from its fence on, ends the sweep only between operations: an expiry in progress finishes and its outcome is observed. A claimed head the submission gate refuses is expired by its dispatcher under the same policy. Under force or the latch nothing is written. At start, after recovery and before admission, a queued tree turn whose deadline has passed is expired, never dispatched; a failed expiry fails startup |
 | Session lanes (resident actors) | 320 daemon-wide, each counted from its creation until it has ended, whether serving, idle or retiring; at most 32 idle: no turn running or queued and a drained observation channel | Checked whenever a lane becomes idle: past 32, the least recently used idle lanes retire at once, their drivers closed gracefully within 3 s (C2 §3, idle lanes). A dispatch that needs a new lane while 320 exist counts the lanes already ending, retires further least recently used idle lanes (even within 32) when the waiters need more, and waits, its turn still queued, until a lane has ended or the turn is cancelled, closed, forced or failed by the Store; a dispatch to a retiring lane waits for its end, then reopens the session from its stored identity |
 | Unresolved turns (receipted, no terminal known durable: in flight or failed to persist) | 256 daemon-wide | When full, `spawn` first forgets failed turns whose terminal a Store read now finds durable; still full of in-flight turns is `admission_refused` ("too many unresolved turns"), while a retained failed turn keeps refusal and its reads `store_error` |
@@ -1634,7 +1737,7 @@ payload limits count encoded bytes plus separately bounded decoded structure.
 | Socket response serialization | 1 MiB per response (a page, `status` or an envelope) plus 512 B, LF included | Each reply is encoded whole into one buffer, bounded by construction: page reads stop on bytes as well as count. A reply line that would still exceed the bound is replaced by `admission_refused` (C1 -32012), never written over-size, in every build; each reply written within 10 s of being ready, else the socket closes |
 | Envelope | 1 MiB by construction (C1 §5): final text over 256 KiB goes to a file of at most 64 MiB; the denied and declined lists keep 1,000 entries each | Never fails the turn |
 | Work deadlines | wall 1 h, idle 10 min | C1 deadline disposition; idle resets on normalized meaningful progress, not stderr/noise, timed by when the progress was decoded: progress decoded before the deadline still resets it when Core reads it later |
-| Cleanup / daemon idle | §5 (3 s OS cleanup); daemon 60 s idle | No idle exit with a live client, running/queued work or pending cleanup; an idle shared server (no running turn) is not pending cleanup |
+| Cleanup / daemon idle | §5 (3 s OS cleanup); daemon 60 s idle | No idle exit with a live client, running/queued work, pending cleanup or an open tree operation (§6.3); an idle shared server (no running turn) is not pending cleanup |
 | Leftover scan (§5, C2 §4.2) | Absolute deadline `min(close_by, scan_started + 1 s)`; one scanner task per report; 256 KiB per environment (plus one lookahead byte); at most 16 listed processes | No budget left: `incomplete`, nothing read; at the deadline the task is cancelled and the report is `incomplete`; an over-cap environment counts as no match and sets `incomplete` |
 
 Large C1 prompts are persisted from the bounded request buffer. Store command

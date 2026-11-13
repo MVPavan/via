@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use via_adapters::{RouteError, StoreFailure};
-use via_store::{QueuedTurn, StoreClient, StoreError, SubmitFailedRecord};
+use via_store::{
+    CancelCause, QueuedTurn, StoreClient, StoreError, SubmissionGate, SubmitFailedRecord,
+};
 
 use super::deadline::Expiry;
 use super::drive::{Cancelled, Step, SubmitFailure};
@@ -130,6 +132,17 @@ impl From<&QueuedTurn> for Queueing {
     }
 }
 
+/// The cancellation cause of a stop the submission gate or the expiry
+/// batch named (ownership §3.8, §6.3): the one mapping of a stop to its
+/// cause. `None` for the tree deadline, which is no stop: the turn expires.
+pub(super) fn stop_cause(gate: SubmissionGate) -> Option<CancelCause> {
+    match gate {
+        SubmissionGate::TreeCancel => Some(CancelCause::Cancel),
+        SubmissionGate::Closing | SubmissionGate::TreeClose => Some(CancelCause::Close),
+        SubmissionGate::TreeDeadline => None,
+    }
+}
+
 /// Why the resolution write did not commit.
 #[derive(Debug)]
 pub(super) enum SubmitFailed {
@@ -198,18 +211,25 @@ impl Engine {
                 (Some(queueing), FailureSite::Submission, SUBMISSION_FAILED)
             }
             SubmitFailure::Corrupt(queueing) => (queueing, FailureSite::CorruptRow, CORRUPT_ROW),
-            SubmitFailure::Gated => {
-                // No agent I/O: the harness-process slot is released first.
+            SubmitFailure::Gated(gate) => {
+                // Ownership §3.8, §6.3: no agent I/O and no Store failure;
+                // the harness-process slot is released first. A stop's
+                // refusal makes the dispatcher the turn's cancellation
+                // owner, with the stop's cause; the deadline's expires it.
                 drop(connection);
-                if !slot.take_expiring(turn, Claim::Claimed) {
-                    // A stop holds the turn: its owner settles it.
-                    slot.rollback(turn);
-                    return Step::Next;
-                }
-                return match self.expire_owned(slot, session, turn).await {
-                    Expiry::Unread => Step::Unread(turn),
-                    Expiry::Done | Expiry::Latched => Step::Next,
+                let Some(cause) = stop_cause(gate) else {
+                    if !slot.take_expiring(turn, Claim::Claimed) {
+                        // A stop holds the turn: its owner settles it.
+                        slot.rollback(turn);
+                        return Step::Next;
+                    }
+                    return match self.expire_owned(slot, session, turn).await {
+                        Expiry::Unread => Step::Unread(turn),
+                        Expiry::Done | Expiry::Latched => Step::Next,
+                    };
                 };
+                slot.gated(turn, cause);
+                return Step::Next;
             }
         };
         // No agent I/O: the harness-process slot is released first.

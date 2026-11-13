@@ -103,8 +103,9 @@ pub struct FinalEntry {
 impl Engine {
     /// Accepts a C1 §3.14 `daemon/stop` and closes admission to new work.
     ///
-    /// A plain stop is refused while turns are active or a session is in the
-    /// durable closing set [r3.5]. A repeated request keeps the accepted
+    /// A plain stop is refused while turns are active, a session is in the
+    /// durable closing set [r3.5] or a tree operation's owner task runs
+    /// (ownership §8.5). A repeated request keeps the accepted
     /// mode, except that `force` escalates a drain. Under `admission`, the
     /// closing set and the force set are each read and released before
     /// `stop` is taken, which is always taken alone [r5.12]; the force set
@@ -123,7 +124,8 @@ impl Engine {
         };
         // Plain-stop check order [r5.12]: the closing set's mutex is released
         // before `stop` is taken.
-        let closing = !self.closing_empty();
+        // Ownership §8.5: an open tree operation counts as a session close.
+        let closing = !self.closing_empty() || self.tree_operations() > 0;
         // The force set is collected under `sessions` and slot state, then
         // those locks are released (design §6.3 [r5.12]).
         let force_set = (requested == StopMode::Force).then(|| self.unfinished_sessions());
@@ -590,7 +592,7 @@ impl Engine {
             // N5): pending work, never dropped. A turn it runs is in no
             // step above until its run hands it over.
             pending_tasks: report.pending_tasks + usize::from(!drivers_joined) + undrained,
-            failed_tasks: report.failed_tasks + self.trees.failed(),
+            failed_tasks: report.failed_tasks + self.trees.failed() + self.failed_owners(),
             failure: report.failure,
             uncommitted_turns,
             unresolved_turns,

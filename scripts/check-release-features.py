@@ -228,6 +228,13 @@ POINTS = [
     "store.read.corrupt.root_key",
     "store.read.corrupt.session_tree",
     "store.read.corrupt.tree_op",
+    # via-dz3.5 (ownership O4): the tree-settled and target-turn reads.
+    "store.read.corrupt.target_turns",
+    "store.read.corrupt.tree_settle",
+    "core.tree_op.before_target",
+    "core.tree_op.before_done",
+    "daemon.idle.held_by_operation",
+    "daemon.drain.held_by_operation",
     # via-dz3.4 (ownership §6.3): the tree deadline's expiry write and the
     # timer's sweep read.
     "store.commit.tree_expiry",

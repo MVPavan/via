@@ -130,7 +130,7 @@ pub enum RootState {
 
 /// A mailbox's cursor (ownership §5.2): the last notice's `seq` and the
 /// acknowledgement cursor; `acked_through ≤ head`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MailCursor {
     /// The last notice's `seq`; 0 before the first.
     pub head: u64,
@@ -248,42 +248,6 @@ pub enum TreeRefusal {
     /// (`bound_exceeds_parent`).
     BoundExceeded,
 }
-
-/// Why the submission transaction refused a queued turn (ownership §3.8,
-/// §6.3): known not committed, and not a Store failure. The turn stays
-/// `queued`; its cancellation owner settles it. Ownership O4 adds the
-/// `closing` and open-operation conditions.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SubmissionGate {
-    /// The submission is at or after its tree's `deadline_at`: the turn
-    /// ends `failed(deadline_tree)`.
-    TreeDeadline,
-}
-
-impl SubmissionGate {
-    /// The [`StoreError::Refused`] reason the gate is reported with.
-    #[must_use]
-    pub const fn reason(self) -> &'static str {
-        match self {
-            Self::TreeDeadline => "the tree's deadline has passed",
-        }
-    }
-
-    /// The gate a submission's error reports, if it is one.
-    #[must_use]
-    pub fn of(error: &StoreError) -> Option<Self> {
-        if let StoreError::Refused(reason) = error
-            && *reason == Self::TreeDeadline.reason()
-        {
-            return Some(Self::TreeDeadline);
-        }
-        None
-    }
-}
-
-/// [`StoreClient::commit_tree_expiry`]'s refusal reason: a durable stop
-/// intent holds the turn (ownership §6.3), so its stop's owner settles it.
-pub const EXPIRY_STOPPED: &str = "a stop intent holds the turn";
 
 /// The tree deadline clock (ownership §6.3): now, Unix ms. Core gives the
 /// Store the clock its deadline timers keep ([`super::Store::set_deadline_clock`]),
@@ -409,11 +373,12 @@ pub struct TreeOpIntent {
     pub kind: TreeOpKind,
     /// The operation key, if the caller gave one.
     pub key: Option<TreeOpKey>,
-    /// The absolute operation deadline, Unix ms: cancel's `force_at`,
-    /// close's deadline.
-    pub deadline_ms: i64,
-    /// Acceptance time, Unix ms.
-    pub created_ms: i64,
+    /// The operation's allowance, ms. The acceptance time (`created_ms`)
+    /// and the absolute operation deadline (`deadline_ms`, cancel's
+    /// `force_at`, close's deadline) this much later are read from the
+    /// deadline clock inside the acceptance transaction (ownership §3.8):
+    /// a writer backlog never spends the allowance.
+    pub after_ms: i64,
 }
 
 /// What an operation acts on, captured at acceptance (ownership §3.8).
@@ -458,6 +423,10 @@ pub enum TreeOpLookup {
     Key(RootId, String),
     /// The tree's open operation.
     Open(RootId),
+    /// The open operation whose coverage holds a `resume` or `steer` of
+    /// this session (ownership §3.8): one on its root or an ancestor, or a
+    /// close on the session itself. None for a session in no tree.
+    Covering(SessionId),
 }
 
 /// A root close's completion (ownership §3.10, §7.1): the root's `closed`
@@ -495,6 +464,93 @@ pub struct CleanupEvidence {
     /// The scan stopped at [`EVIDENCE_SCAN`] rows: `total` is a lower bound
     /// and the read never proves quiescence.
     pub incomplete: bool,
+}
+
+/// Why the submission gate refused a queued turn (ownership §3.8, §6.3,
+/// §7.1): nothing was written and it is not a Store failure; the turn
+/// stays durably `queued`. A stop's refusal goes to the turn's
+/// cancellation owner; the deadline's to expiry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionGate {
+    /// The session has admission `closing`: a plain close or a tree close's
+    /// mark (the cancellation's cause is `close`).
+    Closing,
+    /// The session is in the subtree of an open tree cancel's node (cause
+    /// `cancel`).
+    TreeCancel,
+    /// The session is in the subtree of an open tree close's node (cause
+    /// `close`).
+    TreeClose,
+    /// No stop covers the turn and the submission is at or after its tree's
+    /// `deadline_at`: the turn ends `failed(deadline_tree)`.
+    TreeDeadline,
+}
+
+/// The expiry batch's outcome ([`StoreClient::commit_tree_expiry`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TreeExpiry {
+    /// The turn ended `failed(deadline_tree)`.
+    Committed,
+    /// A durable stop intent holds the turn (ownership §6.3); nothing was
+    /// written and it is not a Store failure. The stop is named as the
+    /// submission gate names it (never [`SubmissionGate::TreeDeadline`]):
+    /// the turn is settled with that stop's cause, as a gated one is.
+    Stopped(SubmissionGate),
+}
+
+/// The submission transaction's outcome (runtime §6 write order step 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Submitted {
+    /// `submitted_at` and `turn.submitted` committed: vendor I/O may follow.
+    Committed,
+    /// The gate refused the turn; nothing was written.
+    Gated(SubmissionGate),
+}
+
+/// A node's live subtree for tree `wait` (ownership §3.7), read in one
+/// request: open sessions only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TreeSettle {
+    /// Open sessions strictly below the node.
+    pub open_sessions: u32,
+    /// Of those, by the state of their latest turn: `completed`.
+    pub completed: u32,
+    /// `failed`.
+    pub failed: u32,
+    /// `cancelled`.
+    pub cancelled: u32,
+    /// `unknown`.
+    pub unknown: u32,
+    /// Queued turns of those sessions.
+    pub queued: u32,
+    /// Running turns of those sessions.
+    pub running: u32,
+    /// An open tree operation covers the node: one on the root, the node
+    /// itself or an ancestor session.
+    pub operation_open: bool,
+    /// The node's mailbox cursor.
+    pub mail: MailCursor,
+}
+
+/// One captured cancel target as it stands (ownership §3.9).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetTurn {
+    /// The turn's session.
+    pub session: SessionId,
+    /// The turn.
+    pub turn: TurnNumber,
+    /// `turns.state`: `queued`, `running` or a terminal state.
+    pub state: String,
+    /// It has a durable submission: since the gate refuses every
+    /// submission in a covered session after acceptance, it was running
+    /// at acceptance.
+    pub submitted: bool,
+    /// The terminal envelope's `cancel`, once terminal.
+    pub cancel: Option<super::TerminalCancel>,
+    /// Once terminal, a submitted turn's own outstanding cleanup evidence
+    /// (ownership §3.11's predicate, for this turn): an anchor it owns, or
+    /// the server anchor its link names, whose absence is not proved.
+    pub unproven: bool,
 }
 
 impl ChildSpawn {
@@ -536,6 +592,7 @@ impl TreeOpLookup {
         match self {
             Self::Key(root, key) => root.as_str().len() + key.len(),
             Self::Open(root) => root.as_str().len(),
+            Self::Covering(session) => session.as_str().len(),
         }
     }
 }
@@ -647,10 +704,13 @@ impl StoreClient {
     /// accepted; anything else is a constraint failure. A turn whose session
     /// is `closing` or closed, or lies in the subtree an open tree operation
     /// stops (a cancel or close on the root or an ancestor, or a close of
-    /// the session itself), is refused [`StoreError::Refused`] with
-    /// [`EXPIRY_STOPPED`], nothing written: the stop intent wins and its
-    /// owner settles the turn.
-    pub async fn commit_tree_expiry(&self, record: TerminalRecord) -> Result<(), StoreError> {
+    /// the session itself), is [`TreeExpiry::Stopped`] with that stop,
+    /// nothing written: the stop intent wins and the turn is settled with
+    /// its cause.
+    pub async fn commit_tree_expiry(
+        &self,
+        record: TerminalRecord,
+    ) -> Result<TreeExpiry, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::TreeExpiry(record, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
@@ -710,15 +770,17 @@ impl StoreClient {
 
     /// Escalates an open close operation joined by another close (ownership
     /// §3.8): `force` replaces `graceful` and an earlier deadline replaces a
-    /// later one, never the reverse. Returns the row.
+    /// later one, never the reverse. The joining close's deadline is
+    /// `after_ms` from now on the deadline clock, read inside the
+    /// transaction. Returns the row.
     pub async fn commit_tree_op_escalation(
         &self,
         op: TreeOpId,
         mode: CloseMode,
-        deadline_ms: i64,
+        after_ms: i64,
     ) -> Result<TreeOpRow, StoreError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::TreeOpEscalation(op, mode, deadline_ms, reply))?;
+        self.send(Command::TreeOpEscalation(op, mode, after_ms, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 
@@ -786,6 +848,28 @@ impl StoreClient {
     ) -> Result<CleanupEvidence, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::CleanupEvidence(node.clone(), scope, reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Reads `node`'s live subtree for tree `wait` (ownership §3.7): its
+    /// open sessions by their latest turn's state, their queued and running
+    /// turns, whether an open operation covers the node, and the node's
+    /// mailbox cursor. Bounded by the tree's 256 open sessions. `None` for
+    /// no such node; a session outside every tree has an empty subtree.
+    pub async fn tree_settle(&self, node: &Node) -> Result<Option<TreeSettle>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TreeSettle(node.clone(), reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Reads captured cancel targets as they stand now (ownership §3.9), at
+    /// most a tree operation's 2,304 turns, in the given order.
+    pub async fn target_turns(
+        &self,
+        turns: Vec<(SessionId, TurnNumber)>,
+    ) -> Result<Vec<TargetTurn>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TargetTurns(turns, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 }

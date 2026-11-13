@@ -505,6 +505,36 @@ shell command settles only when the command finishes or after 60 s; see
 [Known limitations](#known-limitations). Cancelling an already finished turn
 returns `already_terminal: true`.
 
+`--tree` cancels every queued and running turn below a root or session
+(not the session's own turns); the sessions stay open for later rounds:
+
+```bash
+via cancel r_9c2kq7m1zt4a --tree --handle-file root.handle --wait
+```
+
+```json
+{"operation":41,"node":"r_9c2kq7m1zt4a","state":"done",
+ "targets":{"queued":5,"running":2},
+ "outcomes":{"cancelled":6,"completed":1,"failed":0,"unknown":0},
+ "turns":[{"turn":"s_c1…/3","state":"cancelled","cancel":{…}}],"total":2,
+ "cleanup":"quiescent","prior_uncertain":{"sessions":[],"total":0,"incomplete":false},
+ "recovered":false}
+```
+
+The targets are the turns live when the cancel is accepted. Queued ones
+are cancelled at once; running ones get a cancel order with one shared
+`--force-after` deadline. A target that finished on its own meanwhile
+counts under its own state. Without `--wait` the reply comes once the
+orders are sent (`state: running`, `cleanup: pending`); with it, when every
+target has ended. `cleanup` covers only the turns this cancel stopped;
+`prior_uncertain` lists sessions below the node whose earlier work was
+never proved stopped. `--op-key K` makes a retry return the same
+operation, its result once done. While the cancel runs, `spawn`, `resume`
+and `steer` below the node are refused (`admission_refused`,
+`data.reason: tree_operation`). One tree cancel or close runs per tree at
+a time: an identical unkeyed request joins it; anything else is refused
+`tree_operation` with `data.operation` naming the open one.
+
 ### `close`: end the session
 
 ```bash
@@ -522,6 +552,32 @@ session with open children is not closed (`children_open`, with
 `data.open_children`): close its children first. `mailbox` is the
 session's own mailbox cursor; `open_children` is non-zero only for a
 parent that `via daemon stop --force` closed while its children were open.
+
+A tree close closes every open session below the node, deepest first,
+then the node; `via close r_…` (a root) is always one, `--tree` asks for
+one on a session:
+
+```bash
+via close r_9c2kq7m1zt4a --handle-file root.handle --deadline-ms 60000
+```
+
+```json
+{"operation":42,"node":"r_9c2kq7m1zt4a","state":"closed","closed_sessions":5,
+ "cancelled_turns":2,"cleanup":"quiescent","uncertain_sessions":[],"uncertain_total":0,
+ "uncertain_incomplete":false,"mailbox":{"head":9,"acked_through":6,"pending":3},
+ "recovered":false}
+```
+
+It replies when the whole tree is closed. A parent closes only after its
+children, so its mailbox already holds their last notices. `--mode` and
+`--deadline-ms` (one deadline for the whole tree, not per session) apply
+as for a session close; a second identical close joins the first and may
+only make it stricter (`force`, an earlier deadline). Closing a closed
+root returns its stored result. `cleanup: uncertain` names, in
+`uncertain_sessions`, sessions in the tree whose work was never proved
+stopped. From acceptance on, nothing new starts in the tree; `--op-key K`
+makes a retry return the same operation. If the daemon stops or crashes
+mid-close, the next start finishes it (`recovered: true`).
 
 ### `status`: a session and one turn's progress
 
@@ -548,7 +604,8 @@ Poll `status` to watch a running turn. `--after-step N` and `--limit N`
 `children` (its own) and `mailbox` (its own, for its children's notices).
 
 `via status r_…` shows a root instead: its `limits`, open `children`, the
-tree's open sessions and live turns, and its mailbox cursor:
+tree's open sessions and live turns, its open tree cancel or close
+(`operation`, else `null`), and its mailbox cursor:
 
 ```json
 {"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
@@ -568,6 +625,21 @@ Prints the result envelope once the turn is terminal. The default bound is
 keeps running, so just wait again. Exit 3 if the turn ended `failed`,
 `cancelled` or `unknown` (the envelope is still printed). Ctrl-C exits 130
 without affecting the turn.
+
+`via wait r_… --tree` (or `s_… --tree`) waits until nothing below the node
+is queued or running and no tree cancel or close covers it, then exits 0
+whatever the outcomes:
+
+```json
+{"node":"r_9c2kq7m1zt4a","settled":true,"open_sessions":3,
+ "latest":{"completed":2,"failed":0,"cancelled":0,"unknown":1},
+ "mailbox":{"head":9,"acked_through":6}}
+```
+
+A session's own turns are not below it, so they never block its tree
+wait. At the bound it fails with `wait_timeout` and `data: {queued,
+running}`. Waiting from inside the parent's own turn can starve: that turn
+holds a harness-process slot its children may need.
 
 ### `result`: the envelope, now
 
@@ -828,13 +900,13 @@ Common errors (`data.kind`) and what to do:
 | `queue_full` | 8 turns already queued in the session; wait or cancel some |
 | `wait_timeout` | the turn is still running; call `wait` again or raise `--timeout-ms` |
 | `turn_not_finished` | `result` on a running turn; use `wait` |
-| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help). `data.reason: parent_changed`: an ancestor took new turns while this request was checked; retry |
+| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help). `data.reason: parent_changed`: an ancestor took new turns while this request was checked; retry. `data.reason: tree_operation`: a tree cancel or close (`data.operation`) covers the session or tree; wait for it (`via wait --tree`) and retry |
 | `no_active_turn` | `steer` found no running turn; nothing was applied. Use `resume` to start a turn |
 | `turn_mismatch` | `steer --expect-turn N` named another turn than the running one; nothing was applied |
 | `steer_failed` | `data.reason: not_steerable`: the turn cannot take a steer now (nothing applied; retry later or `resume`). `not_delivered`: delivery uncertain, the agent may still act on it. `not_recorded`: delivered, but VIA could not record it. See [`steer`](#steer-input-into-the-running-turn) |
 | `version_mismatch` | a daemon from a different `via` binary is running; `via daemon stop` it (it must be idle) and retry |
 | `daemon_stopping` | the daemon is shutting down; retry after it exits |
-| `store_error` | VIA could not persist state; see `via daemon status` (`health`, `store_failure`) and `<state>/via.log`. Do not blindly resend an unkeyed `spawn`; retry with the same `--idempotency-key` |
+| `store_error` | VIA could not persist state; see `via daemon status` (`health`, `store_failure`) and `<state>/via.log`. Do not blindly resend an unkeyed `spawn`; retry with the same `--idempotency-key`. On a tree cancel or close with `data.operation` and `operation_state: open`: the operation's own record could not be written; it stays in force and the next daemon start finishes it |
 | `daemon_unreachable` (exit 4) | on `steer` this can also mean the request was sent but its reply did not come within `--timeout-ms`; the steer then still proceeds in the daemon, and repeating the call with the same `--op-key` reads its outcome. Otherwise read `message`: it carries the daemon's startup error. Common causes: an invalid `daemon.json` (`daemon config invalid: …`, daemon exit 78); `runtime directory too long` (anchor socket paths must fit 108 bytes, so set a shorter `VIA_RUNTIME_DIR`); a daemon serving another state directory |
 
 ## Warnings

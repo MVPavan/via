@@ -1448,9 +1448,12 @@ impl Sandbox {
 /// Design §3.1 [r1.1], §11: a close set while the dispatcher holds a claimed
 /// turn at `core.dispatch.before_grant` makes the claim step roll back, and
 /// the close pass cancels the turn with no submission; a close set while
-/// `core.submit.before_commit` holds its submission is attached to the
-/// claim, so the turn starts with the order set and launches nothing. Both
-/// end `cancelled` with `cancel_cause = 'close'`. The close caller's
+/// `core.submit.before_commit` holds its submission makes the Store's
+/// submission gate refuse it (the session is durably `closing`, ownership
+/// §3.8), so its cancellation owner cancels it with no submission either.
+/// Both end `cancelled` with `cancel_cause = 'close'` and launch nothing.
+/// Before O4 the second committed its submission and started with the
+/// order set. The close caller's
 /// `core.close.before_subscribe` acknowledgement witnesses its order.
 #[cfg(feature = "test-failpoints")]
 #[test]
@@ -1497,7 +1500,7 @@ fn s1_close_reaches_claimed_turn() -> TestResult {
                 envelope["state"] == "cancelled"
                     && envelope["stop_reason"] == "interrupted"
                     && envelope["cancel"]["cleanup"] == "quiescent"
-                    && submitted == (point == "core.submit.before_commit"),
+                    && !submitted,
                 || format!("{point}: envelope {envelope}"),
             )?;
             let cause: String = sandbox.query(&format!(

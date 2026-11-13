@@ -161,6 +161,9 @@ impl TurnStop {
 pub(super) enum StopSpec {
     /// A caller `cancel` with its grace.
     Cancel { force_after: Duration },
+    /// A tree cancel's order (ownership §3.9): the operation's absolute
+    /// `force_at`, shared by every target, never re-sampled at attach.
+    CancelAt { force_at: tokio::time::Instant },
     /// A session `close`.
     Close {
         mode: CloseMode,
@@ -187,6 +190,10 @@ impl StopSpec {
         let (cause, force_at, close_by) = match self {
             Self::Cancel { force_after } => {
                 let force_at = cap(now + force_after);
+                (StopCause::Cancel, force_at, force_at + CLOSE_ALLOWANCE)
+            }
+            Self::CancelAt { force_at } => {
+                let force_at = cap(force_at.max(now));
                 (StopCause::Cancel, force_at, force_at + CLOSE_ALLOWANCE)
             }
             Self::Idle => {
@@ -528,6 +535,39 @@ impl Slot {
                     }
                     _ => entry.claim = Claim::Waiting,
                 }
+            }
+        }
+        self.wake();
+    }
+
+    /// A turn a stop holds (ownership §3.8, §6.3): `Claimed`, its
+    /// submission refused by the gate, `Cancelling{expiry}`, its expiry
+    /// refused by Store, or `Cancelling{request}`, a tree cancel owner's
+    /// cancellation known not committed. It is still durably `queued`, and becomes
+    /// `Cancelling{dispatcher}` with `cause`, dated by its attached order if
+    /// any, else now; the dispatcher cancels it with no harness-process
+    /// slot. Dropping its stop channels releases any waiter, which re-reads
+    /// the claim; callers joined on an expiry or a request keep waiting for
+    /// this cancellation's outcome. Wakes: a claim change.
+    pub(super) fn gated(&self, turn: TurnNumber, cause: CancelCause) {
+        {
+            let mut state = lock(&self.state);
+            if let Some(entry) = state.entry(turn)
+                && matches!(
+                    entry.claim,
+                    Claim::Claimed | Claim::Cancelling(Owner::Expiry | Owner::Request)
+                )
+            {
+                let requested_at = entry
+                    .stop
+                    .take()
+                    .and_then(|stop| stop.order.borrow().clone())
+                    .map_or_else(
+                        || rfc3339(std::time::SystemTime::now()),
+                        |order| order.requested_at,
+                    );
+                entry.claim = Claim::Cancelling(Owner::Dispatcher);
+                entry.cause = Some((cause, requested_at));
             }
         }
         self.wake();
@@ -1051,12 +1091,30 @@ impl Slot {
     /// A second close with `mode: force` escalates the attempt to force now
     /// (design §4 step 5). Wakes: an order attached.
     pub(super) fn escalate_close(&self) {
+        self.escalate_close_to(CloseMode::Force, None);
+    }
+
+    /// Escalates the close attempt monotonically (ownership §3.8, a joining
+    /// tree close): `force` replaces `graceful`, and an earlier `deadline`
+    /// replaces a later one, never the reverse; the stop orders are
+    /// re-attached, so each keeps its earlier times. Wakes: an order
+    /// attached.
+    pub(super) fn escalate_close_to(
+        &self,
+        mode: CloseMode,
+        deadline: Option<tokio::time::Instant>,
+    ) {
         {
             let mut state = lock(&self.state);
             let Some(close) = state.close.as_mut() else {
                 return;
             };
-            close.mode = CloseMode::Force;
+            if mode == CloseMode::Force {
+                close.mode = CloseMode::Force;
+            }
+            if let Some(deadline) = deadline {
+                close.deadline = close.deadline.min(deadline);
+            }
             let spec = close.spec();
             let requested_at = close.requested_at.clone();
             if let Some(running) = state.running.as_ref().filter(|running| !running.settling) {

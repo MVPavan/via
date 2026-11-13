@@ -46,6 +46,11 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod tree_op;
+mod tree_owner;
+mod tree_replay;
+mod tree_result;
+mod tree_wait;
 
 pub use batch::FailureBatches;
 #[cfg(feature = "test-support")]
@@ -60,6 +65,7 @@ pub use stop::{EngineShutdown, FinalEntry, StopMode};
 pub use terminal::envelope_at_maximum;
 #[cfg(feature = "test-support")]
 pub use terminal::turn_usage;
+pub use tree_op::TreeReply;
 
 /// A committed receipt and, when this request created or adopted the turn,
 /// that turn, now queued with its session's dispatcher. A replayed retry
@@ -174,6 +180,17 @@ pub struct Engine {
     /// work ends, so diagnostics hold at most [`DIAGNOSTIC_STEPS`] of the
     /// Store's blob-step slots and turn work keeps the rest.
     diagnostics: Arc<tokio::sync::Semaphore>,
+    /// This daemon's tree operations by tree (ownership §3.8): open ones
+    /// with their owner task, and ones errored or stopped in this daemon,
+    /// which joins answer. A `std` mutex, taken alone.
+    tree_ops: StdMutex<HashMap<via_store::RootId, Arc<tree_op::LiveOp>>>,
+    /// Open tree operations of this daemon, errored ones included:
+    /// unfinished work for idle exit, `--drain` and a plain stop (ownership
+    /// §8.5). A watch, so daemon main re-checks.
+    tree_owners: watch::Sender<usize>,
+    /// Tree operation owner tasks that panicked (runtime §2): failed tasks
+    /// in final shutdown's report.
+    tree_owners_failed: AtomicUsize,
     /// The tree clock and the live tree-deadline timers (ownership §6.3).
     trees: deadline::Trees,
     /// Test-only in-process Store fault backend; production builds have none.
@@ -207,6 +224,12 @@ struct Faults {
     timer_panics: AtomicUsize,
     /// This many deadline timers panic right after they claim a turn.
     expiry_panics: AtomicUsize,
+    /// This many tree cancel owner tasks panic right after they take a
+    /// queued target's cancellation.
+    owner_panics: AtomicUsize,
+    /// This many queued cancellations panic after their terminal commit,
+    /// before the turn leaves the queue.
+    panic_after_cancel_commit: AtomicUsize,
     /// The next deadline timer that reads its tree settled waits for
     /// `release` before it checks for a receipt meanwhile.
     hold_settled: AtomicBool,
@@ -276,6 +299,32 @@ struct Faults {
     steer_key_waiting: tokio::sync::Notify,
     /// Steer inputs handed to a driver.
     steer_calls: AtomicUsize,
+    /// Each close pass's cleanup mode and bound, as it starts the driver
+    /// close.
+    close_cleanup: std::sync::Mutex<Vec<(crate::CloseMode, tokio::time::Instant)>>,
+    /// Each absence-check re-probe pass's bound, as it starts.
+    absence_bounds: std::sync::Mutex<Vec<tokio::time::Instant>>,
+    /// The next absence check waits for `release` after a re-probe pass,
+    /// right before its poll sleep, whose wake-up time is already taken.
+    hold_absence_poll: AtomicBool,
+    /// The next tree join waits for `release` first, holding `admission`.
+    hold_before_join: AtomicBool,
+    /// The next tree acceptance or escalation waits for `release` just
+    /// before its Store write, holding `admission`.
+    hold_tree_op_commit: AtomicBool,
+    /// The next tree operation owner waits for `release` before its
+    /// result and `done` write.
+    hold_before_done: AtomicBool,
+    /// Counts down on each tree close target; the one taking it to zero
+    /// waits for `release` first, holding no lock.
+    hold_before_target: AtomicUsize,
+    /// Notified when a tree request is about to take `admission`.
+    tree_op_admission: tokio::sync::Notify,
+    /// Notified when a cancel owner waits for a queued target's
+    /// cancellation owner before its early reply.
+    tree_cancel_settling: tokio::sync::Notify,
+    /// Tree `wait` reads that found the subtree unsettled.
+    tree_wait_unsettled: AtomicUsize,
 }
 
 /// Committed facts of a turn whose execution a force stop abandoned.
@@ -478,6 +527,9 @@ impl Engine {
             open_sessions: AtomicUsize::new(open_sessions),
             data_size: tokio::sync::Mutex::new(None),
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
+            tree_ops: StdMutex::new(HashMap::new()),
+            tree_owners: watch::Sender::new(0),
+            tree_owners_failed: AtomicUsize::new(0),
             trees,
             #[cfg(test)]
             faults: Faults::default(),

@@ -815,13 +815,21 @@ impl Engine {
             return Err(ApiError::STORE);
         }
         let frozen = Frozen::of(&snapshot.route);
-        match retry_key(params.op_key.as_deref())?.map(str::to_owned) {
-            Some(key) => {
-                let identity = retry_identity(raw_params, &hash, None)?;
-                self.keyed_steer(params, &frozen, (key, identity)).await
-            }
-            None => self.deliver_steer(params, &frozen, None).await,
+        // Ownership §3.4: a keyed steer replays first; only a fresh one
+        // meets the tree fence ([`Self::keyed_steer`]).
+        if let Some(key) = retry_key(params.op_key.as_deref())?.map(str::to_owned) {
+            let identity = retry_identity(raw_params, &hash, None)?;
+            return self.keyed_steer(params, &frozen, (key, identity)).await;
         }
+        // Ownership §3.4, §3.8: a session an open tree operation covers is
+        // not steered; checked under `admission`, which acceptance commits
+        // its intent under.
+        {
+            let admission = self.admission.lock().await;
+            self.tree_op_fence(&params.session, false, &admission)
+                .await?;
+        }
+        self.deliver_steer(params, &frozen, None).await
     }
 
     /// Checks the route's steer support, selects the steered turn, waits

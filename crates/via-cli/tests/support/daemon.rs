@@ -405,7 +405,8 @@ pub(crate) fn collect_available(
 
 /// Checks a decoded reply's CLI exit against C1 §1, including terminal wait/result.
 pub(crate) fn cli_exit_matches(args: &[&str], status: ExitStatus, reply: Option<&Value>) -> bool {
-    if matches!(args.first(), Some(&"wait" | &"result")) {
+    // A tree `wait` (ownership §3.7) settles a subtree, not one turn: exit 0.
+    if matches!(args.first(), Some(&"wait" | &"result")) && !args.contains(&"--tree") {
         match reply.and_then(|value| value["state"].as_str()) {
             Some("completed") => status.success(),
             Some("failed" | "cancelled" | "unknown") => status.code() == Some(3),

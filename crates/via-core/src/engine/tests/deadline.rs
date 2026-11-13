@@ -28,7 +28,7 @@ use crate::{ApiError, SessionId};
 
 const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
 /// The tree deadline of these tests, from the root's open.
-const DEADLINE: Duration = Duration::from_secs(10);
+pub(super) const DEADLINE: Duration = Duration::from_secs(10);
 /// Real time a [`Still`] or a [`spin_until`] lasts at most: a liveness cap
 /// for a stuck test, never part of what a test measures.
 const CAP: Duration = Duration::from_secs(10);
@@ -73,7 +73,7 @@ impl Still {
 
 /// Yields until `ready`, so other tasks and the timer driver run, without
 /// moving the paused clock.
-async fn spin_until(mut ready: impl FnMut() -> bool) {
+pub(super) async fn spin_until(mut ready: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
     while !ready() {
         assert!(started.elapsed() < CAP, "the condition was never reached");
@@ -104,7 +104,7 @@ async fn marker(dir: &std::path::Path, name: String) {
 }
 
 /// Opens a root with `deadline`; its id and receipt.
-async fn open_root(engine: &Engine, deadline: Duration) -> (String, Value) {
+pub(super) async fn open_root(engine: &Engine, deadline: Duration) -> (String, Value) {
     let raw = json!({"handle":ROOT_HANDLE,"limits":{"max_children":8},
         "deadline_ms":deadline.as_millis()});
     let params = serde_json::from_value(raw.clone()).unwrap();
@@ -132,7 +132,7 @@ async fn spawn_child(
     engine.spawn(params, &raw.to_string()).await
 }
 
-async fn queued_child(engine: &Engine, root: &str) -> SessionId {
+pub(super) async fn queued_child(engine: &Engine, root: &str) -> SessionId {
     spawn_child(engine, root, (HANDLE, None))
         .await
         .unwrap()
@@ -172,7 +172,7 @@ async fn queued(engine: &Engine, root: &str) -> u32 {
 }
 
 /// Yields until the tree has `n` queued turns, without moving the clock.
-async fn until_queued(engine: &Engine, root: &str, n: u32) {
+pub(super) async fn until_queued(engine: &Engine, root: &str, n: u32) {
     let started = std::time::Instant::now();
     while queued(engine, root).await != n {
         assert!(started.elapsed() < CAP, "the tree never had {n} queued");
@@ -181,13 +181,13 @@ async fn until_queued(engine: &Engine, root: &str, n: u32) {
 }
 
 /// The timer's sweep found nothing more: its next pass ends it.
-async fn swept(engine: &Engine) {
+pub(super) async fn swept(engine: &Engine) {
     tokio::time::advance(RETRY).await;
     spin_until(|| engine.trees.live() == 0).await;
 }
 
 /// The root's notices as `(child, state, failure_class)`.
-async fn notices(engine: &Engine, root: &str) -> Vec<(String, String, Value)> {
+pub(super) async fn notices(engine: &Engine, root: &str) -> Vec<(String, String, Value)> {
     let params = json!({"parent":root,"after":0,"limit":1000});
     let page = engine
         .mailbox(serde_json::from_value(params).unwrap())
@@ -209,7 +209,7 @@ async fn notices(engine: &Engine, root: &str) -> Vec<(String, String, Value)> {
 
 /// `session`'s turn 1 expired: `failed(deadline_tree)`, never submitted,
 /// `cancel` null, one `turn.ended`.
-async fn assert_failed_never_submitted(engine: &Engine, session: &SessionId) {
+pub(super) async fn assert_failed_never_submitted(engine: &Engine, session: &SessionId) {
     assert_eq!(
         event_types(engine, session).await,
         ["turn.queued", "turn.ended"]
@@ -1033,7 +1033,7 @@ fn a_running_child_ends_at_the_earlier_of_its_tree_and_wall_deadlines() {
 /// Store failpoints: the writer held at a read, the submission held before
 /// its commit, and the expiry write failed.
 #[cfg(feature = "test-failpoints")]
-mod barriers {
+pub(super) mod barriers {
     use std::path::Path;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -1051,7 +1051,7 @@ mod barriers {
 
     /// Store's writer thread hits this before each read it serves; armed
     /// with `pause`, it holds that read, and so every Store request.
-    const READ: &str = "store.read.delay_ms";
+    pub(in crate::engine::tests) const READ: &str = "store.read.delay_ms";
     /// Core's submission, after its preparation, before its Store commit.
     const SUBMIT: &str = "core.submit.before_commit";
     /// Store's expiry write, before its commit.
@@ -1071,7 +1071,11 @@ mod barriers {
 
     /// Holds Store's writer at its next read, made here, until [`unhold`];
     /// that read's occurrence. Requests sent meanwhile wait behind it.
-    async fn hold_writer(engine: &Arc<Engine>, dir: &Path, root: &str) -> u64 {
+    pub(in crate::engine::tests) async fn hold_writer(
+        engine: &Arc<Engine>,
+        dir: &Path,
+        root: &str,
+    ) -> u64 {
         let read = engine.store.read_count() + 1;
         let command = json!({"token":FAILPOINT_TOKEN,"occurrence":read,"action":"pause"});
         std::fs::write(dir.join(format!("{READ}.json")), command.to_string()).unwrap();
@@ -1084,7 +1088,7 @@ mod barriers {
         read
     }
 
-    fn release(dir: &Path, point: &str, occurrence: u64) {
+    pub(in crate::engine::tests) fn release(dir: &Path, point: &str, occurrence: u64) {
         std::fs::write(dir.join(format!("{point}.{occurrence}.release")), b"").unwrap();
     }
 

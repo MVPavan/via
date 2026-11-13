@@ -67,7 +67,10 @@ fn injected() -> StoreError {
 }
 
 impl TurnJournal for FaultJournal {
-    async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
+    async fn commit_submission(
+        &self,
+        record: SubmissionRecord,
+    ) -> Result<via_store::Submitted, StoreError> {
         if self.submission_fails {
             return Err(injected());
         }

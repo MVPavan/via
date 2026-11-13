@@ -15,7 +15,7 @@ use via_adapters::{
 };
 use via_store::{
     AcceptanceRecord, CancelCause, Prompt, QueuedTurn, StepRow, StepsRecord, StoreError,
-    SubmissionGate, SubmissionRecord, TerminalExtras, TerminalRecord,
+    SubmissionRecord, TerminalExtras, TerminalRecord,
 };
 
 use super::batch::AffectedTurn;
@@ -86,10 +86,11 @@ pub(super) enum SubmitFailure {
     /// the same write, and no Store write failed (design §7.3). No
     /// queueing when Store itself could not parse the row.
     Corrupt(Option<Queueing>),
-    /// The submission gate refused the turn, its tree's deadline having
-    /// passed (ownership §3.8, §6.3): nothing was written and no Store
-    /// write failed; the dispatcher, which holds the claim, expires it.
-    Gated,
+    /// The submission gate refused the turn (ownership §3.8, §6.3): nothing
+    /// was written and no Store write failed. A stop's refusal goes to the
+    /// turn's cancellation owner, with the gate's cause; the tree
+    /// deadline's to expiry, by the dispatcher, which holds the claim.
+    Gated(via_store::SubmissionGate),
 }
 
 /// A queued turn's dispatch decision from its predecessors' durable state.
@@ -1332,6 +1333,17 @@ impl Engine {
                 return Cancelled::Failed(outcome);
             }
         };
+        #[cfg(test)]
+        if self
+            .faults
+            .panic_after_cancel_commit
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            panic!("an injected failure after a queued cancellation's commit");
+        }
         slot.pop(turn);
         self.unresolved.resolve(session, turn);
         self.queued.fetch_sub(1, Ordering::AcqRel);
@@ -2854,14 +2866,13 @@ impl Engine {
             })
             .await;
         match committed {
-            Ok(()) => head.committed(1),
+            Ok(via_store::Submitted::Committed) => head.committed(1),
+            // Nothing was written: the sequence stays the session's next.
+            Ok(via_store::Submitted::Gated(gate)) => {
+                drop(head);
+                return Err(SubmitFailure::Gated(gate));
+            }
             Err(error) => {
-                // Ownership §3.8: refused in the submission's transaction,
-                // nothing written; not a Store failure.
-                if let Some(SubmissionGate::TreeDeadline) = SubmissionGate::of(&error) {
-                    drop(head);
-                    return Err(SubmitFailure::Gated);
-                }
                 let outcome = WriteOutcome::of(&error);
                 if outcome.head_unknown() {
                     head.lost();
