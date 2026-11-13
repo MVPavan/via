@@ -246,13 +246,19 @@ one kept. Delivery needs both facts, in
 either order: the tagged `userMessage` item and a valid `{turnId}` reply
 naming the accepted turn. An item followed by an error, a malformed reply
 or a reply naming another turn is `not_delivered` (uncertain), never
-delivered, and a keyed steer stores that failure. An item read first waits
-for its reply up to 5 s past its decode, or until the turn's end; with no
-valid reply by then it is `not_delivered`, and a valid reply arriving later
-makes it `not_recorded` (the vendor took the input, VIA recorded no
-`steer.delivered`). The steer is never answered after its turn's end:
-whatever is unanswered then is answered from what was read (both facts:
-delivered; else uncertain).
+delivered, and a keyed steer stores that failure. With the item read
+first, the 5 s bounds only the observation: its `steer.delivered` waits
+for the reply up to 5 s past the item's decode, or until the turn's seal
+if that comes first, and past that wait none goes out. That expiry does
+not answer the caller, whose request stays pending until the reply or the
+turn's end decides its one outcome: a valid reply within the wait is
+delivered (`steer.delivered`, success); a valid reply after it, before the
+turn's end, is `not_recorded` (the vendor took the input, VIA recorded no
+`steer.delivered`); an error, malformed or contradicting reply is
+`not_delivered` when it is read; no reply by the turn's end is
+`not_delivered` (uncertain) at that end. The steer is never answered
+after its turn's end: whatever is unanswered then is answered from what
+was read (both facts: delivered; else uncertain).
 
 The `turn/steer` request carries its turn's write token (C2 §2): a steer
 not yet started when its turn completes, is cancelled, forced or dropped is
