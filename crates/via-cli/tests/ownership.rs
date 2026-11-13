@@ -1552,3 +1552,211 @@ fn o3_accepted_turns_keep_their_frozen_bound_across_a_narrowing() -> TestResult 
         notices_match_terminals(sandbox)
     })
 }
+
+/// A fake turn `turn` with prompt `prompt` that takes one steer before it
+/// completes.
+fn steered(turn: u32, prompt: &str) -> Value {
+    let vendor_turn = format!("fake-turn-{turn}");
+    json!({"expected_request":{"type":"start","turn":turn,"prompt":prompt},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":vendor_turn}},
+        {"action":"expect_request","expected":{"type":"steer"}},
+        {"action":"emit","message":{"type":"steer_delivered","id":3,"vendor_turn_id":vendor_turn}},
+        {"action":"emit","message":{"type":"terminal","vendor_turn_id":vendor_turn,
+         "status":"completed","final_text":"done","stop_reason":"end_turn"}}]})
+}
+
+/// A fake turn `turn` with prompt `prompt` that runs until it is
+/// interrupted.
+fn interruptible(turn: u32, prompt: &str) -> Value {
+    let vendor_turn = format!("fake-turn-{turn}");
+    json!({"expected_request":{"type":"start","turn":turn,"prompt":prompt},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":vendor_turn}},
+        {"action":"expect_request","expected":{"type":"interrupt"}},
+        {"action":"emit","message":{"type":"terminal","vendor_turn_id":vendor_turn,
+         "status":"interrupted","final_text":"","stop_reason":"interrupted"}}]})
+}
+
+/// Ownership §2, §6.2, roadmap O3: a depth-4 lifecycle. A chain root → S1
+/// → S2 → S3 → S4 at `max_depth` 4. Each ancestor's handle (S3, S2, S1,
+/// then the root) resumes S4, steers its running turn (delivered) and
+/// cancels another running turn; S1's handle closes it, and S3's, S2's
+/// and the root's return the same close result. A sibling branch's handle and S4's own
+/// handle on its parent are `invalid_handle`; a spawn at depth 5 is
+/// `tree_limit`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one chain's authority matrix keeps its steps together"
+)]
+fn o3_a_depth_four_chain_under_every_ancestor_handle() -> TestResult {
+    const H1: &str = "h_111111111111111111111111111111111111111111A";
+    const H2: &str = "h_222222222222222222222222222222222222222222A";
+    const H3: &str = "h_333333333333333333333333333333333333333333A";
+    const H4: &str = "h_444444444444444444444444444444444444444444A";
+    const HX: &str = "h_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXA";
+    let ancestors = [H3, H2, H1, ROOT_HANDLE];
+    let mut scripts = vec![
+        completes(1, "s1"),
+        completes(1, "s2"),
+        completes(1, "s3"),
+        completes(1, "d0"),
+        completes(1, "x1"),
+    ];
+    for (index, turn) in (0..ancestors.len()).zip((2_u32..).step_by(2)) {
+        scripts.push(steered(turn, &format!("steer{index}")));
+        scripts.push(interruptible(turn + 1, &format!("hold{index}")));
+    }
+    let fixture = json!({"profile": steer_profile(), "scripts": scripts});
+    scenario("o3_depth_four", &fixture, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "4"])?,
+            "root_id",
+        )?;
+        let mut parent = (root.clone(), ROOT_HANDLE);
+        let mut chain = Vec::new();
+        for (prompt, handle) in [("s1", H1), ("s2", H2), ("s3", H3), ("d0", H4)] {
+            let receipt = spawn_under(sandbox, evidence, (&parent.0, parent.1), (prompt, handle))?;
+            let session = text(&receipt, "session_id")?;
+            wait(sandbox, evidence, &format!("{session}/1"), "completed")?;
+            chain.push((session.clone(), receipt["depth"].clone()));
+            parent = (session, handle);
+        }
+        check(
+            chain
+                .iter()
+                .map(|(_, depth)| depth.clone())
+                .collect::<Vec<_>>()
+                == [json!(1), json!(2), json!(3), json!(4)],
+            || format!("unexpected depths: {chain:?}"),
+        )?;
+        let s1 = chain[0].0.clone();
+        let s3 = chain[2].0.clone();
+        let s4 = chain[3].0.clone();
+        for (index, (handle, turn)) in ancestors.iter().zip((2_u32..).step_by(2)).enumerate() {
+            let prompt = format!("steer{index}");
+            cli(
+                sandbox,
+                evidence,
+                &format!("resume_{prompt}"),
+                &[
+                    "resume", &s4, "--prompt", &prompt, "--handle", handle, "--json",
+                ],
+            )?;
+            await_count(
+                sandbox,
+                &format!(
+                    "SELECT count(*) FROM turns WHERE session_id='{s4}' AND number={turn} \
+                     AND accepted_at IS NOT NULL"
+                ),
+                1,
+            )?;
+            let steer = cli(
+                sandbox,
+                evidence,
+                &format!("steer_{index}"),
+                &["steer", &s4, "--text", "more", "--handle", handle, "--json"],
+            )?;
+            check(steer["delivery"] == "injected", || {
+                format!("ancestor {index} did not steer: {steer}")
+            })?;
+            wait(sandbox, evidence, &format!("{s4}/{turn}"), "completed")?;
+            let prompt = format!("hold{index}");
+            cli(
+                sandbox,
+                evidence,
+                &format!("resume_{prompt}"),
+                &[
+                    "resume", &s4, "--prompt", &prompt, "--handle", handle, "--json",
+                ],
+            )?;
+            await_count(
+                sandbox,
+                &format!(
+                    "SELECT count(*) FROM turns WHERE session_id='{s4}' AND number={} \
+                     AND accepted_at IS NOT NULL",
+                    turn + 1
+                ),
+                1,
+            )?;
+            let cancelled = cli(
+                sandbox,
+                evidence,
+                &format!("cancel_{index}"),
+                &["cancel", &s4, "--handle", handle, "--json"],
+            )?;
+            check(cancelled["turn"] == format!("{s4}/{}", turn + 1), || {
+                format!("ancestor {index} did not cancel: {cancelled}")
+            })?;
+            wait(
+                sandbox,
+                evidence,
+                &format!("{s4}/{}", turn + 1),
+                "cancelled",
+            )?;
+        }
+        // Outside the subtree: a sibling branch under S1, and S4 on its
+        // own parent.
+        let x = spawn_under(sandbox, evidence, (&s1, H1), ("x1", HX))?;
+        wait(
+            sandbox,
+            evidence,
+            &format!("{}/1", text(&x, "session_id")?),
+            "completed",
+        )?;
+        for (name, target, handle) in [("x", &s4, HX), ("own_on_parent", &s3, H4)] {
+            for (verb, args) in [
+                (
+                    "resume",
+                    vec![
+                        "resume", target, "--prompt", "z", "--handle", handle, "--json",
+                    ],
+                ),
+                (
+                    "steer",
+                    vec!["steer", target, "--text", "z", "--handle", handle, "--json"],
+                ),
+                (
+                    "cancel",
+                    vec!["cancel", target, "--handle", handle, "--json"],
+                ),
+                ("close", vec!["close", target, "--handle", handle, "--json"]),
+            ] {
+                refused(
+                    sandbox,
+                    evidence,
+                    &format!("{name}_{verb}"),
+                    &args,
+                    "invalid_handle",
+                )?;
+            }
+        }
+        let file = handle_file(sandbox, H4)?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_depth_five",
+            &spawn_args(&s4, &file, ("d5", HX)),
+            "tree_limit",
+        )?;
+        check(
+            error["data"]["limit"] == "max_depth" && error["data"]["max"] == 4,
+            || format!("unexpected depth-5 refusal: {error}"),
+        )?;
+        let closed = close(sandbox, evidence, "close_s1", (&s4, H1))?;
+        check(
+            closed["state"] == "closed" && closed["open_children"] == 0,
+            || format!("S1's handle did not close S4: {closed}"),
+        )?;
+        // Every other ancestor's close returns the same result.
+        for (name, handle) in [
+            ("close_s3", H3),
+            ("close_s2", H2),
+            ("close_root", ROOT_HANDLE),
+        ] {
+            let again = close(sandbox, evidence, name, (&s4, handle))?;
+            check(again == closed, || format!("{name} returned {again}"))?;
+        }
+        notices_match_terminals(sandbox)
+    })
+}
