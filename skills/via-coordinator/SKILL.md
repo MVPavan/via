@@ -186,10 +186,10 @@ Spawn refusals specific to the tree:
 
 | Error | Action |
 |---|---|
-| `tree_limit` (`data.limit: max_children`) | Close finished children (section 9), then spawn again. |
+| `tree_limit` (`data.limit: max_children`) | Plan batches that leave places for reviewers and fix rounds. Close only children whose verification and every planned round are finished (section 9), then spawn again; never close a writer that may still need a fix round. |
 | `tree_deadline_passed` | The run's deadline passed. Open a new root and spawn replacement sessions there. |
 | `bound_exceeds_parent` (spawn or resume) | `data.ancestor` names the refusing root or session, `data.dimension` the cause: `mode`, pass a narrower `--bound`; `network`, drop `--network`; `write_roots`, move `--allow-dir` (and, on spawn, `--cwd`) inside the ceiling's directories; `unstated`, pass an explicit `--bound`; `passthrough` (`data.field: vendor_args`), on spawn drop the `-- VENDOR_ARG…`. A resume cannot change a session's `cwd` or vendor arguments: if those are the cause, spawn a replacement session. A ceiling that is itself wrong needs a new root. |
-| `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running. A refused spawn or resume has no `data.operation`; `via status "$ROOT"` shows it (`operation`). `via wait "$ROOT" --tree`, then retry. |
+| `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running. A refused spawn or resume has no `data.operation`; `via status "$ROOT"` shows it (`operation`). `via wait "$ROOT" --tree`, then retry; an `operation.error` stops that (section 9). |
 | `session_closed`, `data.field: parent` | The root is closing or closed; open a new root. |
 
 ## 6. Collect completions: the mailbox
@@ -213,11 +213,14 @@ via mailbox "$ROOT" --wait-ms 30000 --json > "$RUN/mail.json"   # unacknowledged
 recorded=yes
 while read -r notice; do
   T=$(jq -r .turn <<<"$notice"); R=$(jq -r .revision <<<"$notice")
-  grep -qxF "$T $R" "$RUN/seen" && continue        # already recorded
-  rc=0; via result "$T" --json > "$RUN/results/${T/\//-}.r$R.json" || rc=$?
+  grep -qxF "$T $R" "$RUN/seen" && continue        # notice already handled
+  rc=0; via result "$T" --json > "$RUN/envelope.json" || rc=$?
   # 0: completed; 3: failed, cancelled or unknown, envelope written; else stop
   if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then recorded=no; break; fi
-  echo "$T $R" >> "$RUN/seen"                      # the saved envelope is the record
+  E=$(jq -r .revision "$RUN/envelope.json")        # the current envelope's revision
+  F="$RUN/results/${T/\//-}.r$E.json"              # one record per (turn, revision E)
+  [ -e "$F" ] || mv "$RUN/envelope.json" "$F"
+  echo "$T $R" >> "$RUN/seen"                      # received; ack may cover it
 done < <(jq -c '.notices[]' "$RUN/mail.json")
 if [ "$recorded" = yes ] && [ "$(jq '.notices | length' "$RUN/mail.json")" -gt 0 ]; then
   via mailbox ack "$ROOT" --through "$(jq .next_after "$RUN/mail.json")" \
@@ -225,7 +228,10 @@ if [ "$recorded" = yes ] && [ "$(jq '.notices | length' "$RUN/mail.json")" -gt 0
 fi
 ```
 
-Then update the task table from each new envelope in `$RUN/results`
+`via result` returns the turn's current envelope, so key the outcome by the
+envelope's own `revision` (E), not the notice's (R): when E is above R the
+notice is superseded and its outcome is the newer revision, recorded once.
+Then update the task table from each new file in `$RUN/results`
 (section 7).
 
 - Repeat passes until every turn you are waiting for has a recorded
@@ -364,13 +370,21 @@ latest turn's state). Exit 2 with `wait_timeout` means no settled snapshot
 was read before the bound: `data.queued` and `data.running` are the last
 completed read's counts, `null` when no read finished. Zero counts mean
 that, at that read, an open tree operation was the reason
-(`via status "$ROOT"` shows `operation`). Run it again. Settled is
+(`via status "$ROOT"` shows `operation`). Run it again, unless
+`via status "$ROOT" --json | jq .operation.error` is not `null`: that
+operation errored in this daemon and will not finish (a `--wait` or
+`--op-key` retry of it is `store_error`, `data.operation_state: open`).
+Stop retrying, keep `$RUN` and its op keys, and ask the user: only a daemon
+restart replays it (`via daemon stop --force`, which stops every session of
+that daemon; a drain waits for the operation forever). Settled is
 a snapshot: a later spawn or resume unsettles it. It does not read notices
 for you; run a mailbox pass after it.
 
-**Close finished workers** during the run to free places under
-`max_children`: `via close "$SESSION" --handle-file "$RUN/root.handle"
---json`. Check its `cleanup` and `leftovers`. Closing twice is safe.
+**Close a worker** during the run only after its verification and every
+planned round are finished (a closed session refuses resume), to free a
+place under `max_children`: `via close "$SESSION" --handle-file
+"$RUN/root.handle" --json`. Check its `cleanup` and `leftovers`. Closing
+twice is safe.
 
 **Close the root** when the run is over. It closes every open child, then
 the root, and replies when all are closed:
@@ -390,7 +404,11 @@ via close "$ROOT" --handle-file "$RUN/root.handle" --op-key "$RUN_ID-close" \
   each, `via status "$S"` shows `process.cleanup`, and `via close "$S"
   --handle-file "$RUN/root.handle" --json` (safe on a closed session)
   returns its own stored close result with `leftovers`; check for leftover
-  processes before you reuse its workspace.
+  processes before you reuse its workspace. If `uncertain_incomplete` is
+  true or `uncertain_total` exceeds the list's length, the list is partial:
+  check every child of `via list --root "$ROOT"` (closed and superseded
+  ones included) the same way. Keep the workspace and `$RUN` of any child
+  not proved stopped.
 - `mailbox.pending` above 0 means unrecorded notices: the closed root's
   mailbox stays readable; run a final mailbox pass and acknowledge.
 - A retry with the same `--op-key` returns the same result; closing a

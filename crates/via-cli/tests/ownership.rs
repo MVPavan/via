@@ -1967,9 +1967,22 @@ fn fake_daemon(
                     .write_all(format!("{reply}\n").as_bytes())
                     .map_err(text)
             };
+            // The CLI's handshake, in order, answered as the real
+            // server answers it (`server/dispatch.rs`).
             let hello = request(&mut line)?;
-            answer(&hello["id"], &json!({"api_version":1}))?;
+            if hello["method"] != "hello" {
+                return Err(format!("not a hello request: {hello}"));
+            }
+            let pid = std::process::id();
+            answer(
+                &hello["id"],
+                &json!({"api_version":1,"daemon_version":env!("CARGO_PKG_VERSION"),
+                    "daemon_pid":pid,"deprecations":[]}),
+            )?;
             let status = request(&mut line)?;
+            if status["method"] != "daemon/status" {
+                return Err(format!("not a daemon/status request: {status}"));
+            }
             answer(&status["id"], &json!({"store_path":store_path}))?;
             let mailbox = request(&mut line)?;
             if mailbox["method"] != "mailbox" {
