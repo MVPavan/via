@@ -117,8 +117,8 @@ of `session` and `root`; both or neither is `invalid_params`.
 ### 3.2 `root/open`
 
 > **Moved to C1 §3.15 (O2, via-dz3.2)** with `label`, `limits` and the key;
-> `ceiling` and `max_depth` up to 4 with O3 (via-dz3.3). Still here until
-> it lands: `deadline_ms` (O5); C1 refuses it as `invalid_params`.
+> `ceiling` and `max_depth` up to 4 with O3 (via-dz3.3); `deadline_ms`
+> with O5 (via-dz3.4).
 
 CLI: `via root open [--label L] [--max-children N] [--max-depth N]
 [--deadline-ms N] [--ceiling-bound B [--ceiling-allow-dir D]…
@@ -159,7 +159,8 @@ hash, key) before the reply. Errors: `invalid_params`, `store_error`,
 
 > **Moved to C1 §3.2 (O2, via-dz3.2)** for a root `parent`: checks 1 and
 > 4, the receipt members; a session `parent`, checks 3 and 5 with O3
-> (via-dz3.3). Still here: the deadline check (O5).
+> (via-dz3.3); check 2 and `effective.tree_deadline_at` with O5
+> (via-dz3.4).
 
 New params: `parent?` (`s_…` or `r_…`) and `parent_handle?` (required with
 `parent`, else `invalid_params`; CLI `--parent-handle-file F` or
@@ -187,7 +188,8 @@ The receipt gains `parent`, `root` and `depth`; `effective` gains
 
 > **Moved to C1 §2, §3.3 and §3.6 (O3, via-dz3.3):** authority, the
 > resume bound re-check, `children_open` and the close result members.
-> Still here: the tree deadline (O5) and the tree-operation refusals (O4).
+> The tree deadline to C1 §3.3 with O5 (via-dz3.4). Still here: the
+> tree-operation refusals (O4).
 
 - Authority per §2; key replay before the checks below.
 - `resume` of a child rechecks bounds (§4) against every ancestor's current
@@ -500,9 +502,9 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 ### 3.12 New error kinds
 
 > **Moved to C1 §8.1 (O2, via-dz3.2):** `root_not_found`, `tree_limit`,
-> `tree_deadline_passed` (reserved) and the reused kinds;
+> `tree_deadline_passed` (in force since O5) and the reused kinds;
 > `bound_exceeds_parent`, `children_open` and `parent_changed` with O3
-> (via-dz3.3). Still here: `deadline_tree` (O5).
+> (via-dz3.3); `deadline_tree` to C1 §8.2 (O5, via-dz3.4).
 
 | Code | `kind` | When |
 |---|---|---|
@@ -676,6 +678,11 @@ design.
 
 ### 6.3 Aggregate deadline
 
+> **Moved to C1 §3.15, §7.2, §7.6 and §8.2 and runtime §6, §8 (O5,
+> via-dz3.4).** Still here until they land: a covering tree cancel or close
+> winning over expiry, live and at restart (O4; the Store's expiry batch
+> already refuses under an open operation), and disarming at root close.
+
 `deadline_at` is absolute, stored on the root and immutable, so it survives
 retries, resumes, replacement sessions and restarts. It cannot be extended,
 and existing children cannot move to a new root: a caller that needs more
@@ -843,8 +850,9 @@ restart either replay it or prove it moot.
 ### 8.1 Atomic claims at spawn and resume
 
 > **Moved to C1 §3.2 and §4.3 (O3, via-dz3.3)** for the parent, depth,
-> fan-out, tree-size and bound checks and the expected-version guard. Still
-> here: the tree-operation and deadline checks (O4, O5).
+> fan-out, tree-size and bound checks and the expected-version guard; the
+> deadline check with O5 (via-dz3.4), C1 §3.2 and §3.3. Still here: the
+> tree-operation checks (O4).
 
 The receipt transaction re-reads, under the single writer, the parent's open
 state, the open tree operation of the tree, the parent's open children, the
@@ -890,7 +898,8 @@ re-reads and re-checks once; a second conflict is `admission_refused`
      `closing` marks still in place.
 3. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,
    queued turns without submission and without a durable stop (§6.3) fail
-   `deadline_tree`, with notices.
+   `deadline_tree`, with notices. *Moved to runtime §8 (O5, via-dz3.4),
+   with step 5's timers; it follows step 2 once O4 lands.*
 4. The existing queued pass and completion of sessions left `closing`,
    **excluding** every session that is a target **or the selected node** of
    a tree close (open, or completed in step 2). Queued turns cancelled or

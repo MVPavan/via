@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use via_store::{
     AcceptanceRecord, Bounds, ChildSpawn, CleanupEvidence, CloseMode, ClosedOutcome, ClosedRecord,
-    EvidenceScope, Identity, MailCursor, MailQuery, Node, ResumeRecord, RevisionRecord,
-    RootClosure, RootId, RootKey, RootRecord, RootState, SessionEdge, SessionId, SessionTree,
-    SpawnRecord, Store, StoreClient, StoreError, SubmissionRecord, SubmitFailedRecord,
+    DeadlineClock, EvidenceScope, Identity, MailCursor, MailQuery, Node, ResumeRecord,
+    RevisionRecord, RootClosure, RootId, RootKey, RootRecord, RootState, SessionEdge, SessionId,
+    SessionTree, SpawnRecord, Store, StoreClient, StoreError, SubmissionRecord, SubmitFailedRecord,
     TerminalRecord, TreeGuard, TreeLimits, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup,
     TreeReceipt, TreeRefusal, TreeTargets, TurnNumber,
 };
@@ -72,7 +72,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let state = v10::private_dir();
-        let store = Store::open(state.path()).unwrap();
+        let store = opened(state.path());
         Self {
             state,
             store: Some(store),
@@ -98,7 +98,7 @@ impl Fixture {
         conn.execute_batch(&format!("PRAGMA foreign_keys=ON; BEGIN; {sql}; COMMIT;"))
             .unwrap();
         drop(conn);
-        self.store = Some(Store::open(self.state.path()).unwrap());
+        self.store = Some(opened(self.state.path()));
     }
 
     fn query<T: rusqlite::types::FromSql>(&self, sql: &str) -> T {
@@ -109,6 +109,14 @@ impl Fixture {
         .unwrap();
         conn.query_row(sql, [], |row| row.get(0)).unwrap()
     }
+}
+
+/// The Store at `state`, its tree deadline clock at the receipts' time,
+/// [`AT_MS`] (ownership §6.3: deadlines are read on that clock).
+fn opened(state: &Path) -> Store {
+    let store = Store::open(state).unwrap();
+    assert!(store.set_deadline_clock(DeadlineClock::new(|| AT_MS)));
+    store
 }
 
 fn path(fixture: &Fixture) -> &Path {

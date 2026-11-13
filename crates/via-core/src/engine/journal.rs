@@ -269,6 +269,9 @@ pub(super) struct Unresolved {
     /// Changed after each [`Self::fail`]: a turn recorded unpersisted is
     /// no Store commit, so a waiter re-reads on this too (design §4.1).
     failures: watch::Sender<u64>,
+    /// Changed after each [`Self::resolve`]: a tree's deadline timer
+    /// re-reads whether its tree settled (ownership §6.3).
+    resolved: watch::Sender<u64>,
 }
 
 impl Unresolved {
@@ -293,6 +296,13 @@ impl Unresolved {
     /// Forgets a turn whose terminal is known committed.
     pub(super) fn resolve(&self, session: &SessionId, turn: TurnNumber) {
         lock(&self.entries).remove(&(session.clone(), turn));
+        self.resolved
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Subscribes to [`Self::resolve`]'s changes.
+    pub(super) fn subscribe_resolved(&self) -> watch::Receiver<u64> {
+        self.resolved.subscribe()
     }
 
     /// Whether another turn of `session` than `turn` is still unresolved.
@@ -750,7 +760,7 @@ async fn attempt(
 /// A copy of `record` for the same-sequence retry: the same envelope,
 /// events and notice (a tree session's terminal must carry its notice,
 /// ownership §7.1).
-fn duplicate(record: &TerminalRecord) -> TerminalRecord {
+pub(super) fn duplicate(record: &TerminalRecord) -> TerminalRecord {
     TerminalRecord {
         session_id: record.session_id.clone(),
         turn: record.turn,

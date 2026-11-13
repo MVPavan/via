@@ -460,14 +460,26 @@ impl Engine {
             }
             return Err(self.receipt_failed(&error, &admission));
         }
-        self.session_opened();
-        let slot = Slot::new(Head::new(Some(2)), std::sync::Weak::clone(&self.me));
-        lock(&self.sessions).insert(session.clone(), Arc::clone(&slot));
-        self.receipted(&session, turn, &slot);
+        #[cfg(test)]
+        self.hold(&self.faults.hold_published).await;
+        self.spawn_published(&session, turn, parent.as_ref());
         Ok(Receipted {
             receipt,
             enqueued: Some((session, turn)),
         })
+    }
+
+    /// A committed spawn, under admission: its session's lane slot, its
+    /// receipted first turn, and the tree's deadline timer (ownership §6.3:
+    /// the tree now has a queued turn).
+    fn spawn_published(&self, session: &SessionId, turn: TurnNumber, parent: Option<&Parent>) {
+        self.session_opened();
+        let slot = Slot::new(Head::new(Some(2)), std::sync::Weak::clone(&self.me));
+        lock(&self.sessions).insert(session.clone(), Arc::clone(&slot));
+        self.receipted(session, turn, &slot);
+        if let Some(parent) = parent {
+            self.arm_tree(&parent.root.root_id, parent.root.deadline_ms);
+        }
     }
 
     /// C1 §3.3: authenticates, replays a keyed retry, then commits the next
@@ -646,6 +658,12 @@ impl Engine {
         operation: Option<(String, via_store::Identity)>,
         (admission, pending): (&Admission<'_>, &mut Option<BlobRef>),
     ) -> Result<Receipted, ApiError> {
+        // Ownership §6.3: a tree with a deadline arms its timer with the turn.
+        let deadline = snapshot.route.tree_deadline_ms;
+        let root = tree
+            .as_ref()
+            .filter(|_| deadline.is_some())
+            .map(|tree| tree.root().clone());
         let turn = TurnNumber::try_from(snapshot.turns + 1).map_err(|_| ApiError::STORE)?;
         let slot = self.slot_for(&session);
         let receipt = TurnReceipt {
@@ -690,7 +708,7 @@ impl Engine {
         // its refusal wrote nothing.
         let committed = match &tree {
             None => self.store.commit_resume(record).await,
-            Some(tree) => match self.commit_tree_turn(record, tree).await {
+            Some(tree) => match self.commit_tree_turn(record, (tree, deadline)).await {
                 Ok(committed) => committed,
                 Err(refused) => {
                     *pending = adopting;
@@ -737,6 +755,9 @@ impl Engine {
             }
         }
         self.receipted(&session, turn, &slot);
+        if let Some(root) = &root {
+            self.arm_tree(root, deadline);
+        }
         Ok(Receipted {
             receipt,
             enqueued: Some((session, turn)),

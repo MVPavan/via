@@ -14,8 +14,9 @@ use super::{
         Bounds, ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
         EvidenceScope, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure,
         RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
-        SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId,
-        TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
+        SessionTreeStatus, StoredRootKey, SubmissionGate, TREE_SESSIONS, TreeGuard, TreeLimits,
+        TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal,
+        TreeTargets,
     },
 };
 use crate::{Node, RootId};
@@ -180,11 +181,12 @@ pub(super) const TREE_HAS_OPEN: &str = "SELECT EXISTS(SELECT 1 FROM sessions
 /// The tree checks of a child's spawn receipt, inside its transaction, in
 /// §3.3's order, then §8.1's ancestor versions, then Core's bound verdict
 /// (§3.3 check 5, applied only to a current read): the edge to insert, or
-/// the refusal. `at` is the receipt's time, Unix ms.
+/// the refusal. `now` is the deadline clock's reading in the transaction,
+/// Unix ms (§6.3).
 pub(super) fn check_child_spawn(
     tx: &rusqlite::Transaction<'_>,
     child: &super::tree::ChildSpawn,
-    at: i64,
+    now: i64,
 ) -> Result<Result<Edge, TreeRefusal>, StoreError> {
     let (root, parent_session, parent_depth, parent_open) = match &child.parent {
         Node::Root(root) => {
@@ -235,7 +237,7 @@ pub(super) fn check_child_spawn(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(sql_error)?;
-    if deadline.is_some_and(|deadline| at >= deadline) {
+    if deadline.is_some_and(|deadline| now >= deadline) {
         return Ok(Err(TreeRefusal::DeadlinePassed));
     }
     let depth = parent_depth + 1;
@@ -276,12 +278,13 @@ pub(super) fn check_child_spawn(
 /// with it, a receipt covered by an open tree operation (§3.4, §3.8), at
 /// or after the tree's deadline, or after an ancestor accepted a newer
 /// turn, is refused, and then one whose bound Core found exceeded (§4).
-/// `at` is the receipt's time, Unix ms.
+/// `now` is the deadline clock's reading in the transaction, Unix ms
+/// (§6.3).
 pub(super) fn check_tree_resume(
     tx: &rusqlite::Transaction<'_>,
     session: &SessionId,
     guard: Option<&TreeGuard>,
-    at: i64,
+    now: i64,
 ) -> Result<Option<TreeRefusal>, StoreError> {
     let root: Option<String> = tx
         .query_row(
@@ -315,13 +318,105 @@ pub(super) fn check_tree_resume(
             |row| row.get(0),
         )
         .map_err(sql_error)?;
-    if deadline.is_some_and(|deadline| at >= deadline) {
+    if deadline.is_some_and(|deadline| now >= deadline) {
         return Ok(Some(TreeRefusal::DeadlinePassed));
     }
     if let Some(refusal) = check_ancestors(tx, &ancestors, &guard.ancestors)? {
         return Ok(Some(refusal));
     }
     Ok((guard.bounds == Bounds::Exceeded).then_some(TreeRefusal::BoundExceeded))
+}
+
+/// The deadline of `session`'s tree, Unix ms; `None` outside a tree or for
+/// a tree without one.
+pub(super) fn tree_deadline(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT r.deadline_ms FROM sessions s JOIN roots r ON r.id=s.tree_root WHERE s.id=?1",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .flatten())
+}
+
+/// The submission gate (§3.8, §6.3), inside the submission transaction: a
+/// tree turn submitted at or after its tree's deadline, `now` being the
+/// deadline clock's reading in that transaction, is refused. O4 adds the
+/// `closing` and open-operation conditions here.
+pub(super) fn submission_gate(
+    tx: &rusqlite::Transaction<'_>,
+    session: &SessionId,
+    now: i64,
+) -> Result<Option<SubmissionGate>, StoreError> {
+    Ok(tree_deadline(tx, session)?
+        .is_some_and(|deadline| now >= deadline)
+        .then_some(SubmissionGate::TreeDeadline))
+}
+
+/// Whether a durable stop intent holds a tree session's queued turns
+/// against expiry (§6.3): the session is `closing` or closed, or an open
+/// tree operation stops its turns (one on the root or an ancestor, or a
+/// close of the session itself; a cancel's node keeps its own turns). A
+/// session outside every tree has no deadline: a constraint failure.
+pub(super) fn expiry_stopped(conn: &Connection, session: &SessionId) -> Result<bool, StoreError> {
+    let (state, admission, root): (String, String, Option<String>) = conn
+        .query_row(
+            "SELECT state,admission,tree_root FROM sessions WHERE id=?1",
+            [session.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or(StoreError::Constraint("session does not exist"))?;
+    let root = root.ok_or(StoreError::Constraint(
+        "a session outside any tree has no tree deadline",
+    ))?;
+    if state == "closed" || admission == "closing" {
+        return Ok(true);
+    }
+    let ancestors = session_ancestors(conn, session.as_str())?;
+    operation_covers_resume(conn, &root, session, &ancestors)
+}
+
+/// The expiry sweep's candidates (§6.3): the queued turns, never submitted,
+/// of a tree's open sessions with admission `open`. `sessions_tree` seeks
+/// the open sessions and `turns_live` their live turns, so closed history
+/// is never read; the tree's caps bound the rows.
+pub(super) const TREE_QUEUED: &str = "SELECT s.id,t.number FROM sessions s
+     JOIN turns t ON t.session_id=s.id AND t.state IN ('queued','running')
+     WHERE s.tree_root=?1 AND s.state IN ('active','idle') AND s.admission='open'
+       AND t.state='queued' AND t.submitted_at IS NULL";
+
+/// The queued turns of `root`'s tree its deadline expires (§6.3):
+/// [`TREE_QUEUED`]'s, less those an open tree operation stops.
+pub(super) fn read_tree_expirable(
+    conn: &Connection,
+    root: &RootId,
+) -> Result<Vec<(SessionId, TurnNumber)>, StoreError> {
+    let mut statement = conn.prepare_cached(TREE_QUEUED).map_err(sql_error)?;
+    let rows = statement
+        .query_map([root.as_str()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+        })
+        .map_err(sql_error)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(sql_error)?;
+    let open = open_operation(conn, root.as_str())?.is_some();
+    let mut expirable = Vec::with_capacity(rows.len());
+    for (session, number) in rows {
+        let session = session_id(&session)?;
+        let turn = TurnNumber::try_from(number).map_err(|_| StoreError::CorruptEvidence)?;
+        if open && expiry_stopped(conn, &session)? {
+            continue;
+        }
+        expirable.push((session, turn));
+    }
+    Ok(expirable)
 }
 
 /// Appends a turn's notice with its terminal or revision (§5.1, §7.1),

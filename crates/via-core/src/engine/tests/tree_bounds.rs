@@ -886,3 +886,61 @@ fn o3_plain_close_racing_a_spawn_under_the_same_parent() {
         );
     });
 }
+
+/// Integration of O3 with O5 (ownership §3.3 order, §6.3): under a session
+/// parent, a spawn and a resume whose bound exceeds an ancestor's are
+/// `bound_exceeds_parent` before the tree's deadline and
+/// `tree_deadline_passed`, with the tree's `deadline_at`, after it: the
+/// deadline is checked in the receipt transaction before the bound
+/// verdict, which comes last. Neither refusal writes.
+#[test]
+fn o5_a_passed_deadline_comes_before_a_bound_refusal() {
+    let Some(root_dir) = child("tree_bounds::o5_a_passed_deadline_comes_before_a_bound_refusal")
+    else {
+        return;
+    };
+    super::deadline::paused(async {
+        let still = super::deadline::Still::hold();
+        let engine = open_bounded(&root_dir);
+        let raw = json!({"handle":ROOT_HANDLE,"limits":{"max_depth":3},"deadline_ms":10_000});
+        let opened = engine
+            .root_open(
+                serde_json::from_value(raw.clone()).unwrap(),
+                &raw.to_string(),
+            )
+            .await
+            .unwrap();
+        let root = opened["root_id"].as_str().unwrap().to_owned();
+        let bound = json!({"bound":full()});
+        let p = spawned(&engine, (&root, ROOT_HANDLE), P_HANDLE, &bound).await;
+        let c = spawned(&engine, (p.as_str(), P_HANDLE), C_HANDLE, &bound).await;
+        resume(&engine, &p, P_HANDLE, &json!({"bound":read_only()}))
+            .await
+            .unwrap();
+        let too_wide = (-32023, exceeds("bound", "mode", p.as_str()));
+        assert_eq!(
+            refusal(spawn(&engine, (c.as_str(), C_HANDLE), G_HANDLE, &bound).await),
+            too_wide
+        );
+        assert_eq!(
+            refusal(resume(&engine, &c, C_HANDLE, &json!({})).await),
+            too_wide
+        );
+        let before = sessions(&engine).await;
+        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        let passed = (
+            -32025,
+            json!({"kind":"tree_deadline_passed","deadline_at":opened["deadline_at"]}),
+        );
+        assert_eq!(
+            refusal(spawn(&engine, (c.as_str(), C_HANDLE), G_HANDLE, &bound).await),
+            passed
+        );
+        assert_eq!(
+            refusal(resume(&engine, &c, C_HANDLE, &json!({})).await),
+            passed
+        );
+        assert_eq!(sessions(&engine).await, before, "a refusal wrote nothing");
+        still.release().await;
+    });
+}

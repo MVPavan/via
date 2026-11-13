@@ -52,6 +52,9 @@ pub struct Handoff {
     /// Failed `failed(store)` without agent I/O because a frozen value in
     /// the queued row is unparseable (design §7.3, O1.D8).
     pub failed: usize,
+    /// Failed `failed(deadline_tree)`: their tree's deadline passed while
+    /// the daemon was down (ownership §8.2 step 3).
+    pub expired: usize,
 }
 /// Startup budget for Host's anchor reconciliation (its native stop is 3 s).
 const HOST_RECOVERY: Duration = Duration::from_secs(5);
@@ -149,6 +152,13 @@ impl Engine {
     /// `Closed` commits after its lane ended and one bounded absence check
     /// ([`Engine::finish_restart_close`]).
     ///
+    /// Ownership §8.2 step 3: a queued turn of a tree whose deadline has
+    /// passed, with no durable stop (its session is not `closing`) and not
+    /// cancelled behind an `unknown` predecessor, is committed
+    /// `failed(deadline_tree)` with its notice and never handed to
+    /// dispatch. Step 5: each tree with a deadline still ahead and a turn
+    /// handed to dispatch gets its timer.
+    ///
     /// Design §7.3 (O1.D8): a turn the handoff would enqueue, at its
     /// session's head, whose frozen row is present but unparseable fails
     /// `failed(store)` without agent I/O through `commit_submit_failed`, and
@@ -163,6 +173,7 @@ impl Engine {
     pub async fn hand_off_queued(&self) -> Result<Handoff, String> {
         let mut handoff = Handoff::default();
         let closing = self.closing_on_disk().await?;
+        let mut trees = super::deadline::StartTrees::default();
         let mut after = None;
         loop {
             let page = self
@@ -193,6 +204,10 @@ impl Engine {
                 });
                 let close = closing.contains(&session);
                 let cause = close.then(|| (CancelCause::Close, rfc3339(SystemTime::now())));
+                if !cancel && !close && trees.expire(self, &session, turn).await? {
+                    handoff.expired += 1;
+                    continue;
+                }
                 if cancel || close {
                     if self.frozen_row_corrupt(&session, turn, false).await? {
                         self.cancel_unreadable_turn(&session, turn, cause).await?;
@@ -233,6 +248,7 @@ impl Engine {
                     if slot.enqueue(turn) {
                         self.request_start(session.clone());
                     }
+                    trees.enqueued(&session);
                     handoff.enqueued += 1;
                 }
             }
@@ -246,6 +262,7 @@ impl Engine {
                 handoff.closed += 1;
             }
         }
+        trees.arm(self);
         Ok(handoff)
     }
 

@@ -19,6 +19,8 @@ use super::{Engine, Receipted};
 use crate::api::{Event, EventBody, rfc3339};
 
 #[cfg(test)]
+mod deadline;
+#[cfg(test)]
 mod ownership;
 #[cfg(test)]
 #[cfg(feature = "test-failpoints")]

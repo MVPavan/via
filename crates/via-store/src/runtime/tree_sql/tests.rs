@@ -10,7 +10,7 @@ use rusqlite::{Connection, StatementStatus, ToSql};
 
 use super::{
     CHILD_COUNTS, CHILDREN_OPEN, EVIDENCE_ROWS, LIVE_TURNS, OPEN_OPERATION, OPEN_OPS_PAGE,
-    SUBTREE_OPEN, TREE_HAS_OPEN, TREE_OPEN, TREE_TURNS, read_cleanup_evidence,
+    SUBTREE_OPEN, TREE_HAS_OPEN, TREE_OPEN, TREE_QUEUED, TREE_TURNS, read_cleanup_evidence,
 };
 use crate::{
     EVIDENCE_SCAN, EvidenceScope, Node, RootId, STATUS_QUEUE,
@@ -167,6 +167,12 @@ fn status_reads() -> Vec<Read> {
         read(
             "status tree turns",
             TREE_TURNS,
+            vec![Box::new(ROOT)],
+            "sessions_tree",
+        ),
+        read(
+            "expiry sweep",
+            TREE_QUEUED,
             vec![Box::new(ROOT)],
             "sessions_tree",
         ),
