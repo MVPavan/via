@@ -67,15 +67,11 @@ fn injected() -> StoreError {
 }
 
 impl TurnJournal for FaultJournal {
-    async fn commit_submission(
-        &self,
-        record: SubmissionRecord,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
+    async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
         if self.submission_fails {
             return Err(injected());
         }
-        self.store.commit_gated_submission(record, now_ms).await
+        self.store.commit_submission(record).await
     }
 
     async fn commit_event(&self, record: EventRecord) -> Result<(), StoreError> {
@@ -584,7 +580,7 @@ async fn a_submission_commit_with_an_unknown_outcome_fails_and_unsettles_the_hea
         delayed_results: false,
     };
     let head = Head::new(Some(2));
-    let submitted = Engine::commit_submission(&journal, &session(), turn(), &head, 0).await;
+    let submitted = Engine::commit_submission(&journal, &session(), turn(), &head).await;
     assert!(matches!(submitted, Err(SubmitFailure::Failed(_))));
     let reread = head.lock(&engine.store, &session()).await.unwrap();
     assert_eq!(reread.next(), 2, "the head was re-read from Store");

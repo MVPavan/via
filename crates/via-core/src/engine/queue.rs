@@ -912,33 +912,35 @@ impl Slot {
         sweep
     }
 
-    /// Takes every `Waiting` turn for the tree deadline's expiry (ownership
-    /// §6.3): each becomes `Cancelling{expiry}`, whatever permit its
-    /// dispatcher waits for, so it is never submitted. None while a close
-    /// order is set: the close pass owns the queue, and its stop wins over
-    /// expiry. A claimed head is its dispatcher's, whose submission the
-    /// gate refuses. Wakes: a claim change.
-    pub(super) fn take_expiring(&self) -> Vec<TurnNumber> {
-        let taken: Vec<TurnNumber> = {
+    /// Takes `turn` for the tree deadline's expiry (ownership §6.3): from
+    /// `Waiting`, for the timer's sweep, whatever permit its dispatcher
+    /// waits for, or from `Claimed`, for the dispatcher whose submission
+    /// the gate refused. Not while a close order is set, or a stop order is
+    /// attached to the claim: the stop's owner settles the turn, and its
+    /// stop wins over expiry. Wakes: a claim change.
+    pub(super) fn take_expiring(&self, turn: TurnNumber, from: Claim) -> bool {
+        {
             let mut state = lock(&self.state);
             if state.close.is_some() {
-                return Vec::new();
+                return false;
             }
-            state
-                .queue
-                .iter_mut()
-                .filter(|entry| entry.claim == Claim::Waiting)
-                .map(|entry| {
-                    entry.claim = Claim::Cancelling(Owner::Expiry);
-                    entry.outcome = watch::Sender::new(None);
-                    entry.turn
-                })
-                .collect()
-        };
-        if !taken.is_empty() {
-            self.wake();
+            let Some(entry) = state.entry(turn) else {
+                return false;
+            };
+            if entry.claim != from
+                || entry
+                    .stop
+                    .as_ref()
+                    .is_some_and(|stop| stop.order.borrow().is_some())
+            {
+                return false;
+            }
+            entry.stop = None;
+            entry.claim = Claim::Cancelling(Owner::Expiry);
+            entry.outcome = watch::Sender::new(None);
         }
-        taken
+        self.wake();
+        true
     }
 
     /// Whether the dispatcher owns a cancellation of `turn`

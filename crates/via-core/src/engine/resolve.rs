@@ -17,10 +17,11 @@ use tokio::time::Instant;
 use via_adapters::{RouteError, StoreFailure};
 use via_store::{QueuedTurn, StoreClient, StoreError, SubmitFailedRecord};
 
+use super::deadline::Expiry;
 use super::drive::{Cancelled, Step, SubmitFailure};
 use super::journal::Head;
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
-use super::queue::{Owner, Slot};
+use super::queue::{Claim, Owner, Slot};
 use super::terminal::terminal_envelope;
 use super::{Engine, FailureNote, Terminal, TurnRecord, failure};
 use crate::api::{Event, EventBody, FailureClass, Timestamps, Usage, rfc3339};
@@ -197,10 +198,18 @@ impl Engine {
                 (Some(queueing), FailureSite::Submission, SUBMISSION_FAILED)
             }
             SubmitFailure::Corrupt(queueing) => (queueing, FailureSite::CorruptRow, CORRUPT_ROW),
-            SubmitFailure::Gated(gate, queueing) => {
-                return self
-                    .gated(slot, (session, turn), (gate, queueing), connection)
-                    .await;
+            SubmitFailure::Gated => {
+                // No agent I/O: the harness-process slot is released first.
+                drop(connection);
+                if !slot.take_expiring(turn, Claim::Claimed) {
+                    // A stop holds the turn: its owner settles it.
+                    slot.rollback(turn);
+                    return Step::Next;
+                }
+                return match self.expire_owned(slot, session, turn).await {
+                    Expiry::Unread => Step::Unread(turn),
+                    Expiry::Done | Expiry::Latched => Step::Next,
+                };
             }
         };
         // No agent I/O: the harness-process slot is released first.

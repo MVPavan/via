@@ -29,12 +29,10 @@ use crate::{ApiError, SessionId, TurnNumber, TurnState};
 /// Core's narrow Store port for one turn: `StoreClient` in production, a closed
 /// fault backend in unit tests.
 pub(super) trait TurnJournal: Sync {
-    /// Commits submission intent with `turn.submitted`, after the
-    /// submission gate at `now_ms` on the tree clock (ownership §3.8).
+    /// Commits submission intent with `turn.submitted`.
     fn commit_submission(
         &self,
         record: SubmissionRecord,
-        now_ms: i64,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Commits one event of a running turn.
     fn commit_event(
@@ -95,12 +93,8 @@ pub(super) trait TurnJournal: Sync {
 }
 
 impl TurnJournal for StoreClient {
-    async fn commit_submission(
-        &self,
-        record: SubmissionRecord,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        Self::commit_gated_submission(self, record, now_ms).await
+    async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
+        Self::commit_submission(self, record).await
     }
 
     async fn commit_event(&self, record: EventRecord) -> Result<(), StoreError> {

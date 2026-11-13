@@ -951,7 +951,7 @@ fn o2_root_handle_authority() -> TestResult {
 
 /// Ownership O2 scope: `ceiling` and `max_depth` above 1 are refused until
 /// their slices, as is a session `parent`, and a `deadline_ms` that is not
-/// positive since O5; a parent is checked before anything is written or
+/// a positive integer, or ends after year 9999, since O5; a parent is checked before anything is written or
 /// read (§2 order: parse, parent exists, handle, then the instructions
 /// file).
 #[test]
@@ -979,6 +979,36 @@ fn o2_refusals_until_their_slice() -> TestResult {
             (
                 "root/open",
                 json!({"handle":ROOT_HANDLE,"deadline_ms":0}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":-1}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":1.5}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":"10"}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":null}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":253_402_300_799_999_u64}),
                 "invalid_params",
                 "deadline_ms",
             ),
@@ -1079,7 +1109,9 @@ fn hangs(prompt: &str) -> Value {
 /// with `cancel` filled when its tree's deadline is earlier than its own
 /// wall deadline, and `deadline_wall` when its own is earlier; the root's
 /// receipt gives its `deadline_at` and the child's receipt the same
-/// `effective.tree_deadline_at`; the notice carries the class.
+/// `effective.tree_deadline_at`; the notice carries the class. A smoke test
+/// on real time, with margins for a slow host: the deterministic coverage
+/// is the Engine's paused-clock test.
 #[test]
 fn o5_a_running_child_is_clamped_to_its_tree_deadline() -> TestResult {
     let scripts = [hangs("tree"), hangs("wall")];
@@ -1088,7 +1120,7 @@ fn o5_a_running_child_is_clamped_to_its_tree_deadline() -> TestResult {
         let file = handle_file(sandbox, ROOT_HANDLE)?;
         let mut children = Vec::new();
         for (prompt, tree_ms, handle, wall) in [
-            ("tree", "3000", A_HANDLE, None),
+            ("tree", "8000", A_HANDLE, None),
             ("wall", "600000", B_HANDLE, Some("1500")),
         ] {
             let root = cli(

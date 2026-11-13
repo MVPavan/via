@@ -204,6 +204,9 @@ struct Faults {
     hold_before_close: AtomicBool,
     /// The next receipt commit waits for `release` first, holding `admission`.
     hold_receipt: AtomicBool,
+    /// The next spawn receipt, once committed, waits for `release` before
+    /// Core publishes its turn, holding `admission`.
+    hold_published: AtomicBool,
     /// A turn decided `Run` waits for `grant_release` before its grant.
     hold_before_grant: AtomicBool,
     grant_paused: tokio::sync::Notify,
@@ -408,6 +411,9 @@ impl Engine {
         let signal = Arc::new(latch::Signal::new());
         let observer = Arc::clone(&signal);
         owner.on_read_corruption(move || observer.read_corrupt());
+        // Ownership §6.3: Store decides every tree deadline on Core's clock.
+        let trees = deadline::Trees::new();
+        owner.set_deadline_clock(trees.clock());
         let store = owner.client();
         let adapter = AdapterSet::new(
             adapters,
@@ -459,7 +465,7 @@ impl Engine {
             open_sessions: AtomicUsize::new(open_sessions),
             data_size: tokio::sync::Mutex::new(None),
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
-            trees: deadline::Trees::new(),
+            trees,
             #[cfg(test)]
             faults: Faults::default(),
         }))

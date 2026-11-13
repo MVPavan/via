@@ -1,5 +1,7 @@
 //! SQLite migration and single-writer transaction implementation.
 
+use std::sync::OnceLock;
+
 use super::disk::{PAGE_BYTES, Wal, WalLimits};
 use super::{
     AcceptanceRecord, ActiveTurn, CancelCause, ClosedOutcome, ClosedRecord, ClosingRecord, Command,
@@ -20,13 +22,14 @@ use super::{
     steer::{
         commit_steer_intent, commit_steer_outcome, record_steer_outcome, resolve_steer_intents,
     },
-    tree::{ChildSpawn, EXPIRY_STOPPED, TreeGuard},
+    tree::{ChildSpawn, DeadlineClock, EXPIRY_STOPPED, TreeGuard, deadline_now},
     tree_sql::{
         append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
         commit_tree_op_escalation, expiry_stopped, read_cleanup_evidence, read_mail_page,
         read_open_tree_ops, read_root, read_root_key, read_root_status, read_session_tree,
-        read_session_tree_status, read_tree_op, submission_gate,
+        read_session_tree_status, read_tree_expirable, read_tree_op, submission_gate,
+        tree_deadline,
     },
 };
 use crate::{
@@ -269,6 +272,7 @@ pub(super) fn writer_loop(
     blobs: &Blobs,
     mut wal: Wal,
     commits: &tokio::sync::watch::Sender<u64>,
+    clock: &OnceLock<DeadlineClock>,
 ) {
     let mut guard = DeadGuard::new(lanes);
     while let Some(command) = lanes.pop() {
@@ -303,7 +307,7 @@ pub(super) fn writer_loop(
         let Some(command) = wal.admit(&conn, command) else {
             continue;
         };
-        serve_write(&mut conn, command, blobs);
+        serve_write(&mut conn, command, blobs, clock);
         wal.committed(&conn);
         // Also after a failed write: a waiter only re-reads.
         commits.send_modify(|count| *count = count.wrapping_add(1));
@@ -355,6 +359,7 @@ impl Command {
                 | Self::RootKey(..)
                 | Self::Root(..)
                 | Self::RootStatus(..)
+                | Self::TreeExpirable(..)
                 | Self::AuthenticateNode(..)
                 | Self::SessionTree(..)
                 | Self::MailPage(..)
@@ -399,6 +404,7 @@ impl Command {
             Self::RootKey(..) => "store.read.corrupt.root_key",
             Self::Root(..) => "store.read.corrupt.root",
             Self::RootStatus(..) => "store.read.corrupt.root_status",
+            Self::TreeExpirable(..) => "store.read.corrupt.tree_expirable",
             Self::AuthenticateNode(..) => "store.read.corrupt.authenticate_node",
             Self::SessionTree(..) => "store.read.corrupt.session_tree",
             Self::MailPage(..) => "store.read.corrupt.mail",
@@ -564,6 +570,7 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         Command::RootKey(key, reply) => reply!(reply, read_root_key(conn, &key)),
         Command::Root(root, reply) => reply!(reply, read_root(conn, &root)),
         Command::RootStatus(root, reply) => reply!(reply, read_root_status(conn, &root)),
+        Command::TreeExpirable(root, reply) => reply!(reply, read_tree_expirable(conn, &root)),
         Command::AuthenticateNode(node, hash, reply) => {
             reply!(reply, authenticate_node(conn, &node, &hash));
         }
@@ -643,7 +650,12 @@ fn answer<T>(
 /// Serves one mutation command, or a blob check or the steer intents'
 /// recovery the thread runs before admission. Every mutation's result
 /// passes [`settled`] before its reply.
-fn serve_write(conn: &mut Connection, command: Command, blobs: &Blobs) {
+fn serve_write(
+    conn: &mut Connection,
+    command: Command,
+    blobs: &Blobs,
+    clock: &OnceLock<DeadlineClock>,
+) {
     if let Command::VerifyBlobs(reply) = command {
         let _ = reply.send(verify_blobs(conn, blobs));
         return;
@@ -661,7 +673,7 @@ fn serve_write(conn: &mut Connection, command: Command, blobs: &Blobs) {
     }
     #[cfg(feature = "test-failpoints")]
     let full = full_seam(conn);
-    serve_mutation(conn, command);
+    serve_mutation(conn, command, clock);
     #[cfg(feature = "test-failpoints")]
     if full {
         let _ = conn.pragma_update(None, "max_page_count", 4_294_967_294_i64);
@@ -687,7 +699,7 @@ fn full_seam(conn: &Connection) -> bool {
     clippy::too_many_lines,
     reason = "one exhaustive match over every command"
 )]
-fn serve_mutation(conn: &mut Connection, command: Command) {
+fn serve_mutation(conn: &mut Connection, command: Command, clock: &OnceLock<DeadlineClock>) {
     macro_rules! reply {
         ($reply:expr, $result:expr) => {{
             let result = $result;
@@ -702,10 +714,13 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
     }
     match command {
         Command::Spawn(record, key, child, reply) => {
-            reply!(reply, commit_spawn(conn, record, key, child.as_ref()));
+            reply!(
+                reply,
+                commit_spawn(conn, record, key, (child.as_ref(), clock))
+            );
         }
         Command::Resume(record, guard, reply) => {
-            reply!(reply, commit_resume(conn, &record, guard.as_ref()));
+            reply!(reply, commit_resume(conn, &record, guard.as_ref(), clock));
         }
         Command::RootOpen(record, key, reply) => {
             reply!(reply, commit_root(conn, record, key.as_ref()));
@@ -721,8 +736,8 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
             reply!(reply, commit_tree_op_done(conn, op, &result, done));
         }
         Command::RootClosed(closure, reply) => reply!(reply, commit_root_closed(conn, &closure)),
-        Command::Submission(record, now, reply) => {
-            reply!(reply, commit_submission(conn, &record, now));
+        Command::Submission(record, reply) => {
+            reply!(reply, commit_submission(conn, &record, clock));
         }
         Command::Acceptance(record, reply) => reply!(reply, commit_acceptance(conn, &record)),
         Command::Event(record, reply) => reply!(reply, commit_event(conn, &record)),
@@ -754,7 +769,9 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
             reply!(reply, commit_steer_outcome(conn, &session, &outcome));
         }
         Command::SubmitFailed(record, reply) => reply!(reply, commit_submit_failed(conn, &record)),
-        Command::TreeExpiry(record, reply) => reply!(reply, commit_tree_expiry(conn, &record)),
+        Command::TreeExpiry(record, reply) => {
+            reply!(reply, commit_tree_expiry(conn, &record, clock));
+        }
         Command::FailureResolution(record, reply) => {
             reply!(reply, commit_failure_resolution(conn, &record));
         }
@@ -809,6 +826,7 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
         | Command::RootKey(..)
         | Command::Root(..)
         | Command::RootStatus(..)
+        | Command::TreeExpirable(..)
         | Command::AuthenticateNode(..)
         | Command::SessionTree(..)
         | Command::MailPage(..)
@@ -961,7 +979,7 @@ fn commit_spawn(
     conn: &mut Connection,
     record: SpawnRecord,
     key: Option<SpawnKey>,
-    child: Option<&ChildSpawn>,
+    (child, clock): (Option<&ChildSpawn>, &OnceLock<DeadlineClock>),
 ) -> Result<TreeReceipt<ReceiptRecord>, StoreError> {
     if seq(&record.initial_event)? != 1 {
         return Err(StoreError::Constraint("initial event sequence must be one"));
@@ -980,7 +998,8 @@ fn commit_spawn(
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     let edge = match child {
-        Some(child) => match check_child_spawn(&tx, child, created)? {
+        // Ownership §6.3: the deadline clock, read inside the transaction.
+        Some(child) => match check_child_spawn(&tx, child, deadline_now(clock))? {
             Ok(edge) => Some(edge),
             Err(refusal) => return Ok(TreeReceipt::Refused(refusal)),
         },
@@ -1097,6 +1116,7 @@ fn commit_resume(
     conn: &mut Connection,
     record: &ResumeRecord,
     guard: Option<&TreeGuard>,
+    clock: &OnceLock<DeadlineClock>,
 ) -> Result<TreeReceipt<()>, StoreError> {
     let session = &record.session_id;
     let queued_at = event_at(&record.event)?;
@@ -1118,7 +1138,8 @@ fn commit_resume(
     if admission == "closing" {
         return Err(StoreError::Refused("session is closing"));
     }
-    if let Some(refusal) = check_tree_resume(&tx, session, guard, at_ms(queued_at)?)? {
+    // Ownership §6.3: the deadline clock, read inside the transaction.
+    if let Some(refusal) = check_tree_resume(&tx, session, guard, deadline_now(clock))? {
         return Ok(TreeReceipt::Refused(refusal));
     }
     if record.turn.get() != turns + 1 {
@@ -1442,19 +1463,19 @@ fn read_next_seq(conn: &Connection, session: &SessionId) -> Result<Option<u64>, 
 }
 
 /// Commits submission intent with `turn.submitted`, after the submission
-/// gate at `now`, Unix ms (ownership §3.8): a refused turn stays `queued`
-/// and nothing is written.
+/// gate (ownership §3.8) on the deadline clock, read inside the
+/// transaction: a refused turn stays `queued` and nothing is written.
 fn commit_submission(
     conn: &mut Connection,
     record: &SubmissionRecord,
-    now: i64,
+    clock: &OnceLock<DeadlineClock>,
 ) -> Result<(), StoreError> {
     let session = &record.session_id;
     let at = event_at(&record.event)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    if let Some(gate) = submission_gate(&tx, session, now)? {
+    if let Some(gate) = submission_gate(&tx, session, deadline_now(clock))? {
         return Err(StoreError::Refused(gate.reason()));
     }
     // Design §7.1: the turn's evidence folder, relative to the State
@@ -1799,16 +1820,31 @@ fn commit_terminal(
 /// Commits a tree turn's expiry `queued → failed(deadline_tree)` with its
 /// `turn.ended` and notice (ownership §6.3), unless a durable stop intent
 /// holds it ([`expiry_stopped`]): then nothing is written and the refusal
-/// is [`EXPIRY_STOPPED`]. Only a turn never submitted expires.
-fn commit_tree_expiry(conn: &mut Connection, record: &TerminalRecord) -> Result<(), StoreError> {
-    if record.envelope.get("state").and_then(Value::as_str) != Some("failed") {
-        return Err(StoreError::Constraint("an expired turn ends failed"));
+/// is [`EXPIRY_STOPPED`]. Only a turn never submitted, of a tree whose
+/// deadline has passed on the deadline clock, expires, and only to
+/// `failed(deadline_tree)`.
+fn commit_tree_expiry(
+    conn: &mut Connection,
+    record: &TerminalRecord,
+    clock: &OnceLock<DeadlineClock>,
+) -> Result<(), StoreError> {
+    if record.envelope.get("state").and_then(Value::as_str) != Some("failed")
+        || record.envelope["failure"]["class"].as_str() != Some("deadline_tree")
+    {
+        return Err(StoreError::Constraint(
+            "an expired turn ends failed(deadline_tree)",
+        ));
     }
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     if expiry_stopped(&tx, &record.session_id)? {
         return Err(StoreError::Refused(EXPIRY_STOPPED));
+    }
+    let deadline = tree_deadline(&tx, &record.session_id)?
+        .ok_or(StoreError::Constraint("the session's tree has no deadline"))?;
+    if deadline_now(clock) < deadline {
+        return Err(StoreError::Constraint("the tree's deadline has not passed"));
     }
     let ended_seq = i64::try_from(seq(&record.event)?)
         .map_err(|_| StoreError::Constraint("event sequence too large"))?;
@@ -1836,6 +1872,7 @@ fn commit_tree_expiry(conn: &mut Connection, record: &TerminalRecord) -> Result<
         event_at(&record.event)?,
     )?;
     update_session_state(&tx, &record.session_id, false)?;
+    before_commit!("store.commit.tree_expiry");
     commit(tx)
 }
 

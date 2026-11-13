@@ -126,19 +126,15 @@ pub(super) fn resume_refused(refusal: TreeRefusal, deadline: Option<i64>) -> Api
 impl Engine {
     /// Commits a child's spawn receipt (ownership §8.1): the tree checks
     /// re-read inside its transaction; a root parent has no ancestor
-    /// session. A refusal wrote nothing and is the outer error. The tree's
-    /// deadline is checked on the tree clock first (ownership §6.3), which
-    /// the deadline timers keep too; Store checks it again at the
-    /// receipt's time.
+    /// session. A refusal wrote nothing and is the outer error; Store
+    /// checks the tree's deadline on the tree clock in that transaction
+    /// (ownership §6.3).
     pub(super) async fn commit_child(
         &self,
         record: SpawnRecord,
         key: Option<SpawnKey>,
         parent: &Parent,
     ) -> Result<Result<ReceiptRecord, StoreError>, ApiError> {
-        if self.trees.passed(parent.root.deadline_ms) {
-            return Err(refused(TreeRefusal::DeadlinePassed, Some(&parent.root)));
-        }
         let child = ChildSpawn {
             parent: Node::Root(parent.root.root_id.clone()),
             ancestors: Vec::new(),
@@ -164,8 +160,9 @@ impl Engine {
     ) -> Result<Value, ApiError> {
         let hash = hash_handle(&params.handle)?;
         let limits = params.limits()?;
-        // Ownership §3.2: converted once to an absolute time at receipt.
-        let deadline = params.deadline_at(self.trees.now_ms())?;
+        // Ownership §3.2: checked now, converted to an absolute time with
+        // the receipt, after a keyed retry's replay.
+        let duration = params.deadline_duration()?;
         let key = retry_key(params.idempotency_key.as_deref())?
             .map(|key| {
                 retry_identity(raw_params, &hash, None).map(|identity| RootKey {
@@ -199,6 +196,7 @@ impl Engine {
         }
         let root_id = new_root_id()?;
         let now = SystemTime::now();
+        let deadline = RootOpenParams::deadline_at(duration, self.trees.now_ms())?;
         let receipt = json!({
             "root_id": root_id.as_str(),
             "state": "open",

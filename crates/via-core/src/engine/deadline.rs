@@ -1,22 +1,21 @@
 //! A tree's aggregate deadline in Core (ownership §6.3, §8.2 step 3): the
-//! clock it is measured on, one timer per tree with unfinished work, the
-//! expiry of queued turns at the deadline, the submission gate's refusal
-//! and the running turn's clamp.
+//! clock it is measured on, shared with Store, one timer per tree with
+//! unfinished work, its sweep of the tree's queued turns at the deadline,
+//! and the running turn's clamp. Store's transactions make every deadline
+//! decision on that clock; Core only acts on their outcome.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::OwnedSemaphorePermit;
 use via_store::{
-    EXPIRY_STOPPED, RootId, SessionTree, StoreClient, StoreError, SubmissionGate, TerminalRecord,
+    DeadlineClock, EXPIRY_STOPPED, RootId, SessionTree, StoreClient, StoreError, TerminalRecord,
 };
 
-use super::drive::Step;
 use super::journal::Head;
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
-use super::queue::{QueuedOutcome, Slot};
+use super::queue::{Backoff, Claim, QueuedOutcome, Slot};
 use super::resolve::{Queueing, SubmitFailed};
 use super::terminal::terminal_envelope;
 use super::{Engine, Terminal, failure, lock, tree};
@@ -36,15 +35,12 @@ pub(super) struct Trees {
     /// from here on the monotonic clock, as a turn's own deadlines are
     /// measured from its submission (design §2 [r1.11]).
     epoch: (i64, tokio::time::Instant),
-    /// One timer per tree with a deadline and unfinished work.
-    timers: StdMutex<HashMap<RootId, Timer>>,
-}
-
-/// A live timer: the sessions whose queued turns it expires, and whether a
-/// receipt registered work since its last settled read began.
-struct Timer {
-    sessions: HashSet<SessionId>,
-    touched: bool,
+    /// The same clock as Store reads it inside its transactions: the one
+    /// source of every deadline decision.
+    clock: DeadlineClock,
+    /// One timer per tree with a deadline and unfinished work, and whether
+    /// a receipt registered work since its last settled read began.
+    timers: StdMutex<HashMap<RootId, bool>>,
 }
 
 impl Trees {
@@ -54,18 +50,30 @@ impl Trees {
             .ok()
             .and_then(|since| i64::try_from(since.as_millis()).ok())
             .unwrap_or(0);
+        let instant = tokio::time::Instant::now();
+        // Read under the runtime, so Store's thread sees its clock: a
+        // paused test clock is Store's too.
+        let handle = tokio::runtime::Handle::try_current().ok();
+        let clock = DeadlineClock::new(move || {
+            let _entered = handle.as_ref().map(tokio::runtime::Handle::enter);
+            let elapsed = i64::try_from(instant.elapsed().as_millis()).unwrap_or(i64::MAX);
+            wall.saturating_add(elapsed)
+        });
         Self {
-            epoch: (wall, tokio::time::Instant::now()),
+            epoch: (wall, instant),
+            clock,
             timers: StdMutex::new(HashMap::new()),
         }
     }
 
+    /// The tree clock, for Store.
+    pub(super) fn clock(&self) -> DeadlineClock {
+        self.clock.clone()
+    }
+
     /// Now on the tree clock, Unix ms.
     pub(super) fn now_ms(&self) -> i64 {
-        let elapsed = self.epoch.1.elapsed().as_millis();
-        self.epoch
-            .0
-            .saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX))
+        self.clock.now_ms()
     }
 
     /// The monotonic instant of the wall time `at_ms`; one already past is
@@ -79,9 +87,20 @@ impl Trees {
             .unwrap_or_else(|| self.epoch.1 + far)
     }
 
-    /// Whether `deadline` (Unix ms) has passed on the tree clock.
-    pub(super) fn passed(&self, deadline: Option<i64>) -> bool {
-        deadline.is_some_and(|deadline| self.now_ms() >= deadline)
+    /// A running turn's Core deadline (ownership §6.3): its own wall
+    /// deadline, or its tree's (`tree`, Unix ms) when that is earlier, with
+    /// the chosen deadline's wall time and whether it is the tree's.
+    pub(super) fn clamp(
+        &self,
+        (wall, wall_at): (Deadline, String),
+        tree: Option<i64>,
+    ) -> (Deadline, String, bool) {
+        match tree {
+            Some(tree) if self.instant(tree) < wall.instant() => {
+                (Deadline::at(self.instant(tree)), deadline_at(tree), true)
+            }
+            _ => (wall, wall_at, false),
+        }
     }
 
     /// Live timers (ownership §6.3: bounded by the trees with unfinished
@@ -93,17 +112,18 @@ impl Trees {
 }
 
 /// The restart handoff's trees (ownership §8.2 steps 3 and 5): each
-/// session's tree, read once, and the turns handed to dispatch whose trees
-/// get timers once the handoff is done.
+/// session's tree, read once, and the trees given work, whose timers are
+/// armed once the handoff is done.
 #[derive(Default)]
 pub(super) struct StartTrees {
     trees: HashMap<SessionId, Option<(RootId, Option<i64>)>>,
-    armed: Vec<(RootId, Option<i64>, SessionId)>,
+    armed: Vec<(RootId, Option<i64>)>,
 }
 
 impl StartTrees {
     /// Expires `turn` of `session` when its tree's deadline has passed:
-    /// whether it did. The caller has found no stop for it.
+    /// whether it did. The caller has found no stop for it. Before
+    /// admission nothing else writes, so this read decides.
     pub(super) async fn expire(
         &mut self,
         engine: &Engine,
@@ -120,7 +140,11 @@ impl StartTrees {
             self.trees.insert(session.clone(), tree.clone());
             tree
         };
-        if !engine.trees.passed(tree.and_then(|(_, deadline)| deadline)) {
+        let now = engine.trees.now_ms();
+        if tree
+            .and_then(|(_, deadline)| deadline)
+            .is_none_or(|deadline| now < deadline)
+        {
             return Ok(false);
         }
         engine.expire_at_start(session, turn).await?;
@@ -130,14 +154,14 @@ impl StartTrees {
     /// `session`'s turn was handed to dispatch.
     pub(super) fn enqueued(&mut self, session: &SessionId) {
         if let Some(Some((root, deadline))) = self.trees.get(session) {
-            self.armed.push((root.clone(), *deadline, session.clone()));
+            self.armed.push((root.clone(), *deadline));
         }
     }
 
     /// Arms the timers of the trees given work.
     pub(super) fn arm(self, engine: &Engine) {
-        for (root, deadline, session) in self.armed {
-            engine.arm_tree(&root, deadline, &session);
+        for (root, deadline) in self.armed {
+            engine.arm_tree(&root, deadline);
         }
     }
 }
@@ -147,37 +171,44 @@ pub(super) fn deadline_at(ms: i64) -> String {
     rfc3339(SystemTime::UNIX_EPOCH + Duration::from_millis(u64::try_from(ms).unwrap_or(0)))
 }
 
+/// How one expiry attempt ended.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) enum Expiry {
+    /// Committed, or a stop intent holds the turn: its owner settles it.
+    Done,
+    /// A read failed and nothing was written: the turn is `Waiting` again,
+    /// for a later attempt.
+    Unread,
+    /// The daemon latched.
+    Latched,
+}
+
 impl Engine {
-    /// A receipt (or the restart handoff) gave `session`, in the tree of
-    /// `root`, a queued turn: the tree's timer is armed when the tree has a
-    /// deadline and none is live (ownership §6.3). A live one adds the
-    /// session and is marked touched, so its settled read cannot disarm it
-    /// over this work. The caller has committed the turn.
-    pub(super) fn arm_tree(&self, root: &RootId, deadline: Option<i64>, session: &SessionId) {
+    /// A receipt (or the restart handoff) gave the tree of `root` a queued
+    /// turn: the tree's timer is armed when the tree has a deadline and
+    /// none is live (ownership §6.3). A live one is marked touched, so its
+    /// settled read cannot disarm it over this work. The resolution watch
+    /// is subscribed before the timer is spawned, so no resolution is
+    /// missed. The caller has committed the turn.
+    pub(super) fn arm_tree(&self, root: &RootId, deadline: Option<i64>) {
         let Some(deadline) = deadline else {
             return;
         };
-        {
+        let resolved = {
             let mut timers = lock(&self.trees.timers);
-            if let Some(timer) = timers.get_mut(root) {
-                timer.sessions.insert(session.clone());
-                timer.touched = true;
+            if let Some(touched) = timers.get_mut(root) {
+                *touched = true;
                 return;
             }
-            timers.insert(
-                root.clone(),
-                Timer {
-                    sessions: HashSet::from([session.clone()]),
-                    touched: false,
-                },
-            );
-        }
+            timers.insert(root.clone(), false);
+            self.unresolved.subscribe_resolved()
+        };
         let at = self.trees.instant(deadline);
         self.tracker.spawn(tree_timer(
             Weak::clone(&self.me),
             root.clone(),
             at,
-            self.cancel.clone(),
+            (self.cancel.clone(), resolved),
         ));
     }
 
@@ -191,82 +222,123 @@ impl Engine {
         }
     }
 
-    /// The timer of `root` expires the queued turns of its sessions
-    /// (ownership §6.3): each `Waiting` one is taken and committed
+    /// The timer's sweep of the tree of `root` at its deadline (ownership
+    /// §6.3): Store names the tree's queued, never-submitted turns that no
+    /// stop holds, and each is taken from `Waiting` and committed
     /// `failed(deadline_tree)`, whatever permit its dispatcher waits for.
-    /// A session with a close order, or durably `closing`, is left to its
-    /// close: the stop wins. Under force or the latch nothing is written:
-    /// their paths settle the queue.
-    async fn expire_tree(&self, sessions: Vec<SessionId>) {
-        for session in sessions {
-            if !self.grant() {
-                return;
+    /// A turn not yet published, claimed or held by another owner, and a
+    /// failed read, are retried after a backoff; the sweep repeats until
+    /// Store names none. Store refuses receipts after the deadline, so the
+    /// tree gains no new queued turn meanwhile. Under force or the latch
+    /// nothing is written: their paths settle the queue.
+    async fn sweep(&self, root: &RootId) {
+        let mut backoff = Backoff::new();
+        while self.grant() {
+            let mut busy = false;
+            match self.store.tree_expirable(root).await {
+                Ok(rows) if rows.is_empty() => return,
+                Ok(rows) => {
+                    for (session, turn) in rows {
+                        if !self.grant() {
+                            return;
+                        }
+                        let taken = self
+                            .slot(&session)
+                            .filter(|_| !lock(&self.closing).contains(&session))
+                            .filter(|slot| slot.take_expiring(turn, Claim::Waiting));
+                        let Some(slot) = taken else {
+                            busy = true;
+                            continue;
+                        };
+                        match self.expire_owned(&slot, &session, turn).await {
+                            Expiry::Done => {}
+                            Expiry::Unread => busy = true,
+                            Expiry::Latched => return,
+                        }
+                    }
+                }
+                Err(_) => busy = true,
             }
-            let Some(slot) = self.slot(&session) else {
-                continue;
-            };
-            if lock(&self.closing).contains(&session) {
-                continue;
-            }
-            for turn in slot.take_expiring() {
-                self.expire_owned(&slot, &session, turn).await;
-            }
-        }
-    }
-
-    /// Commits `turn`, taken `Cancelling{expiry}`, `failed(deadline_tree)`.
-    /// A failed read or commit, or a stop intent the Store found, rolls the
-    /// claim back to `Waiting`: a stop's owner then settles the turn, or its
-    /// dispatcher meets the submission gate. An uncertain commit latches.
-    async fn expire_owned(&self, slot: &Slot, session: &SessionId, turn: TurnNumber) {
-        let Some(queueing) = self.cancel_reads(slot, session, turn).await else {
-            slot.cancel_failed(turn, QueuedOutcome::ReadFailed);
-            return;
-        };
-        match commit_expiry(&self.store, &slot.head, (session, turn), queueing).await {
-            Ok(()) => self.expired(slot, session, turn),
-            Err(error) if error.stopped() => slot.cancel_failed(turn, QueuedOutcome::NotCommitted),
-            Err(error) => {
-                let outcome = error.outcome();
-                slot.cancel_failed(
-                    turn,
-                    if outcome == WriteOutcome::NotCommitted {
-                        QueuedOutcome::NotCommitted
-                    } else {
-                        QueuedOutcome::Uncertain
-                    },
-                );
-                self.expiry_failed(session, turn, outcome).await;
+            if busy {
+                tokio::time::sleep(backoff.next()).await;
+            } else {
+                backoff.reset();
             }
         }
     }
 
-    /// The dispatcher's claimed head `turn` met the submission gate
-    /// (ownership §3.8, §6.3): nothing was submitted, so it is resolved here
-    /// once, `failed(deadline_tree)`, after `connection` was released. A
-    /// stop intent the Store found, or a failed write, rolls the claim back;
-    /// an uncertain write latches.
-    pub(super) async fn gated(
+    /// Commits `turn`, taken `Cancelling{expiry}`, `failed(deadline_tree)`
+    /// (design §7.2 row 9's policy): a failed read writes nothing and rolls
+    /// the claim back for a later attempt; a commit that did not happen is
+    /// retried once at the same sequence, and a failed retry escalates; an
+    /// uncertain one latches. A stop intent Store found rolls the claim
+    /// back: the stop's owner settles the turn.
+    pub(super) async fn expire_owned(
         &self,
         slot: &Slot,
-        (session, turn): (&SessionId, TurnNumber),
-        (gate, queueing): (SubmissionGate, Queueing),
-        connection: Option<OwnedSemaphorePermit>,
-    ) -> Step {
-        drop(connection);
-        match gate {
-            SubmissionGate::TreeDeadline => {}
-        }
-        match commit_expiry(&self.store, &slot.head, (session, turn), queueing).await {
-            Ok(()) => self.expired(slot, session, turn),
-            Err(error) => {
-                slot.rollback(turn);
-                if !error.stopped() {
-                    self.expiry_failed(session, turn, error.outcome()).await;
-                }
+        session: &SessionId,
+        turn: TurnNumber,
+    ) -> Expiry {
+        let Some(queueing) = self.cancel_reads(slot, session, turn).await else {
+            slot.cancel_failed(turn, QueuedOutcome::ReadFailed);
+            return Expiry::Unread;
+        };
+        let scope = FailureScope::Turn(session, turn);
+        let mut retried = false;
+        loop {
+            let error =
+                match commit_expiry(&self.store, &slot.head, (session, turn), &queueing).await {
+                    Ok(()) => {
+                        self.expired(slot, session, turn);
+                        if retried {
+                            // The retry committed: the first attempt's failure
+                            // is scoped to the turn.
+                            self.store_failure(
+                                FailureSite::QueuedCancel,
+                                WriteOutcome::NotCommitted,
+                                scope,
+                            )
+                            .finish()
+                            .await;
+                        }
+                        return Expiry::Done;
+                    }
+                    Err(error) if error.stopped() => {
+                        slot.cancel_failed(turn, QueuedOutcome::NotCommitted);
+                        return Expiry::Done;
+                    }
+                    Err(error) => error,
+                };
+            let outcome = error.outcome();
+            if outcome == WriteOutcome::NotCommitted && !retried {
+                retried = true;
+                continue;
             }
+            let site = if retried {
+                FailureSite::Resolution
+            } else {
+                FailureSite::QueuedCancel
+            };
+            let latching = self.store_failure(site, outcome, scope);
+            let latched = latching.latches();
+            if latched {
+                self.unresolved.fail(session, turn, TurnState::Queued);
+            }
+            slot.cancel_failed(
+                turn,
+                if outcome == WriteOutcome::NotCommitted {
+                    QueuedOutcome::NotCommitted
+                } else {
+                    QueuedOutcome::Uncertain
+                },
+            );
+            latching.finish().await;
+            return if latched {
+                Expiry::Latched
+            } else {
+                Expiry::Done
+            };
         }
-        Step::Next
     }
 
     /// An expired turn left the queue durably terminal.
@@ -275,21 +347,6 @@ impl Engine {
         self.unresolved.resolve(session, turn);
         self.queued.fetch_sub(1, Ordering::AcqRel);
         self.active.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    /// An expiry write that failed (design §7.2): scoped to the turn when
-    /// not committed, which stays queued for a later attempt; otherwise it
-    /// latches, and the turn is unresolved.
-    async fn expiry_failed(&self, session: &SessionId, turn: TurnNumber, outcome: WriteOutcome) {
-        let latching = self.store_failure(
-            FailureSite::QueuedCancel,
-            outcome,
-            FailureScope::Turn(session, turn),
-        );
-        if latching.latches() {
-            self.unresolved.fail(session, turn, TurnState::Queued);
-        }
-        latching.finish().await;
     }
 
     /// The restart handoff's expiry of a queued turn whose tree's deadline
@@ -310,7 +367,7 @@ impl Engine {
                 .map_err(|_| format!("store_error: {}", crate::ApiError::STORE.kind))?,
         };
         let slot = self.slot_for(session);
-        commit_expiry(&self.store, &slot.head, (session, turn), queueing)
+        commit_expiry(&self.store, &slot.head, (session, turn), &queueing)
             .await
             .map_err(|error| {
                 format!(
@@ -320,17 +377,14 @@ impl Engine {
             })
     }
 
-    /// A receipt's deadline check (ownership §6.3), on the tree clock,
-    /// which the timers keep; Store checks it again at the receipt's time.
-    /// The tree's root when it has a deadline, for its timer.
-    pub(super) async fn receipt_tree(
+    /// The root of `session`'s tree when the tree has a deadline, for its
+    /// timer (ownership §6.3). Store decides the deadline itself, in the
+    /// receipt's transaction.
+    pub(super) async fn deadline_root(
         &self,
         session: &SessionId,
         deadline: Option<i64>,
     ) -> Result<Option<RootId>, crate::ApiError> {
-        if self.trees.passed(deadline) {
-            return Err(tree::deadline_passed(deadline));
-        }
         match deadline {
             Some(_) => self.tree_root(session).await,
             None => Ok(None),
@@ -353,24 +407,6 @@ impl Engine {
             .and_then(|root| root.deadline_ms);
         Ok(Some((edge.root, deadline)))
     }
-
-    /// A running turn's Core deadline (ownership §6.3): its own wall
-    /// deadline, or its tree's (`frozen` names it) when that is earlier,
-    /// with the chosen deadline's wall time and whether it is the tree's.
-    pub(super) fn tree_clamp(
-        &self,
-        (wall, wall_at): (Deadline, String),
-        frozen: &crate::intake::Frozen,
-    ) -> (Deadline, String, bool) {
-        match frozen.tree_deadline_ms {
-            Some(tree) if self.trees.instant(tree) < wall.instant() => (
-                Deadline::at(self.trees.instant(tree)),
-                deadline_at(tree),
-                true,
-            ),
-            _ => (wall, wall_at, false),
-        }
-    }
 }
 
 /// A turn its tree's deadline clamped ends as a Core deadline does, with
@@ -387,49 +423,53 @@ pub(super) fn clamped(mut terminal: Terminal, clamped: bool) -> Terminal {
     terminal
 }
 
-/// The timer of the tree of `root` (ownership §6.3): at `at`, the tree's
-/// deadline, it expires the queued turns of its sessions; before that it
-/// is disarmed once a read after a turn's resolution finds the tree
-/// settled and no receipt touched it meanwhile. It ends at final shutdown.
+/// The timer of the tree of `root` (ownership §6.3). It holds no
+/// sessions: at `at`, the tree's deadline, it sweeps the tree's queued
+/// turns from Store. Before that, after its start and each resolution, it
+/// reads whether the tree is settled, and is disarmed when it is and no
+/// receipt touched it since the read began; a receipt after the disarm
+/// arms a new one. It ends at final shutdown.
 async fn tree_timer(
     engine: Weak<Engine>,
     root: RootId,
     at: tokio::time::Instant,
-    cancel: via_adapters::CancellationToken,
+    (cancel, mut resolved): (
+        via_adapters::CancellationToken,
+        tokio::sync::watch::Receiver<u64>,
+    ),
 ) {
-    let Some(mut resolved) = engine
-        .upgrade()
-        .map(|engine| engine.unresolved.subscribe_resolved())
-    else {
-        return;
-    };
     loop {
+        {
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            if let Some(touched) = lock(&engine.trees.timers).get_mut(&root) {
+                *touched = false;
+            }
+            if engine.tree_settled(&root).await {
+                let mut timers = lock(&engine.trees.timers);
+                if timers.get(&root) == Some(&false) {
+                    timers.remove(&root);
+                    return;
+                }
+            }
+        }
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
             () = tokio::time::sleep_until(at) => {
                 if let Some(engine) = engine.upgrade() {
-                    let sessions = lock(&engine.trees.timers)
-                        .get(&root)
-                        .map(|timer| timer.sessions.iter().cloned().collect())
-                        .unwrap_or_default();
-                    engine.expire_tree(sessions).await;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {}
+                        () = engine.sweep(&root) => {}
+                    }
                 }
                 break;
             }
             changed = resolved.changed() => {
-                let Some(engine) = engine.upgrade().filter(|_| changed.is_ok()) else {
+                if changed.is_err() {
                     break;
-                };
-                if let Some(timer) = lock(&engine.trees.timers).get_mut(&root) {
-                    timer.touched = false;
-                }
-                if engine.tree_settled(&root).await {
-                    let mut timers = lock(&engine.trees.timers);
-                    if timers.get(&root).is_some_and(|timer| !timer.touched) {
-                        timers.remove(&root);
-                        return;
-                    }
                 }
             }
         }
@@ -447,7 +487,7 @@ async fn commit_expiry(
     store: &StoreClient,
     head: &Head,
     (session, turn): (&SessionId, TurnNumber),
-    queueing: Queueing,
+    queueing: &Queueing,
 ) -> Result<(), SubmitFailed> {
     let head = head
         .lock(store, session)
@@ -487,7 +527,7 @@ async fn commit_expiry(
     .to_value()
     .map_err(|_| SubmitFailed::Encode)?;
     let timestamps = Timestamps {
-        queued_at: queueing.queued_at,
+        queued_at: queueing.queued_at.clone(),
         submitted_at: None,
         accepted_at: None,
         ended_at: at,
@@ -498,7 +538,7 @@ async fn commit_expiry(
         terminal,
         None,
         // Never submitted: no evidence folder (design §7.1).
-        (queueing.cwd, None),
+        (queueing.cwd.clone(), None),
         timestamps,
         None,
         (queueing.queued_seq, ended_seq),
@@ -544,23 +584,52 @@ impl SubmitFailed {
 mod tests {
     use std::time::Duration;
 
-    use super::{Trees, clamped};
+    use super::{Trees, clamped, deadline_at};
     use crate::Deadline;
     use crate::api::FailureClass;
 
     /// Ownership §6.3: a running turn runs under the earlier of its own wall
-    /// deadline and its tree's; only a wall failure under the tree's
-    /// deadline becomes `deadline_tree`.
-    #[test]
-    fn the_running_clamp_takes_the_earlier_deadline() {
+    /// deadline and its tree's, the wall one on a tie or with no tree
+    /// deadline.
+    #[tokio::test(start_paused = true)]
+    async fn the_running_clamp_takes_the_earlier_deadline() {
         let trees = Trees::new();
         let now = trees.now_ms();
-        let wall = Deadline::at(tokio::time::Instant::now() + Duration::from_secs(60));
-        assert!(trees.instant(now + 10_000) < wall.instant());
-        assert!(trees.instant(now + 120_000) > wall.instant());
-        assert!(!trees.passed(Some(now + 10_000)));
-        assert!(trees.passed(Some(now)));
-        assert!(!trees.passed(None));
+        let wall = || {
+            (
+                Deadline::at(tokio::time::Instant::now() + Duration::from_secs(60)),
+                "wall".to_owned(),
+            )
+        };
+        let (deadline, at, tree) = trees.clamp(wall(), Some(now + 10_000));
+        assert!(tree);
+        assert_eq!(at, deadline_at(now + 10_000));
+        assert_eq!(
+            deadline.instant(),
+            tokio::time::Instant::now() + Duration::from_secs(10)
+        );
+        let (deadline, at, tree) = trees.clamp(wall(), Some(now + 120_000));
+        assert_eq!((at.as_str(), tree), ("wall", false));
+        assert_eq!(
+            deadline.instant(),
+            tokio::time::Instant::now() + Duration::from_secs(60)
+        );
+        let (_, at, tree) = trees.clamp(wall(), Some(now + 60_000));
+        assert_eq!((at.as_str(), tree), ("wall", false), "a tie is the wall's");
+        let (_, at, tree) = trees.clamp(wall(), None);
+        assert_eq!((at.as_str(), tree), ("wall", false));
+        // The clock Store reads is the same, paused, clock.
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert_eq!(trees.clock().now_ms(), now + 5_000);
+        let clock = trees.clock();
+        let off_runtime = std::thread::spawn(move || clock.now_ms()).join();
+        assert_eq!(off_runtime.ok(), Some(now + 5_000));
+    }
+
+    /// Ownership §6.3: only a wall failure under the tree's deadline becomes
+    /// `deadline_tree`.
+    #[test]
+    fn only_a_clamped_wall_failure_is_the_trees() {
         let terminal = super::super::Terminal {
             state: "failed",
             failure: Some(super::failure(FailureClass::DeadlineWall, "w".into(), None)),

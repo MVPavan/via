@@ -273,13 +273,13 @@ root; each needs the other (`invalid_params`, `data.field:
 session id as `parent` is `invalid_params` (`data.field: "parent"`) until
 session parents land. Checks run in this order: params; the root exists
 (`root_not_found`); `parent_handle` is the root's handle (`invalid_handle`,
-`data.field: "parent_handle"`); key replay; the tree's `deadline_at`
-(§3.15) has not passed (`tree_deadline_passed`, `data.deadline_at`); then,
-inside the receipt transaction, so that concurrent spawns cannot both pass,
-the deadline again at the receipt's time, and: the root is open
-(`session_closed`, `data.field: "parent"`) and its open children are fewer
-than its `max_children` (`tree_limit`, `data.limit: "max_children"`), and
-the tree has fewer than 256 open sessions (`"tree_sessions"`). A keyed
+`data.field: "parent_handle"`); key replay; then, inside the receipt
+transaction, so that concurrent spawns cannot both pass: the root is open
+(`session_closed`, `data.field: "parent"`), the tree's `deadline_at`
+(§3.15) has not passed at the transaction's time (`tree_deadline_passed`,
+`data.deadline_at`), its open children are fewer than its `max_children`
+(`tree_limit`, `data.limit: "max_children"`), and the tree has fewer than
+256 open sessions (`"tree_sessions"`). A keyed
 retry therefore returns its original receipt even after the fan-out
 filled. The retry identity replaces `parent_handle` by its hash, as
 `handle`: a retry that presents another valid handle is
@@ -309,7 +309,8 @@ inherited by later turns; nothing changes it silently (D5). Errors:
 `harness_unavailable` (including `data.reason: adapter_version` when the
 stored adapter version is not compatible with the running adapter),
 `tree_deadline_passed` (a session of a tree whose `deadline_at` has passed,
-§3.15; checked after `op_key` replay, so a keyed retry still replays).
+§3.15; checked in the receipt's transaction, after `op_key` replay, so a
+keyed retry still replays).
 A compatible resume advances the session's recorded `adapter_version` to the
 running adapter's version at that turn's `turn.started` commit.
 
@@ -777,7 +778,7 @@ own, kept for the root's lifetime), `deadline_ms?` (a positive integer of
 milliseconds from the receipt, converted once to the absolute
 `deadline_at`; a replay returns the original). `ceiling` is refused
 `invalid_params` until the bound ceiling lands; a `deadline_ms` that is not
-positive, or ends past the year 9999, is `invalid_params` naming
+a positive integer, or ends past the year 9999, is `invalid_params` naming
 `deadline_ms`; out-of-range limits are `invalid_params` naming
 `limits.max_children` or `limits.max_depth`.
 

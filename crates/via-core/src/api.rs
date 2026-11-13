@@ -852,9 +852,9 @@ pub struct RootOpenParams {
     #[serde(default, deserialize_with = "given")]
     pub(crate) limits: Option<RootLimitParams>,
     /// The tree's aggregate deadline, ms after the receipt (ownership
-    /// §3.2, §6.3).
-    #[serde(default, deserialize_with = "given")]
-    pub(crate) deadline_ms: Option<u64>,
+    /// §3.2, §6.3); read raw, so any refused value is the named error.
+    #[serde(default, deserialize_with = "raw")]
+    pub(crate) deadline_ms: Option<Box<RawValue>>,
     #[serde(default, deserialize_with = "raw")]
     pub(crate) ceiling: Option<Box<RawValue>>,
     /// Retry key, in the root keys' own namespace (ownership §3.2).
@@ -862,32 +862,50 @@ pub struct RootOpenParams {
     pub idempotency_key: Option<String>,
 }
 
+/// 9999-12-31T23:59:59.999Z, Unix ms: the last RFC 3339 time with four
+/// digits, so the latest tree deadline.
+const LATEST_MS: i64 = 253_402_300_799_999;
+
+/// `root/open`'s refused `deadline_ms`.
+fn invalid_deadline() -> ApiError {
+    ApiError::naming(
+        ApiError::INVALID_PARAMS,
+        Named::field("deadline_ms"),
+        "deadline_ms must be a positive number of milliseconds before year 10000",
+    )
+}
+
 /// Default and largest `root/open` `max_children` (ownership §3.2, §6.2).
 pub(crate) const MAX_CHILDREN: u32 = 32;
 
 impl RootOpenParams {
-    /// The tree's absolute deadline, Unix ms, from `deadline_ms` after
-    /// `now_ms` (ownership §3.2): positive, and no later than the last
-    /// time C1 can write; otherwise `invalid_params` naming it.
-    pub(crate) fn deadline_at(&self, now_ms: i64) -> Result<Option<i64>, ApiError> {
-        /// 9999-12-31T23:59:59.999Z, the last RFC 3339 time with four digits.
-        const LATEST_MS: i64 = 253_402_300_799_999;
-        let Some(deadline) = self.deadline_ms else {
+    /// The tree's deadline duration, ms (ownership §3.2): a positive
+    /// integer; anything else, `null` included, is `invalid_params` naming
+    /// it. Checked before a keyed retry is looked up.
+    pub(crate) fn deadline_duration(&self) -> Result<Option<i64>, ApiError> {
+        let Some(raw) = &self.deadline_ms else {
             return Ok(None);
         };
-        i64::try_from(deadline)
+        serde_json::from_str::<u64>(raw.get())
             .ok()
-            .filter(|deadline| *deadline > 0)
-            .and_then(|deadline| now_ms.checked_add(deadline))
-            .filter(|at| *at <= LATEST_MS)
+            .and_then(|ms| i64::try_from(ms).ok())
+            .filter(|ms| *ms > 0 && *ms <= LATEST_MS)
             .map(Some)
-            .ok_or_else(|| {
-                ApiError::naming(
-                    ApiError::INVALID_PARAMS,
-                    Named::field("deadline_ms"),
-                    "deadline_ms must be a positive number of milliseconds before year 10000",
-                )
+            .ok_or_else(invalid_deadline)
+    }
+
+    /// The tree's absolute deadline, Unix ms, `duration` after `now_ms`,
+    /// taken with the receipt (ownership §3.2): no later than the last
+    /// time C1 can write; otherwise `invalid_params` naming `deadline_ms`.
+    pub(crate) fn deadline_at(duration: Option<i64>, now_ms: i64) -> Result<Option<i64>, ApiError> {
+        duration
+            .map(|duration| {
+                now_ms
+                    .checked_add(duration)
+                    .filter(|at| *at <= LATEST_MS)
+                    .ok_or_else(invalid_deadline)
             })
+            .transpose()
     }
 
     /// The tree's limits, defaulted; a member out of range, or one whose

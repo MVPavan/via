@@ -86,10 +86,10 @@ pub(super) enum SubmitFailure {
     /// the same write, and no Store write failed (design §7.3). No
     /// queueing when Store itself could not parse the row.
     Corrupt(Option<Queueing>),
-    /// The submission gate refused the turn (ownership §3.8, §6.3):
-    /// nothing was written and no Store write failed; its cancellation
-    /// owner, the dispatcher, resolves it.
-    Gated(SubmissionGate, Queueing),
+    /// The submission gate refused the turn, its tree's deadline having
+    /// passed (ownership §3.8, §6.3): nothing was written and no Store
+    /// write failed; the dispatcher, which holds the claim, expires it.
+    Gated,
 }
 
 /// A queued turn's dispatch decision from its predecessors' durable state.
@@ -1025,9 +1025,9 @@ impl Engine {
         let started = self.started((&session, turn), (queued, &effective), (submitted, clock));
         // Design §2 [r1.11]: both deadlines run from the submission clock.
         let origin = tokio::time::Instant::from_std(clock);
-        let frozen = &started.plan.frozen;
-        let (deadline, deadline_at, clamped) =
-            self.tree_clamp(wall_deadline(&effective, origin, submitted), frozen);
+        let tree = started.plan.frozen.tree_deadline_ms;
+        let wall = wall_deadline(&effective, origin, submitted);
+        let (deadline, deadline_at, clamped) = self.trees.clamp(wall, tree);
         let (mut record, activity, (route_stop, orders)) =
             start_turn(slot, (&session, turn), deadline.instant(), lane, uncertain);
         let mut control = Control {
@@ -2729,13 +2729,11 @@ impl Engine {
         }
         // Sol r2 #5: held through the publication below, on every path.
         let _selection = slot.selection.lock().await;
-        let now = self.trees.now_ms();
         let submitted = match read {
             Some(read) => {
-                Self::commit_read_submission(&self.store, (session, turn), &slot.head, (read, now))
-                    .await
+                Self::commit_read_submission(&self.store, (session, turn), &slot.head, read).await
             }
-            None => Self::commit_submission(&self.store, session, turn, &slot.head, now).await,
+            None => Self::commit_submission(&self.store, session, turn, &slot.head).await,
         };
         #[cfg(test)]
         if submitted.is_ok()
@@ -2788,20 +2786,18 @@ impl Engine {
         session: &SessionId,
         turn: TurnNumber,
         head: &Head,
-        now_ms: i64,
     ) -> Result<Submission, SubmitFailure> {
         let read = journal.queued_turn(session, turn).await;
-        Self::commit_read_submission(journal, (session, turn), head, (read, now_ms)).await
+        Self::commit_read_submission(journal, (session, turn), head, read).await
     }
 
     /// [`Self::commit_submission`] from the queued row's `read`, already
-    /// made (x.3.2 X0 item 0), with the submission gate at `now_ms` on the
-    /// tree clock (ownership §3.8).
+    /// made (x.3.2 X0 item 0).
     async fn commit_read_submission(
         journal: &impl TurnJournal,
         (session, turn): (&SessionId, TurnNumber),
         head: &Head,
-        (read, now_ms): (QueuedRead, i64),
+        read: QueuedRead,
     ) -> Result<Submission, SubmitFailure> {
         let mut queued = match read {
             Ok(Some(queued)) => queued,
@@ -2851,22 +2847,20 @@ impl Engine {
         .to_value()
         .map_err(|_| SubmitFailure::NotCommitted(queueing(&queued)))?;
         let committed = journal
-            .commit_submission(
-                SubmissionRecord {
-                    session_id: session.clone(),
-                    turn,
-                    event,
-                },
-                now_ms,
-            )
+            .commit_submission(SubmissionRecord {
+                session_id: session.clone(),
+                turn,
+                event,
+            })
             .await;
         match committed {
             Ok(()) => head.committed(1),
             Err(error) => {
-                // Ownership §3.8: refused, nothing written; not a Store failure.
-                if let Some(gate) = SubmissionGate::of(&error) {
+                // Ownership §3.8: refused in the submission's transaction,
+                // nothing written; not a Store failure.
+                if let Some(SubmissionGate::TreeDeadline) = SubmissionGate::of(&error) {
                     drop(head);
-                    return Err(SubmitFailure::Gated(gate, queueing(&queued)));
+                    return Err(SubmitFailure::Gated);
                 }
                 let outcome = WriteOutcome::of(&error);
                 if outcome.head_unknown() {

@@ -452,13 +452,15 @@ impl Engine {
             }
             return Err(self.receipt_failed(&error, &admission));
         }
+        #[cfg(test)]
+        self.hold(&self.faults.hold_published).await;
         self.session_opened();
         let slot = Slot::new(Head::new(Some(2)), std::sync::Weak::clone(&self.me));
         lock(&self.sessions).insert(session.clone(), Arc::clone(&slot));
         self.receipted(&session, turn, &slot);
         // Ownership §6.3: the tree now has a queued turn.
         if let Some(parent) = &parent {
-            self.arm_tree(&parent.root.root_id, parent.root.deadline_ms, &session);
+            self.arm_tree(&parent.root.root_id, parent.root.deadline_ms);
         }
         Ok(Receipted {
             receipt,
@@ -636,7 +638,7 @@ impl Engine {
         };
         // Ownership §6.3: a tree with a deadline arms its timer with the turn.
         let deadline = snapshot.route.tree_deadline_ms;
-        let root = self.receipt_tree(&session, deadline).await?;
+        let root = self.deadline_root(&session, deadline).await?;
         let turn = TurnNumber::try_from(snapshot.turns + 1).map_err(|_| ApiError::STORE)?;
         let slot = self.slot_for(&session);
         let receipt = TurnReceipt {
@@ -730,7 +732,7 @@ impl Engine {
         }
         self.receipted(&session, turn, &slot);
         if let Some(root) = &root {
-            self.arm_tree(root, deadline, &session);
+            self.arm_tree(root, deadline);
         }
         Ok(Receipted {
             receipt,
