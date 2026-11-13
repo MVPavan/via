@@ -127,12 +127,14 @@
 //!
 //! # Gates
 //!
-//! A turn's `gates` `[{step, lifetime?, advance_ms?, expect}]` each name the
-//! replay `await_signal` step they release (1-based; `lifetime` 1-based,
-//! default 1). A gate's `expect` is a partial outcome: any turn `expect`
-//! field but `unasserted`, validated like a final expectation except that
-//! `cleanup` may also be `pending` (and identity confirmed with no
-//! acceptance yet is a valid prefix).
+//! A turn's `gates` `[{step, lifetime?, advance_ms?, delivered?, expect}]`
+//! each name the replay `await_signal` step they release (1-based;
+//! `lifetime` 1-based, default 1). With `delivered`, the gate also waits
+//! until the Adapter delivered every message through that decode position,
+//! so Route has handled them all. A gate's `expect` is a partial outcome:
+//! any turn `expect` field but `unasserted`, validated like a final
+//! expectation except that `cleanup` may also be `pending` (and identity
+//! confirmed with no acceptance yet is a valid prefix).
 //!
 //! The fake reports its side on the progress log `<name>.progress` beside
 //! the replay, one line per event: `at <step> launch <n>` when it starts
@@ -471,7 +473,7 @@ const STEER: &[&str] = &[
     "decoded",
     "result",
 ];
-const GATE: &[&str] = &["step", "lifetime", "advance_ms", "expect"];
+const GATE: &[&str] = &["step", "lifetime", "advance_ms", "delivered", "expect"];
 const UNASSERTED: &[&str] = &["field", "why"];
 const TERMINAL: &[&str] = &[
     "status",
@@ -1048,6 +1050,7 @@ fn validate_inputs(
         required(gate, "step", Ty::Positive, false, &at)?;
         typed(gate, "lifetime", Ty::Positive, false, &at)?;
         typed(gate, "advance_ms", Ty::Count, false, &at)?;
+        typed(gate, "delivered", Ty::Positive, false, &at)?;
         required(gate, "expect", Ty::Object, false, &at)?;
         let at = format!("{at}.expect");
         let fields = object(&gate["expect"], &at)?;

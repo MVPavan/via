@@ -1388,6 +1388,9 @@ impl<'a> Run<'a> {
                     _ = ended.wait_for(|ended| *ended) => break,
                 };
                 reached?;
+                if let Some(through) = gate["delivered"].as_u64() {
+                    until_delivered(activity, through).await?;
+                }
                 self.quiet(observed).await;
                 if let Some(ms) = gate["advance_ms"].as_u64() {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -2310,6 +2313,20 @@ fn denial_kind(kind: DenialKind) -> &'static str {
         DenialKind::Network => "network",
         DenialKind::Other => "other",
     }
+}
+
+/// Waits until the Adapter delivered every message through decode
+/// position `through`, within [`FIXTURE_WAIT`]: Route handled each of them
+/// first.
+async fn until_delivered(activity: &TurnActivity, through: u64) -> Result<(), String> {
+    let by = tokio::time::Instant::now() + FIXTURE_WAIT;
+    while activity.delivered() < through {
+        if tokio::time::Instant::now() > by {
+            return Err(format!("the Adapter never delivered through {through}"));
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    Ok(())
 }
 
 /// Whether Route read `count` messages of the turn within
