@@ -188,7 +188,7 @@ Spawn refusals specific to the tree:
 |---|---|
 | `tree_limit` (`data.limit: max_children`) | Close finished children (section 9), then spawn again. |
 | `tree_deadline_passed` | The run's deadline passed. Open a new root and spawn replacement sessions there. |
-| `bound_exceeds_parent` (spawn or resume) | `data.ancestor` names the refusing root or session, `data.dimension` the cause: `mode`, pass a narrower `--bound`; `network`, drop `--network`; `write_roots`, move `--cwd` or `--allow-dir` inside the ceiling's directories; `unstated`, pass an explicit `--bound`; `passthrough` (`data.field: vendor_args`), drop the `-- VENDOR_ARG…`. A ceiling that is itself wrong needs a new root. |
+| `bound_exceeds_parent` (spawn or resume) | `data.ancestor` names the refusing root or session, `data.dimension` the cause: `mode`, pass a narrower `--bound`; `network`, drop `--network`; `write_roots`, move `--allow-dir` (and, on spawn, `--cwd`) inside the ceiling's directories; `unstated`, pass an explicit `--bound`; `passthrough` (`data.field: vendor_args`), on spawn drop the `-- VENDOR_ARG…`. A resume cannot change a session's `cwd` or vendor arguments: if those are the cause, spawn a replacement session. A ceiling that is itself wrong needs a new root. |
 | `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running. A refused spawn or resume has no `data.operation`; `via status "$ROOT"` shows it (`operation`). `via wait "$ROOT" --tree`, then retry. |
 | `session_closed`, `data.field: parent` | The root is closing or closed; open a new root. |
 
@@ -344,9 +344,9 @@ The targets are every queued and running child turn at acceptance. The
 reply (`state: done`) has `outcomes` (targets by final state; one that
 finished on its own counts under its own state) and `cleanup`
 (`quiescent` only if every running target was proved stopped).
-`prior_uncertain.sessions` names every child, open or closed, with work
-not yet proved stopped, this cancel's own targets included (`total`; a
-lower bound when `incomplete`). Each cancelled turn still gets its notice: run a mailbox
+`prior_uncertain` covers every child, open or closed, with work not yet
+proved stopped, this cancel's own targets included: `sessions` lists at
+most 64 of them, `total` counts them (a lower bound when `incomplete`). Each cancelled turn still gets its notice: run a mailbox
 pass. To stop one worker's turn only, use
 `via cancel "$SESSION" --handle-file "$RUN/root.handle" --wait --json`.
 
@@ -360,10 +360,11 @@ Settled means no open session below the node has a queued or running
 turn (a turn whose cancel cleanup is still `pending` counts as running)
 and no tree cancel or close covering the node is open. Exit 0 once
 settled, whatever the outcomes (`latest` counts the open children by their
-latest turn's state). Exit 2 with `wait_timeout` means not settled at the
-bound: `data.queued` and `data.running` are the last read's counts, `null`
-when no read finished; zero counts mean an open tree operation is the
-reason (`via status "$ROOT"` shows `operation`). Run it again. Settled is
+latest turn's state). Exit 2 with `wait_timeout` means no settled snapshot
+was read before the bound: `data.queued` and `data.running` are the last
+completed read's counts, `null` when no read finished. Zero counts mean
+that, at that read, an open tree operation was the reason
+(`via status "$ROOT"` shows `operation`). Run it again. Settled is
 a snapshot: a later spawn or resume unsettles it. It does not read notices
 for you; run a mailbox pass after it.
 
