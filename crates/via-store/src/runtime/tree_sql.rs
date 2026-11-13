@@ -391,12 +391,17 @@ pub(super) fn tree_deadline(
         .flatten())
 }
 
-/// Whether a durable stop intent holds a tree session's queued turns
-/// against expiry (§6.3): the session is `closing` or closed, or an open
-/// tree operation stops its turns (one on the root or an ancestor, or a
-/// close of the session itself; a cancel's node keeps its own turns). A
+/// The durable stop intent, if any, that holds a tree session's queued
+/// turns against expiry (§6.3), named as the submission gate names it: the
+/// session is `closing` or closed ([`SubmissionGate::Closing`]), or an
+/// open tree operation stops its turns (one on the root or an ancestor, or
+/// a close of the session itself; a cancel's node keeps its own turns),
+/// [`SubmissionGate::TreeCancel`] or [`SubmissionGate::TreeClose`]. A
 /// session outside every tree has no deadline: a constraint failure.
-pub(super) fn expiry_stopped(conn: &Connection, session: &SessionId) -> Result<bool, StoreError> {
+pub(super) fn expiry_stop(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<Option<SubmissionGate>, StoreError> {
     let (state, admission, root): (String, String, Option<String>) = conn
         .query_row(
             "SELECT state,admission,tree_root FROM sessions WHERE id=?1",
@@ -410,10 +415,18 @@ pub(super) fn expiry_stopped(conn: &Connection, session: &SessionId) -> Result<b
         "a session outside any tree has no tree deadline",
     ))?;
     if state == "closed" || admission == "closing" {
-        return Ok(true);
+        return Ok(Some(SubmissionGate::Closing));
     }
     let ancestors = session_ancestors(conn, session.as_str())?;
-    operation_covers_resume(conn, &root, session, &ancestors)
+    if !operation_covers_resume(conn, &root, session, &ancestors)? {
+        return Ok(None);
+    }
+    let close = open_operation(conn, &root)?.is_some_and(|(_, close)| close);
+    Ok(Some(if close {
+        SubmissionGate::TreeClose
+    } else {
+        SubmissionGate::TreeCancel
+    }))
 }
 
 /// The expiry sweep's candidates (§6.3): the queued turns, never submitted,
@@ -444,7 +457,7 @@ pub(super) fn read_tree_expirable(
     for (session, number) in rows {
         let session = session_id(&session)?;
         let turn = TurnNumber::try_from(number).map_err(|_| StoreError::CorruptEvidence)?;
-        if open && expiry_stopped(conn, &session)? {
+        if open && expiry_stop(conn, &session)?.is_some() {
             continue;
         }
         expirable.push((session, turn));

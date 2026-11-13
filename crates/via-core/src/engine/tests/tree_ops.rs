@@ -1952,53 +1952,80 @@ fn acceptance_and_escalation_take_their_deadlines_in_store() {
     });
 }
 
+/// A root with one session A, idle, whose turn 1 left an anchor of this
+/// boot in another PID namespace, which no probe proves absent: as an
+/// earlier daemon's group whose absence recovery did not prove. The root
+/// and A.
+fn with_an_unprovable_group(dir: &Path) -> (String, SessionId) {
+    let (root, a) = run(async {
+        let earlier = open(dir);
+        let root = open_root(&earlier, 1).await;
+        let a = spawn_under(&earlier, (&root, ROOT_HANDLE), A_HANDLE).await;
+        drop_queued(&earlier, &a, A_HANDLE).await;
+        (root, a)
+    });
+    run(super::commit_anchors(dir, &a, false, 1));
+    (root, a)
+}
+
+/// Opens the Engine on `dir`, Host holding A's unprovable group, and
+/// starts a 60 s root close whose absence check for A is held after its
+/// first pass, right before its poll sleep, until `release`. The Engine,
+/// the start server and the close.
+fn closing_into_the_absence_check(
+    dir: &Path,
+    (root, a): (&str, &SessionId),
+) -> (
+    Arc<Engine>,
+    tokio::task::AbortHandle,
+    tokio::task::JoinHandle<Result<Value, ApiError>>,
+) {
+    let engine = open(dir);
+    engine.adapter.hold_capacity(
+        super::anchor_id(0),
+        via_store::ProcessOwner::Turn {
+            session_id: a.clone(),
+            turn: crate::TurnNumber::try_from(1).unwrap(),
+        },
+        Box::new(()),
+    );
+    let server = serve_starts(&engine);
+    engine
+        .faults
+        .hold_absence_poll
+        .store(true, Ordering::Release);
+    let first = tokio::spawn({
+        let engine = Arc::clone(&engine);
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":60_000});
+        async move { tree_close(&engine, &raw).await }
+    });
+    (engine, server, first)
+}
+
+/// Each absence-check pass's bound so far.
+fn absence_bounds(engine: &Engine) -> Vec<tokio::time::Instant> {
+    super::super::lock(&engine.faults.absence_bounds).clone()
+}
+
 /// Fix round 2 #6 (ownership §3.8, runtime §6.3 close pass): a joining
 /// close's escalation landing during the absence check, while it sleeps
 /// between re-probe passes, wakes it: the next pass takes the escalated
 /// deadline as its bound, which ends the check, and the close, before the
-/// poll it slept to and well before the bound it started with. A's held group,
-/// of this boot in another PID namespace, is never proved absent, so the
-/// check runs to its bound.
+/// poll it slept to and well before the bound it started with.
 #[test]
 fn an_escalation_during_the_absence_check_shortens_its_bound() {
     let Some(dir) = child("tree_ops::an_escalation_during_the_absence_check_shortens_its_bound")
     else {
         return;
     };
-    let (root, a) = run(async {
-        let earlier = open(&dir);
-        let root = open_root(&earlier, 1).await;
-        let a = spawn_under(&earlier, (&root, ROOT_HANDLE), A_HANDLE).await;
-        drop_queued(&earlier, &a, A_HANDLE).await;
-        (root, a)
-    });
-    run(super::commit_anchors(&dir, &a, false, 1));
+    let (root, a) = with_an_unprovable_group(&dir);
     paused(async {
         let still = Still::hold();
-        let engine = open(&dir);
-        // As an earlier daemon's unproved group: Host holds its capacity.
-        engine.adapter.hold_capacity(
-            super::anchor_id(0),
-            via_store::ProcessOwner::Turn {
-                session_id: a.clone(),
-                turn: crate::TurnNumber::try_from(1).unwrap(),
-            },
-            Box::new(()),
-        );
-        let server = serve_starts(&engine);
-        engine
-            .faults
-            .hold_absence_poll
-            .store(true, Ordering::Release);
-        let first = tokio::spawn({
-            let engine = Arc::clone(&engine);
-            let raw = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":60_000});
-            async move { tree_close(&engine, &raw).await }
-        });
+        let (engine, server, first) = closing_into_the_absence_check(&dir, (&root, &a));
         // A's absence check after its first pass; released, it sleeps
         // until its next poll, the clock held still.
         notified(&engine.faults.granted).await;
-        let started = super::super::lock(&engine.faults.absence_bounds).clone();
+        let started = absence_bounds(&engine);
         assert_eq!(started.len(), 1, "{started:?}");
         let poll_at = tokio::time::Instant::now() + Duration::from_millis(50);
         engine.faults.release.notify_one();
@@ -2021,10 +2048,51 @@ fn an_escalation_during_the_absence_check_shortens_its_bound() {
         // Woken, the check's next pass took the escalated bound and ended
         // on it, before the poll it was sleeping to.
         assert!(tokio::time::Instant::now() < poll_at, "slept to the poll");
-        let bounds = super::super::lock(&engine.faults.absence_bounds).clone();
+        let bounds = absence_bounds(&engine);
         assert_eq!(bounds.len(), 2, "{bounds:?}");
         assert_eq!(bounds.last(), Some(&escalated), "{bounds:?}");
         assert_eq!(joined.reply().await.unwrap(), first);
+        server.abort();
+        assert!(!engine.store_failed());
+        still.release().await;
+    });
+}
+
+/// Fix round 3 #6 (ownership §3.8, runtime §6.3 close pass): with the poll
+/// timer and an escalation's wake both ready when the absence check's
+/// sleep is polled, the biased sleep takes the timer, and the order read
+/// right before the next pass still gives that pass the escalated bound,
+/// never the superseded one. Deterministic: the check is held right before
+/// its sleep while the order is escalated (its wake is stored) and the
+/// clock passes the poll.
+#[test]
+fn an_escalation_ready_with_the_poll_timer_bounds_the_next_pass() {
+    let Some(dir) = child("tree_ops::an_escalation_ready_with_the_poll_timer_bounds_the_next_pass")
+    else {
+        return;
+    };
+    let (root, a) = with_an_unprovable_group(&dir);
+    paused(async {
+        let still = Still::hold();
+        let (engine, server, first) = closing_into_the_absence_check(&dir, (&root, &a));
+        notified(&engine.faults.granted).await;
+        let started = absence_bounds(&engine);
+        assert_eq!(started.len(), 1, "{started:?}");
+        let escalated = tokio::time::Instant::now() + Duration::from_millis(30);
+        engine
+            .slot(&a)
+            .unwrap()
+            .escalate_close_to(crate::CloseMode::Graceful, Some(escalated));
+        tokio::time::advance(Duration::from_millis(50)).await;
+        engine.faults.release.notify_one();
+        let first = first.await.unwrap().unwrap();
+        assert_eq!(first["state"], "closed", "{first}");
+        let bounds = absence_bounds(&engine);
+        assert_eq!(bounds, [started[0], escalated], "{bounds:?}");
+        assert!(
+            tokio::time::Instant::now() < started[0],
+            "ended on the old bound"
+        );
         server.abort();
         assert!(!engine.store_failed());
         still.release().await;

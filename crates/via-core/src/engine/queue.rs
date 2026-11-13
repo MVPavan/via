@@ -540,16 +540,22 @@ impl Slot {
         self.wake();
     }
 
-    /// A `Claimed` turn the submission gate refused (ownership §3.8): it
-    /// is still durably `queued`, and becomes `Cancelling{dispatcher}` with
-    /// `cause`, dated by its attached order if any, else now. Dropping its
-    /// stop channels releases any waiter, which re-reads the claim. Wakes:
-    /// a claim change.
+    /// A turn a stop holds (ownership §3.8, §6.3): `Claimed`, its
+    /// submission refused by the gate, or `Cancelling{expiry}`, its expiry
+    /// refused by Store. It is still durably `queued`, and becomes
+    /// `Cancelling{dispatcher}` with `cause`, dated by its attached order if
+    /// any, else now; the dispatcher cancels it with no harness-process
+    /// slot. Dropping its stop channels releases any waiter, which re-reads
+    /// the claim; callers joined on an expiry keep waiting for this
+    /// cancellation's outcome. Wakes: a claim change.
     pub(super) fn gated(&self, turn: TurnNumber, cause: CancelCause) {
         {
             let mut state = lock(&self.state);
             if let Some(entry) = state.entry(turn)
-                && entry.claim == Claim::Claimed
+                && matches!(
+                    entry.claim,
+                    Claim::Claimed | Claim::Cancelling(Owner::Expiry)
+                )
             {
                 let requested_at = entry
                     .stop

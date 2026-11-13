@@ -23,11 +23,11 @@ use super::{
     steer::{
         commit_steer_intent, commit_steer_outcome, record_steer_outcome, resolve_steer_intents,
     },
-    tree::{ChildSpawn, DeadlineClock, EXPIRY_STOPPED, TreeGuard, deadline_now},
+    tree::{ChildSpawn, DeadlineClock, TreeExpiry, TreeGuard, deadline_now},
     tree_sql::{
         append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
-        commit_tree_op_escalation, expiry_stopped, open_children, read_cleanup_evidence,
+        commit_tree_op_escalation, expiry_stop, open_children, read_cleanup_evidence,
         read_mail_page, read_open_tree_ops, read_root, read_root_key, read_root_status,
         read_session_tree, read_session_tree_status, read_target_turns, read_tree_expirable,
         read_tree_op, read_tree_settle, session_mail, submission_gate, tree_deadline,
@@ -1835,15 +1835,15 @@ fn commit_terminal(
 
 /// Commits a tree turn's expiry `queued → failed(deadline_tree)` with its
 /// `turn.ended` and notice (ownership §6.3), unless a durable stop intent
-/// holds it ([`expiry_stopped`]): then nothing is written and the refusal
-/// is [`EXPIRY_STOPPED`]. Only a turn never submitted, of a tree whose
+/// holds it ([`expiry_stop`]): then nothing is written and the outcome is
+/// [`TreeExpiry::Stopped`] with that stop. Only a turn never submitted, of a tree whose
 /// deadline has passed on the deadline clock, expires, and only to
 /// `failed(deadline_tree)`.
 fn commit_tree_expiry(
     conn: &mut Connection,
     record: &TerminalRecord,
     clock: &OnceLock<DeadlineClock>,
-) -> Result<(), StoreError> {
+) -> Result<TreeExpiry, StoreError> {
     if record.envelope.get("state").and_then(Value::as_str) != Some("failed")
         || record.envelope["failure"]["class"].as_str() != Some("deadline_tree")
     {
@@ -1854,8 +1854,8 @@ fn commit_tree_expiry(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
-    if expiry_stopped(&tx, &record.session_id)? {
-        return Err(StoreError::Refused(EXPIRY_STOPPED));
+    if let Some(stop) = expiry_stop(&tx, &record.session_id)? {
+        return Ok(TreeExpiry::Stopped(stop));
     }
     let deadline = tree_deadline(&tx, &record.session_id)?
         .ok_or(StoreError::Constraint("the session's tree has no deadline"))?;
@@ -1889,7 +1889,8 @@ fn commit_tree_expiry(
     )?;
     update_session_state(&tx, &record.session_id, false)?;
     before_commit!("store.commit.tree_expiry");
-    commit(tx)
+    commit(tx)?;
+    Ok(TreeExpiry::Committed)
 }
 
 fn turn_state(

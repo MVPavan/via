@@ -249,10 +249,6 @@ pub enum TreeRefusal {
     BoundExceeded,
 }
 
-/// [`StoreClient::commit_tree_expiry`]'s refusal reason: a durable stop
-/// intent holds the turn (ownership §6.3), so its stop's owner settles it.
-pub const EXPIRY_STOPPED: &str = "a stop intent holds the turn";
-
 /// The tree deadline clock (ownership §6.3): now, Unix ms. Core gives the
 /// Store the clock its deadline timers keep ([`super::Store::set_deadline_clock`]),
 /// and every deadline comparison reads it inside its transaction: the
@@ -490,6 +486,18 @@ pub enum SubmissionGate {
     TreeDeadline,
 }
 
+/// The expiry batch's outcome ([`StoreClient::commit_tree_expiry`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TreeExpiry {
+    /// The turn ended `failed(deadline_tree)`.
+    Committed,
+    /// A durable stop intent holds the turn (ownership §6.3); nothing was
+    /// written and it is not a Store failure. The stop is named as the
+    /// submission gate names it (never [`SubmissionGate::TreeDeadline`]):
+    /// the turn is settled with that stop's cause, as a gated one is.
+    Stopped(SubmissionGate),
+}
+
 /// The submission transaction's outcome (runtime §6 write order step 2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Submitted {
@@ -692,10 +700,13 @@ impl StoreClient {
     /// accepted; anything else is a constraint failure. A turn whose session
     /// is `closing` or closed, or lies in the subtree an open tree operation
     /// stops (a cancel or close on the root or an ancestor, or a close of
-    /// the session itself), is refused [`StoreError::Refused`] with
-    /// [`EXPIRY_STOPPED`], nothing written: the stop intent wins and its
-    /// owner settles the turn.
-    pub async fn commit_tree_expiry(&self, record: TerminalRecord) -> Result<(), StoreError> {
+    /// the session itself), is [`TreeExpiry::Stopped`] with that stop,
+    /// nothing written: the stop intent wins and the turn is settled with
+    /// its cause.
+    pub async fn commit_tree_expiry(
+        &self,
+        record: TerminalRecord,
+    ) -> Result<TreeExpiry, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::TreeExpiry(record, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?

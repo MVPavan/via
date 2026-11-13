@@ -296,7 +296,7 @@ struct Faults {
     /// Each absence-check re-probe pass's bound, as it starts.
     absence_bounds: std::sync::Mutex<Vec<tokio::time::Instant>>,
     /// The next absence check waits for `release` after a re-probe pass,
-    /// before its bound is refreshed.
+    /// right before its poll sleep, whose wake-up time is already taken.
     hold_absence_poll: AtomicBool,
     /// The next tree join waits for `release` first, holding `admission`.
     hold_before_join: AtomicBool,

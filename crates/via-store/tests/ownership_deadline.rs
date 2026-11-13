@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use via_store::{
-    Bounds, ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, EXPIRY_STOPPED, Node,
-    ResumeRecord, RootId, RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError,
-    SubmissionGate, SubmissionRecord, Submitted, TerminalRecord, TreeGuard, TreeLimits,
-    TreeOpIntent, TreeOpKind, TreeReceipt, TreeRefusal, TurnNumber,
+    Bounds, ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, Node, ResumeRecord, RootId,
+    RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError, SubmissionGate,
+    SubmissionRecord, Submitted, TerminalRecord, TreeExpiry, TreeGuard, TreeLimits, TreeOpIntent,
+    TreeOpKind, TreeReceipt, TreeRefusal, TurnNumber,
 };
 
 #[path = "support/v10.rs"]
@@ -253,11 +253,7 @@ fn expiry(id: &str, seq: u64) -> TerminalRecord {
     }
 }
 
-fn stopped(result: &Result<(), StoreError>) -> bool {
-    matches!(result, Err(StoreError::Refused(reason)) if *reason == EXPIRY_STOPPED)
-}
-
-fn constraint(result: &Result<(), StoreError>) -> bool {
+fn constraint<T>(result: &Result<T, StoreError>) -> bool {
     matches!(result, Err(StoreError::Constraint(_)))
 }
 
@@ -472,7 +468,7 @@ fn o5_the_expiry_batch_refuses_any_other_transition() {
 
 /// Ownership §6.3: a durable stop intent wins over expiry. A `closing`
 /// session's queued turn, and one in the subtree of an open operation on
-/// the root, are refused with [`EXPIRY_STOPPED`], nothing written; a
+/// the root, are [`TreeExpiry::Stopped`], nothing written; a
 /// cancel on a session node is not that session's own stop.
 #[test]
 fn o5_a_durable_stop_intent_wins_over_expiry() {
@@ -485,9 +481,12 @@ fn o5_a_durable_stop_intent_wins_over_expiry() {
             operation: None,
         }))
         .unwrap();
-    assert!(stopped(
-        &fixture.run(client.commit_tree_expiry(expiry(A, 2)))
-    ));
+    assert_eq!(
+        fixture
+            .run(client.commit_tree_expiry(expiry(A, 2)))
+            .unwrap(),
+        TreeExpiry::Stopped(SubmissionGate::Closing)
+    );
     let on_b = fixture
         .run(client.commit_tree_op(op(TreeOpKind::Cancel, Node::Session(sid(B)))))
         .unwrap();
@@ -503,9 +502,12 @@ fn o5_a_durable_stop_intent_wins_over_expiry() {
     fixture
         .run(client.commit_tree_op(op(TreeOpKind::Cancel, root())))
         .unwrap();
-    assert!(stopped(
-        &fixture.run(client.commit_tree_expiry(expiry(B, 2)))
-    ));
+    assert_eq!(
+        fixture
+            .run(client.commit_tree_expiry(expiry(B, 2)))
+            .unwrap(),
+        TreeExpiry::Stopped(SubmissionGate::TreeCancel)
+    );
     assert_eq!(fixture.turns().matches(":queued:-").count(), 3);
     assert_eq!(fixture.mail(), "");
 }

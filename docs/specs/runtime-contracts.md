@@ -1518,8 +1518,11 @@ The ownership schema's `tree_ops` row (above) is a tree operation's intent
   turn to its cancellation owner, which commits it `cancelled` with cause
   `close` (a `closing` session or a tree close) or `cancel`, and its
   notice; the deadline's is expired `failed(deadline_tree)` by its
-  dispatcher, unless a stop took it meanwhile (the expiry batch refuses it,
-  and the turn goes back to `Waiting` for the stop's owner).
+  dispatcher. An expiry, the dispatcher's or the deadline timer's, that a
+  stop meanwhile holds is refused by the expiry batch, which names that
+  stop as the gate does, nothing written; the turn then goes to its
+  dispatcher with the stop's cause, exactly as a gated one does, and is
+  cancelled without waiting for a harness-process slot.
 - **Intent and closure.** The intent batch captures the targets (turn
   addresses for cancel; open session ids deepest first for close), the
   absolute deadline and, for close, the `closing` marks, in one

@@ -367,10 +367,10 @@ impl Engine {
     /// derives from the durable proofs; that is not a failure.
     ///
     /// A live close's `slot` carries a joining tree close's escalation
-    /// (ownership §3.8): its earlier deadline becomes the bound between
-    /// passes, and wakes the poll sleep. A pass in progress keeps the bound
-    /// it started with: it owns its proof writes, which are never
-    /// abandoned.
+    /// (ownership §3.8): the order is read again right before every pass,
+    /// so no pass starts on a superseded bound, and an escalation wakes the
+    /// poll sleep. A pass in progress keeps the bound it started with: it
+    /// owns its proof writes, which are never abandoned.
     ///
     /// # Errors
     ///
@@ -388,6 +388,8 @@ impl Engine {
     ) -> Result<(), WriteOutcome> {
         let mut failed = None;
         loop {
+            // Right before the pass, whichever way the sleep below ended.
+            bound = escalated(slot, bound);
             #[cfg(test)]
             lock(&self.faults.absence_bounds).push(bound);
             // Host ends the pass by `bound` itself, and reports a proof
@@ -411,8 +413,6 @@ impl Engine {
                 Err(_) => break,
                 Ok(_) => {}
             }
-            #[cfg(test)]
-            self.hold(&self.faults.hold_absence_poll).await;
             bound = escalated(slot, bound);
             let now = tokio::time::Instant::now();
             if now >= bound {
@@ -425,9 +425,14 @@ impl Engine {
                     tokio::time::sleep_until(until).await;
                     break;
                 };
+                #[cfg(test)]
+                self.hold(&self.faults.hold_absence_poll).await;
                 // Any wake re-reads the order; only an escalation moves the
-                // bound, and the sleep then keeps the earlier one.
+                // bound, and the sleep then keeps the earlier one. With the
+                // timer and a wake both ready the timer wins: the read
+                // before the next pass takes the escalation either way.
                 tokio::select! {
+                    biased;
                     () = tokio::time::sleep_until(until) => break,
                     () = slot.woken() => bound = escalated(Some(slot), bound),
                 }

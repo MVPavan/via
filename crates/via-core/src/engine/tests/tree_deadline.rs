@@ -258,3 +258,65 @@ fn a_tree_close_replayed_after_the_deadline_wins_over_expiry() {
         still.release().await;
     });
 }
+
+/// Fix round 3 (merge finding; ownership §3.8, §6.3, runtime §6.3): an
+/// expiry that Store refuses under a tree cancel hands the turn to its
+/// dispatcher with the cancel's cause, as the gate's refusal does, so it
+/// is cancelled with every harness-process slot still held by unrelated
+/// work. The deadline's sweep takes the turn its dispatcher waits a slot
+/// for and holds before its Store commit; the tree cancel accepts then and
+/// joins that expiry; released, Store refuses the expiry. The cancel's
+/// early reply comes within the operation's bound, no slot freed, and the
+/// turn ends `cancelled`, cause `cancel`.
+#[test]
+fn a_refused_expiry_under_a_tree_cancel_settles_without_a_harness_slot() {
+    let Some(dir) =
+        child("tree_deadline::a_refused_expiry_under_a_tree_cancel_settles_without_a_harness_slot")
+    else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        let session = queued_child(&engine, &root).await;
+        // Unrelated work holds every harness-process slot throughout.
+        let slots = u32::try_from(engine.slots.available_permits()).unwrap();
+        let occupied = std::sync::Arc::clone(&engine.slots)
+            .try_acquire_many_owned(slots)
+            .unwrap();
+        let dispatcher = tokio::spawn({
+            let engine = std::sync::Arc::clone(&engine);
+            let session = session.clone();
+            async move { engine.dispatcher(session).await }
+        });
+        engine
+            .faults
+            .hold_cancel_read
+            .store(true, Ordering::Release);
+        tokio::time::advance(DEADLINE).await;
+        // The sweep's expiry owns the turn, held before its Store commit.
+        engine.faults.granted.notified().await;
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"force_after_ms":GRACE_MS});
+        let bound = Duration::from_millis(GRACE_MS);
+        let (reply, ()) = tokio::join!(
+            tokio::time::timeout(bound, tree_cancel(&engine, &raw)),
+            async {
+                // The cancel's owner joined the expiry and awaits the turn.
+                engine.faults.tree_cancel_settling.notified().await;
+                engine.faults.release.notify_one();
+            }
+        );
+        let reply = reply
+            .expect("settled within the operation's bound")
+            .unwrap();
+        assert_eq!(reply["state"], "done", "{reply}");
+        assert_eq!(reply["outcomes"]["cancelled"], 1, "{reply}");
+        assert_stopped(&engine, (&dir, &root), &session, "cancel").await;
+        assert_eq!(engine.slots.available_permits(), 0, "a slot was freed");
+        drop(occupied);
+        dispatcher.abort();
+        assert!(!engine.store_failed());
+        still.release().await;
+    });
+}

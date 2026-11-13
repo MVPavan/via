@@ -132,6 +132,17 @@ impl From<&QueuedTurn> for Queueing {
     }
 }
 
+/// The cancellation cause of a stop the submission gate or the expiry
+/// batch named (ownership §3.8, §6.3): the one mapping of a stop to its
+/// cause. `None` for the tree deadline, which is no stop: the turn expires.
+pub(super) fn stop_cause(gate: SubmissionGate) -> Option<CancelCause> {
+    match gate {
+        SubmissionGate::TreeCancel => Some(CancelCause::Cancel),
+        SubmissionGate::Closing | SubmissionGate::TreeClose => Some(CancelCause::Close),
+        SubmissionGate::TreeDeadline => None,
+    }
+}
+
 /// Why the resolution write did not commit.
 #[derive(Debug)]
 pub(super) enum SubmitFailed {
@@ -206,20 +217,16 @@ impl Engine {
                 // refusal makes the dispatcher the turn's cancellation
                 // owner, with the stop's cause; the deadline's expires it.
                 drop(connection);
-                let cause = match gate {
-                    SubmissionGate::TreeCancel => CancelCause::Cancel,
-                    SubmissionGate::Closing | SubmissionGate::TreeClose => CancelCause::Close,
-                    SubmissionGate::TreeDeadline => {
-                        if !slot.take_expiring(turn, Claim::Claimed) {
-                            // A stop holds the turn: its owner settles it.
-                            slot.rollback(turn);
-                            return Step::Next;
-                        }
-                        return match self.expire_owned(slot, session, turn).await {
-                            Expiry::Unread => Step::Unread(turn),
-                            Expiry::Done | Expiry::Latched => Step::Next,
-                        };
+                let Some(cause) = stop_cause(gate) else {
+                    if !slot.take_expiring(turn, Claim::Claimed) {
+                        // A stop holds the turn: its owner settles it.
+                        slot.rollback(turn);
+                        return Step::Next;
                     }
+                    return match self.expire_owned(slot, session, turn).await {
+                        Expiry::Unread => Step::Unread(turn),
+                        Expiry::Done | Expiry::Latched => Step::Next,
+                    };
                 };
                 slot.gated(turn, cause);
                 return Step::Next;

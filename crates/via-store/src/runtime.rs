@@ -1275,7 +1275,10 @@ pub(crate) enum Command {
     ),
     SteerIntentsResolved(Value, oneshot::Sender<Result<u64, StoreError>>),
     SubmitFailed(SubmitFailedRecord, oneshot::Sender<Result<(), StoreError>>),
-    TreeExpiry(TerminalRecord, oneshot::Sender<Result<(), StoreError>>),
+    TreeExpiry(
+        TerminalRecord,
+        oneshot::Sender<Result<TreeExpiry, StoreError>>,
+    ),
     TreeExpirable(
         RootId,
         oneshot::Sender<Result<Vec<(SessionId, TurnNumber)>, StoreError>>,
@@ -3150,7 +3153,7 @@ pub use tree::{
     TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
     TreeReceipt, TreeRefusal, TreeSettle, TreeTargets,
 };
-pub use tree::{DeadlineClock, EXPIRY_STOPPED};
+pub use tree::{DeadlineClock, TreeExpiry};
 
 use anchor::{
     commit_anchor_identified, commit_anchor_intent, commit_arm_intent, commit_group_absence,

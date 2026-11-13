@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use via_store::{
-    DeadlineClock, EXPIRY_STOPPED, RootId, SessionTree, StoreClient, StoreError, TerminalRecord,
+    DeadlineClock, RootId, SessionTree, StoreClient, StoreError, SubmissionGate, TerminalRecord,
+    TreeExpiry,
 };
 
 use super::journal::{self, Head};
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
 use super::queue::{Backoff, Claim, QueuedOutcome, Slot};
-use super::resolve::{Queueing, SubmitFailed};
+use super::resolve::{Queueing, SubmitFailed, stop_cause};
 use super::terminal::terminal_envelope;
 use super::{Engine, Terminal, failure, lock, tree};
 use crate::api::{Event, EventBody, FailureClass, Timestamps, Usage, rfc3339};
@@ -320,8 +321,10 @@ impl Engine {
     /// the claim back for a later attempt; a commit that did not happen is
     /// retried once, holding the head, with the same record
     /// ([`commit_expiry`]), and a failed retry escalates; an uncertain one
-    /// latches. A stop intent Store found rolls the claim back: the stop's
-    /// owner settles the turn.
+    /// latches. A stop intent Store found wins (ownership §6.3): the turn
+    /// is handed to its dispatcher with the stop's cause, as a submission
+    /// the gate refused is, which cancels it without waiting for a
+    /// harness-process slot.
     pub(super) async fn expire_owned(
         &self,
         slot: &Slot,
@@ -336,12 +339,16 @@ impl Engine {
         let (committed, retried) =
             commit_expiry(&self.store, &slot.head, (session, turn), &queueing, true).await;
         let error = match committed {
-            Ok(()) => {
+            Ok(None) => {
                 self.expired(slot, session, turn);
                 None
             }
-            Err(error) if error.stopped() => {
-                slot.cancel_failed(turn, QueuedOutcome::NotCommitted);
+            Ok(Some(stop)) => {
+                match stop_cause(stop) {
+                    Some(cause) => slot.gated(turn, cause),
+                    // Store names a stop, never the deadline.
+                    None => slot.cancel_failed(turn, QueuedOutcome::NotCommitted),
+                }
                 None
             }
             Err(error) => Some(error),
@@ -409,15 +416,20 @@ impl Engine {
                 .map_err(|_| format!("store_error: {}", crate::ApiError::STORE.kind))?,
         };
         let slot = self.slot_for(session);
-        commit_expiry(&self.store, &slot.head, (session, turn), &queueing, false)
+        match commit_expiry(&self.store, &slot.head, (session, turn), &queueing, false)
             .await
             .0
-            .map_err(|error| {
-                format!(
-                    "store_error: queued turn {session}/{} could not expire: {error}",
-                    turn.get()
-                )
-            })
+        {
+            Ok(None) => Ok(()),
+            Ok(Some(stop)) => Err(format!(
+                "store_error: queued turn {session}/{} could not expire: a stop holds it ({stop:?})",
+                turn.get()
+            )),
+            Err(error) => Err(format!(
+                "store_error: queued turn {session}/{} could not expire: {error}",
+                turn.get()
+            )),
+        }
     }
 
     /// A session's tree root and deadline, for the restart handoff; `None`
@@ -599,7 +611,7 @@ async fn commit_expiry(
     (session, turn): (&SessionId, TurnNumber),
     queueing: &Queueing,
     retry: bool,
-) -> (Result<(), SubmitFailed>, bool) {
+) -> (Result<Option<SubmissionGate>, SubmitFailed>, bool) {
     let head = match head.lock(store, session).await {
         Ok(head) => head,
         Err(error) => return (Err(SubmitFailed::Head(error)), false),
@@ -677,7 +689,6 @@ async fn commit_expiry(
     if let (Err(error), Some(record)) = (&committed, again)
         && !journal::may_have_committed(error)
         && !matches!(error, StoreError::Corrupt(_))
-        && !is_stopped(error)
     {
         // The first attempt rolled back; the retry holds the same head.
         #[cfg(feature = "test-failpoints")]
@@ -686,29 +697,17 @@ async fn commit_expiry(
         committed = store.commit_tree_expiry(record).await;
     }
     match committed {
-        Ok(()) => {
+        Ok(TreeExpiry::Committed) => {
             head.committed(1);
-            (Ok(()), retried)
+            (Ok(None), retried)
         }
+        Ok(TreeExpiry::Stopped(stop)) => (Ok(Some(stop)), retried),
         Err(error) => {
             if WriteOutcome::of(&error).head_unknown() {
                 head.lost();
             }
             (Err(SubmitFailed::Commit(error)), retried)
         }
-    }
-}
-
-/// Store found a durable stop intent holding the turn (ownership §6.3).
-fn is_stopped(error: &StoreError) -> bool {
-    matches!(error, StoreError::Refused(reason) if *reason == EXPIRY_STOPPED)
-}
-
-impl SubmitFailed {
-    /// A durable stop intent holds the turn: nothing was written and it is
-    /// not a Store failure (ownership §6.3).
-    fn stopped(&self) -> bool {
-        matches!(self, Self::Commit(error) if is_stopped(error))
     }
 }
 
