@@ -251,8 +251,9 @@ between stdin/stdout and the daemon socket.
 
 `steer` per route ([`steer`](#steer-input-into-the-running-turn)):
 
-- Claude: partial, accepted only while a tool runs; the text reaches the
-  agent when that tool finishes, inside the same turn.
+- Claude: partial, accepted only while a tool runs; once delivered, the text
+  reaches the agent when that tool finishes, inside the same turn (one
+  exception: see the Claude bullet under [`steer`](#steer-input-into-the-running-turn)).
 - Codex: partial, `queued_after_current_tool`: the input joins the running turn at its next step boundary, at the latest after the current tool or model call (often earlier: mid-command or mid-answer, see [`steer`](#steer-input-into-the-running-turn)).
 - OpenCode: unsupported in this release; `via steer` is refused with `unsupported_verb`.
 - Pi: partial, `queued_after_current_tool`: a running tool call finishes first; the input then reaches the model at its next call, in the same turn.
@@ -402,8 +403,10 @@ Per route:
   agent thinking or writing its answer, the turn cancelling or ending) the
   steer fails with `steer_failed`, `data.reason:"not_steerable"`
   (`delivery:"none"`): nothing was sent; send it again while a tool runs, or
-  resume with it. If the turn ends right after the tool without reading the
-  text, or is cancelled or hits its deadline first, the steer fails with
+  resume with it. If the turn ends, is cancelled or hits its deadline before
+  VIA wrote the text, nothing is sent and the steer fails `no_active_turn`.
+  If VIA wrote it but the turn ends right after the tool without reading it,
+  or is cancelled or hits its deadline first, the steer fails with
   `data.reason:"not_delivered"` (`delivery:"uncertain"`). Claude may then
   have started a turn of its own for the text: VIA stops it as soon as it
   sees the turn's end, but cannot prevent it starting, and the session's
@@ -695,7 +698,7 @@ Common errors (`data.kind`) and what to do:
 | `version_mismatch` | a daemon from a different `via` binary is running; `via daemon stop` it (it must be idle) and retry |
 | `daemon_stopping` | the daemon is shutting down; retry after it exits |
 | `store_error` | VIA could not persist state; see `via daemon status` (`health`, `store_failure`) and `<state>/via.log`. Do not blindly resend an unkeyed `spawn`; retry with the same `--idempotency-key` |
-| `daemon_unreachable` (exit 4) | on `steer`, the reply did not come within `--timeout-ms` (the steer still proceeds in the daemon): repeat the call with the same `--op-key` to read its outcome. Otherwise read `message`: it carries the daemon's startup error. Common causes: an invalid `daemon.json` (`daemon config invalid: …`, daemon exit 78); `runtime directory too long` (anchor socket paths must fit 108 bytes, so set a shorter `VIA_RUNTIME_DIR`); a daemon serving another state directory |
+| `daemon_unreachable` (exit 4) | on `steer` this can also mean the request was sent but its reply did not come within `--timeout-ms`; the steer then still proceeds in the daemon, and repeating the call with the same `--op-key` reads its outcome. Otherwise read `message`: it carries the daemon's startup error. Common causes: an invalid `daemon.json` (`daemon config invalid: …`, daemon exit 78); `runtime directory too long` (anchor socket paths must fit 108 bytes, so set a shorter `VIA_RUNTIME_DIR`); a daemon serving another state directory |
 
 ## Warnings
 
