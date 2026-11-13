@@ -1,7 +1,7 @@
 # Cross-session event feed: deferred to the MCP design checkpoint
 
 Status: proposed 2026-11-13 (bead via-3ew, design pass), revised after
-review r1. Awaiting the owner's decision in §8. It answers next-phase plan
+reviews r1 and r2. Awaiting the owner's decision in §8. It answers next-phase plan
 §7.2 item 6 ("Subscription: one global cursor feed, `events --all --after
 N`, streamed"), which was written before the ownership mailbox existed. No
 code, spec or roadmap follows unless the checkpoint in §6 or a trigger in §7
@@ -97,15 +97,19 @@ non-durable mechanism (§6, scenario B).
   use for orchestration rejects `root` as an unknown subcommand (checked
   2026-11-13). Today's observed orchestration is therefore entirely
   rootless: workers and reviewers spawned with `via spawn`, resumed for fix
-  rounds, and waited on with one `via wait` each. The largest observed
-  fan-out is nine concurrent explorers, then five concurrent verifiers
-  (next-phase report §8, D5): at most nine waiting sockets.
+  rounds, and waited on with one `via wait` each. The largest documented
+  batch is nine concurrent explorers, then five verifiers (next-phase report
+  §8, D5): nine waiting sockets for that batch. This is a batch size, not a
+  measured daemon-wide socket peak; nothing measures that today (§3.1).
 - `list --since T` is a paged discovery scan, not one call: it walks sessions
-  in creation order, at most 1,000 examined per page, applies `since` after
-  reading each row, and returns summaries only, without events or
-  revisions (C1 §3.10; `crates/via-store/src/runtime/sql.rs`, session list).
-  A pass costs one page per 1,000 sessions in the Store, followed by
-  per-session `events` or `result` reads for the changed ones.
+  in creation order and applies `since` after reading each row (C1 §3.10;
+  `crates/via-store/src/runtime/sql.rs`, session list). A page stops at
+  1,000 sessions **examined**, at its **match** limit (at most 200,
+  `crates/via-store/src/runtime.rs`, `list_page`) or at 1 MiB, whichever
+  comes first. It returns summaries only, without events or revisions. At
+  `--limit 200` a pass takes at least max(⌈sessions / 1,000⌉,
+  ⌈matches / 200⌉) pages, followed by per-session `events` or `result`
+  reads for the changed ones.
 
 ### 3.4 Long-poll behaviour
 
@@ -133,14 +137,17 @@ and waking to it.
 
 Events are keyed `(session_id, seq)`
 (`crates/via-store/src/runtime/schema_v10.sql`) with no order across
-sessions (C1 §6.2, D4). Any cross-session cursor needs a new sequence column
-and index, assigned in the writing transaction; event inserts go through one
-Store function and notices through the terminal transaction, so the change
-is localized, but its size is **not estimated**. The `mail` table is part of
-v11, which is merged but not deployed. A tree-wide notice sequence added now
-would join v11; added later, it is a v12 additive migration on the v10 → v11
-machinery (ownership §7.2). Retention (`via-jm4.18`) would add gaps to any
-cursor.
+sessions (C1 §6.2, D4). A **scalar, total-order** cursor (one integer, as in
+the plan's `--after N`) needs a new sequence column and index, assigned in
+the writing transaction; event inserts go through one Store function and
+notices through the terminal transaction, so the change is localized, but
+its size is **not estimated**. An opaque cursor built from existing
+per-session `seq` or per-mailbox positions might avoid the column; it was
+not evaluated. The `mail` table is part of v11, which is merged but not
+deployed. A tree-wide notice sequence added now would join v11; added
+later, it is a v12 migration on the v10 → v11 machinery (ownership §7.2)
+whose backfill grows with accumulated history: known work, not estimated.
+Retention (`via-jm4.18`) would add gaps to any cursor.
 
 A cross-session read can stream to a terminal without daemon notifications:
 `events --follow` and `mailbox --follow` already print successive pages by
@@ -157,8 +164,8 @@ evidence here is not proof of absence of need.
 
 | Need | Status | Served today by | Gap |
 |---|---|---|---|
-| Direct-child completions of one coordinator | **observed** (every orchestration run) | root mailbox, once deployed; until then `wait` per child | none within 32 sockets; observed peak nine |
-| Continued supervision of existing rootless sessions | **observed** (fix rounds resume the same session) | `wait` per turn; `events` per session | one socket per waited turn; observed peak nine of 32 |
+| Direct-child completions of one coordinator | **observed** (every orchestration run) | root mailbox, once deployed; until then `wait` per child | none within 32 sockets for the documented batch of nine |
+| Continued supervision of existing rootless sessions | **observed** (fix rounds resume the same session) | `wait` per turn; `events` per session | one socket per waited turn; documented batch nine of 32; notices never exist for these sessions |
 | `unknown` late revisions | tree children: mailbox re-notifies (ownership §5.4); rootless: `turn.revised` per session | as left | rootless sessions need one long-poll each |
 | Completions across a deep tree | **constructed**: buildable by CLI and tested, not used by any observed workload | one long-poll per parent mailbox; `wait --tree` for settlement | P parent mailboxes cost P sockets, or a round-robin of `--wait-ms 0` reads without commit wakes |
 | Agent parents in deep trees (MCP) | **constructed**, depends on item 7's waiting model | as above | §6 scenario A |
@@ -177,14 +184,15 @@ consumer and predates the mailbox.
 Build nothing now: no C1 method, no sequence column, no v11 change.
 
 - Every observed need is served by the mailbox for new work and by
-  per-session reads for existing rootless sessions, at an observed peak of
-  nine waiting sockets of 32.
+  per-session reads for existing rootless sessions; the documented batch
+  of nine waits fits 32 sockets (a batch size, not a measured peak).
 - Every unserved need is constructed, and the largest of them (agent
   parents, MCP push, MCP socket load) depend on decisions the MCP design is
   making now. Building a feed first would fix its shape before its main
   consumer exists.
-- The deferral's cost is bounded: a later tree-wide cursor is a v12 additive
-  migration rather than a v11 column (§3.6).
+- The deferral has a known but unestimated cost: a later tree-wide cursor
+  is a v12 migration whose backfill grows with history, rather than a v11
+  column (§3.6).
 
 The global, daemon-wide form (plan's option (b)) is not recommended in any
 case: under MCP a credential covers one session's subtree (ownership §10.2),
@@ -211,29 +219,55 @@ UI? What is the harness's tool-call timeout? If no harness shows progress
 to the model, MCP tools stay paged and bounded below the shortest timeout,
 and push is out of scope.
 
-**C. Socket budget under MCP.** Same tree on one Codex shared server: 1
-coordinator long-poll + 4 leads with one blocking tool call each + any
-workers' blocking calls + transient control requests. The MCP design states
-the peak count of concurrent blocking connections per agent, and whether a
-`via mcp` process shares one connection across its tool calls.
+**C. Socket budget under MCP.** The MCP design declares its supported
+population (concurrent agents per daemon with `via mcp`) and forecasts its
+aggregate connections at that population: per `via mcp` process, the
+connections it keeps open (idle ones included) and its blocking calls,
+plus coordinator long-polls. **Acceptance: the forecast is at most 24 of 32**
+(8 kept for control requests). Scenario A's tree, with all 16 agents
+blocking once plus the coordinator, forecasts 17: within budget. One Codex
+server's qualified 32 concurrent turns, each blocking once, forecasts 33:
+over the ceiling, so a design that supports that population must share or
+multiplex connections, or change the slot count, before acceptance. The
+§7 socket trigger can be relied on in operation only after S3's telemetry
+exists.
 
 **Lease** ("an MCP parent provisioning writer worktrees") belongs to the
 workspace-lease design, not this record.
 
-## 7. Revisit triggers, measurable
+## 7. Revisit triggers, measurable, and where each leads
 
 Incidents are recorded as a Bead that cites this record and attaches the
-evidence (command, counts, timings); the coordinator closes it with the
-outcome. "Budget" is the line past which the trigger fires.
+evidence (command, counts, timestamps); the coordinator closes it with the
+outcome. "Budget" is the line past which the trigger fires; "Feeds" is the
+decision the trigger reopens.
 
-| Trigger | Workload | Budget | Measured by |
-|---|---|---|---|
-| Socket pressure | any real run (CLI or MCP) | peak concurrent client connections above 24 of 32 (8 kept for control), or any refused connection | a client-socket count, which does not exist yet (§8 S3); until then, a `daemon startup timed out` while the daemon is up is a candidate incident |
-| Deep-tree completions | a real run with parents at depth ≥ 1 whose children's completions the coordinator must act on as they arrive | more than 4 parent mailboxes followed at once, or a completion acted on more than 10 s after its commit | the run's coordinator log: mailbox count, notice `ended_at` against the time it was read |
-| Scenario A answer | MCP design | the design leaves leads' turns ending before their workers without waking | the accepted MCP design |
-| Mid-turn lifecycle consumer | a named consumer (dashboard, inspector, coordinator) that acts on an event before its turn ends | discovery of a new event later than 5 s, or a `list --since` pass longer than 1 s or 5 pages | timing the consumer's discovery loop on the owner's Store |
-| Rootless supervision | continued supervision of rootless sessions | more than 16 concurrent `wait`s | the coordinator's run directory |
-| Progress push | a consumer asks for progress, and scenario B shows a harness surfaces it | — | a separate, non-durable design, not this feed |
+**Latency measurement.** *Commit time*: the `at` of the child's `turn.ended`
+or `turn.revised` event (`via events <child> --types
+turn.ended,turn.revised`); the notice row stores the same instant, which
+C1 does not return. It is an approximation: `at` is stamped when the record
+is built, before the Store commits it, by an unmeasured queue and write
+time. A notice's `ended_at` is not usable: it is the turn's end and a late
+revision keeps it. *Receive time*: the coordinator's wall clock when the
+mailbox reply arrives, logged by the coordinator. *Action time*: the
+coordinator's clock when it sends the request the notice prompted
+(`result`, `resume`, `spawn`). Same host, same clock. **Delivery latency**
+= receive − commit; **action latency** = action − receive. Only delivery
+latency is VIA's; action latency is the caller's pace and is recorded for
+context, never a trigger.
+
+| Trigger | Workload | Budget | Measured by | Feeds |
+|---|---|---|---|---|
+| Socket pressure | any real run (CLI or MCP) | peak concurrent client connections above 24 of 32, or any refused connection | S3's client-socket report; until it exists, a `daemon startup timed out` while the daemon is up is a candidate incident | MCP/runtime capacity: slot count, shared or multiplexed connections. Not a feed |
+| Deep-tree completions | a real run whose coordinator must act on completions of parents' children as they arrive | more than 4 parent mailboxes followed at once, or delivery latency above 10 s | the coordinator's log: mailbox count; commit and receive times as above | form 1 (§9) |
+| Scenario A answer | MCP design | leads' turns end before their workers and nothing wakes them | the accepted MCP design | form 1 (§9) |
+| Mid-turn lifecycle consumer | a named consumer (dashboard, inspector, coordinator) that acts on an event before its turn ends | discovery later than 5 s after the event's `at`, or a `list --since` pass above 1 s or 5 pages at `--limit 200` | timing the consumer's discovery loop on the owner's Store | form 2 (§9) |
+| Rootless supervision | continued supervision of sessions outside every tree | more than 16 concurrent `wait`s, or a missed `turn.revised` | the coordinator's run directory | open: rootless sessions never have notices, so form 1 cannot serve them. Options for that decision: per-session reads within the socket budget, a session-set event read (form 2 over a caller-named set), or adopting sessions into a tree, which would amend "owner fixed at spawn" (ownership decision) |
+| Progress push | a consumer asks for progress, and scenario B shows a harness surfaces it to the model | — | scenario B's live check | MCP design: a non-durable progress mechanism. Not this feed |
+
+**Closing item 6.** via-3ew closes only when every row of §4 has a
+disposition: served by an existing read, built, or deferred with an
+owner-accepted trigger routed to a named decision above.
 
 ## 8. Owner decisions
 
@@ -241,8 +275,8 @@ outcome. "Budget" is the line past which the trigger fires.
 now (§9, form 1); (b) build the global feed as planned; (c) defer with no
 checkpoint; (d) defer to the MCP design checkpoint (§6) with §7's triggers.
 **Recommendation: (d).** via-3ew stays open, blocked on the MCP design's
-acceptance, and then closes as either "not needed" or a build bead for
-form 1.
+acceptance, and closes under §7's rule: every need has a disposition, which
+may be form 1, form 2, MCP/runtime capacity work, or an accepted deferral.
 
 **S2. Put scenarios A–C in the MCP design's acceptance.** **Recommendation:
 yes.** They are the questions this decision depends on; each needs one
@@ -256,8 +290,8 @@ first socket pressure is expected. Without it, the socket trigger in §7
 cannot be measured.
 
 **S4. Do not add a tree-wide notice sequence to v11.** **Recommendation:
-no v11 change.** It serves only a constructed need; a later v12 additive
-migration is acceptable.
+no v11 change.** It serves only a constructed need; the later v12
+migration and backfill are accepted as known, unestimated work.
 
 **S5. Name.** "Subscription" already means a vendor account plan in VIA
 (`.repo-context/invariants.md` 1). It is not forbidden for another use, but
@@ -269,11 +303,14 @@ migration is acceptable.
 Only a sketch for the decision; a spec follows a "build" decision.
 
 **Form 1, subtree notices** (completion aggregation, scenario A). `mailbox
-<node> --subtree`: the notices of every parent in a node's subtree, in one
-order.
-- **Authority.** Reads need no handle today (C1 §2, P3). Under MCP, a
-  credential reads only nodes in its own subtree; a node outside is refused
-  by name, never filtered silently.
+<node> --subtree`: every notice whose child is a descendant of the node,
+in one order. That is the node's own mailbox plus the mailbox of every
+parent in its subtree (ownership §1: "subtree" excludes the node, so the
+node's own mailbox is named explicitly).
+- **Authority.** Reads need no handle today (C1 §2, P3), so any same-user
+  C1 client can read it, as it can read `mailbox`. A scoped MCP credential
+  for node N reads N's own mailbox and its subtree's; an ancestor or a
+  sibling is refused by name, never filtered silently.
 - **Cursor and Store.** A per-root `tree_seq` on `mail`, assigned in the
   terminal transaction that commits the notice, so no outbox and no
   second write; an index on `(root, tree_seq)`. Subtree membership is read
@@ -286,8 +323,10 @@ order.
   nothing and needs no replay pass. Long-poll and `--follow` reuse the
   commit signal (§3.4). Retention, when it exists, reports
   `history_pruned` with `earliest` as `events` does.
-- **Supervision.** One logical consumer per cursor; pages bounded at 1,000
-  notices and 1 MiB; a long-poll holds one socket like `mailbox`.
+- **Supervision.** One logical consumer per cursor; a page stops at 1,000
+  notices returned, at 1 MiB, or at a bound on rows **examined** (history
+  is unbounded), returning a short page with a continuation cursor as
+  `list` does; a long-poll holds one socket like `mailbox`.
 
 **Form 2, a per-root lifecycle feed** (`events --root`), only if a
 mid-turn consumer appears. It needs a sequence on every event insert, the
