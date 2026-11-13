@@ -1,267 +1,364 @@
-# Worktrees stay with the caller: VIA-owned worktrees deferred
+# Worktrees: caller recipe now, VIA provisioning decided at the MCP checkpoint
 
-Status: proposed 2026-11-13 (bead via-4yf, design pass). Recommends
-deferring plan §7.2 item 8 (the "workspace lease"), which departs from the
-approved next-phase plan, so it needs the owner (§8 Q1). No spec or roadmap
-is written, because nothing is recommended for building. §9 sketches the
-smallest buildable shape, so that a revisit, or an owner who chooses to
-build anyway, starts from the evidence collected here.
+Status: **proposed, pending the owner** (bead via-4yf, design pass; revision
+r1 after a critical review). It defers plan §7.2 item 8 (the "workspace
+lease") to an explicit checkpoint. That departs from the approved
+next-phase plan, so it needs the owner (§8 Q1). No spec or roadmap is
+written, because nothing is recommended for building yet. §9 scopes the
+smaller build that the checkpoint would decide on.
 
 ## 1. Question
 
 Plan item 8 proposes `--worktree base=<ref> branch=<name>` on spawn. VIA
 would create a git worktree, bind it as the session's `cwd` before launch
-and record that it owns the worktree, with provisioning failure, cancel
-before launch, cancel while running and retention each defined. The model is
-T3 Code's launch-time workspace strategy (`root` / `existing_worktree` / new
-`worktree{baseRef, branch}`). In T3 a worktree is bound behind an admission
-barrier and cleaned up only when provisioning is abandoned.
+and record that it owns the worktree. Provisioning failure, cancel before
+launch, cancel while running and retention would each be defined. The plan
+does **not** require automatic deletion.
 
 Today a coordinator creates each writer's worktree itself and passes it as
 `--cwd` (`skills/via-coordinator/SKILL.md` §1, §5). The question is what a
-caller gains when VIA owns the worktree instead, and what that costs.
+caller gains when VIA provisions the worktree, and what that costs.
 
 ## 2. Requirements
 
-- **Never destroy work without confirmation** (`AGENTS.md`, Safety).
-  Unmerged commits, uncommitted edits and untracked or ignored files the
-  caller still wants (reports, evidence) must survive every VIA path. VIA has
-  no channel through which to ask anyone for that confirmation.
+- **Never destroy work without confirmation** (`AGENTS.md`, Safety). Unmerged
+  commits, uncommitted edits, and untracked or ignored files the caller
+  still wants (reports, evidence) survive every VIA path. VIA has no channel
+  through which to ask for that confirmation. **Retention is therefore the
+  only safe default.** Any removal is an explicit caller act.
 - **No new policy in VIA** (invariant 14). VIA does not choose a
-  worktree's path, branch name, base, merge target, or when work counts as
-  merged.
-- **Bounds unchanged and never widened silently** (invariant 10, C1 §4.3).
-  A worktree places work but does not contain it. Containment stays with
-  each route's bound.
-- **Simple first, measure later.** Add a mechanism only for a problem that
-  has been observed. Otherwise use the simplest behaviour and add an
-  end-to-end check.
+  worktree's path, branch, base, merge target, or when work counts as
+  merged. Caller-chosen parameters are compatible with this.
+- **Bounds are never widened silently** (invariant 10, C1 §4.3). A worktree
+  places work but does not contain it. Every effect of provisioning needs
+  authority of its own, not only the child's eventual execution bound.
+- **Simple first, measure later.** Act on observed needs. A constructed
+  need waits for a named checkpoint or a measured trigger.
 
-## 3. What VIA owning the worktree buys
+## 3. Evidence
 
-Each candidate gain, checked against the code, the skill and this
-repository's own use. The repository is the evidence base: its coordinator
-has created 22 linked worktrees for VIA work, by hand.
+### 3.1 Facts and how each was checked
 
-| Candidate | Today, with the caller | What VIA ownership adds | Verdict |
-|---|---|---|---|
-| Atomic create-and-bind | `git worktree add -b B P BASE`, then `via spawn --cwd P`. `cwd` is already bound for the session's life: it is session-scope, checked to exist at receipt (`crates/via-core/src/engine/receipt.rs`, `session_cwd`) and refused on `resume` (C1 §4). A crash between the two steps leaves a worktree with no session. Rerunning the guarded recipe (§6) converges, and the spawn key makes the spawn safe to retry. | Nothing atomic. `git worktree add` changes the filesystem and the repository's `.git` outside any Store transaction, so VIA would still have two steps and a gap between them, now inside the daemon. Closing that gap needs a durable intent written before git runs, plus restart recovery: the full lease machinery. | No gain |
-| Cleanup when a session or root closes | In the skill, merge (§8) and close (§9) are separate steps, and merging into a shared branch or deleting work waits for the user. At close time the work may or may not be merged. | Removing a worktree keeps its branch, so committed work survives. What is at risk is the working directory. `git worktree remove` without `--force` refuses modified and untracked files. It **silently deletes ignored files**: verified with git 2.43, where an ignored `scratch/report.md` was removed with exit 0. The skill tells writers to save their report inside their worktree, and this repository ignores `scratchpad/`, so their reports would be lost. Build output (`target/`) is also ignored, and removing it is the one part worth doing (`.repo-context/learnings.md`: 45–75 GB per worktree). VIA cannot tell those two apart. A close whose `cleanup` is `uncertain` may also leave processes running in the directory. | Harmful as a default; no safe default exists |
-| Tree close removing children's worktrees | The same caller step, once per worktree. | The same hazards as above, multiplied across the tree. | Harmful |
-| Crash recovery of half-made worktrees | Git rolls back a failed `worktree add` itself. A killed one leaves an entry that `git worktree prune` removes and a directory the caller can see. None of this repository's 22 worktrees is locked or prunable. | Recovery only for crashes in a git child that VIA would itself be running. | Solves no observed problem |
-| Fewer coordinator steps | One guarded `git worktree add` per writer, plus cleanup after merge. | It saves one shell line per writer. Cleanup stays with the caller, because it depends on the merge. | Marginal |
-| Bound alignment (`--allow-dir`, ceiling) | The caller places worktrees under the ceiling's directory. VIA checks every write root with symlinks resolved and refuses, never clamps (C1 §4.3). | VIA would still need the caller to choose the ceiling directory. The real alignment gap is that a linked worktree's git metadata lives outside it: its `.git` is a file pointing to `<repo>/.git/worktrees/<name>`, and objects go in `<repo>/.git` (verified). A `workspace_write` writer whose only write root is the worktree therefore probably cannot commit. Closing that gap means adding the common git directory to the bound, which only the caller may do (invariant 10). Whether Codex's sandbox allows writes under `.git` even then is **unverified**. | No gain; a documentation and live-check item (§8 Q4) |
+Probes: git 2.43.0, in temporary repositories, 2026-11-13. "Unverified"
+means the claim was not checked.
 
-**The problems actually observed** are all on the caller's side, and none
-of them goes away if VIA creates the worktree:
+| # | Fact | Source |
+|---|---|---|
+| F1 | A session's `cwd` is session-scope, must exist at receipt, and is refused on `resume`. | `crates/via-core/src/engine/receipt.rs` `session_cwd`; C1 §4 |
+| F2 | Tree bounds compare resolved write roots, treat a path that does not resolve as outside, and refuse rather than clamp. They check the child's execution bound, not any provisioning effect. | C1 §4.3; `crates/via-core/src/engine/bounds.rs` |
+| F3 | A linked worktree's `.git` is a file pointing to `<repo>/.git/worktrees/<name>`. The branch ref and admin directory are written under the common `<repo>/.git`, outside the destination. | probe; this checkout's `.git` |
+| F4 | `git worktree add` runs the `post-checkout` hook. If the hook fails, `add` exits 1 but **keeps** the finished worktree and branch. | probe |
+| F5 | Killing `add` during checkout leaves an entry `locked initializing` plus the branch. `git worktree prune` does **not** remove the entry, and rerunning `add -b` fails with "branch already exists". | probe (a slow smudge filter, then SIGKILL) |
+| F6 | `add -b B P` with an existing non-empty `P` fails but **leaves branch `B` created**. An existing *empty* `P` is accepted. A missing ref leaves nothing. | probe |
+| F7 | Checkout runs the smudge and process filters (for example LFS). A filter child **outlives** a SIGKILL of git. `-c core.hooksPath=/dev/null` does not disable filters. Overriding a filter with an empty `smudge` and `required=false` checks out the raw blob. With `required` left `true`, it fails. | probe |
+| F8 | `git worktree remove` without `--force` deletes ignored files with exit 0. With `status.showUntrackedFiles=no` (repository config or `-c`), it also **deletes untracked files**. `-c status.showUntrackedFiles=all` on the command restores the refusal. | probe |
+| F9 | VIA runs no git today. Host supervises process groups whose owners are turns or shared servers (runtime §5; Store anchors). | code search; `crates/via-store/src/lib.rs` |
+| F10 | An auto-started daemon's environment is cleared to `VIA_STATE_DIR`, `VIA_RUNTIME_DIR` and the `BOOTSTRAP_ENV` names. The caller's `GIT_*` settings do not reach it. A daemon started by hand keeps its own environment. | `crates/via-cli/src/client.rs` `spawn_daemon`; `crates/via-adapters/src/config.rs` |
+| F11 | Only Codex offers limited bounds. Claude Code, OpenCode and Pi run writers only as `full --network` (C1 §4.2). A full-bound agent can run git itself. | C1 §4.2 |
+| F12 | **Unverified:** whether a Codex `workspace_write` agent can write the common `.git`, with or without it in `--allow-dir`. VIA passes extra writable roots (`crates/via-adapters/src/codex/plan.rs`). Qualification covers plain file writes only (`docs/specs/vendors/codex.md`). | open (Q4) |
 
-- Claude Code's `isolation: worktree` started a worktree from the wrong base
-  (`.repo-context/learnings.md`). The fix was an explicit
-  `git worktree add … <commit>` run by the caller.
-- Merged worktrees pile up with large build output. 19 of this repository's
-  22 linked worktrees are on branches already merged into the integration
-  branch, and none has been removed. Removing them requires knowing what
-  was merged, and that is caller policy.
-- A writer's turn ended while its work was still uncommitted in its
-  worktree (a Pi steer fix round, November 2026). This shows that VIA must never
-  remove a worktree on a turn or session event.
+Corrections to revision r0, which claimed:
+- that failed adds roll back completely, killed adds are prunable, and locks
+  matter only for removal (F4, F5);
+- that named refusals create nothing (F6);
+- that omitting `--force` always preserves untracked files (F8);
+- that the daemon has only `BOOTSTRAP_ENV` (F10).
 
-**The one future gain** is an *agent* parent, delegating through the VIA
-MCP server (plan item 7, not built), whose own bound may not let it create
-a worktree, because that writes to `<repo>/.git` outside its write roots.
-Then someone with more authority than the agent has to provision the
-worktree. That case does not exist yet, so it is the revisit condition
-(§7).
+### 3.2 Observed needs and constructed needs
 
-**Costs of VIA ownership**, beyond the destruction hazard above:
+**Observed.** Each item names its provenance:
+- **Wrong base.** Claude Code's `isolation: worktree` started from
+  `origin/HEAD`, not the working branch. Source: a note in
+  `.repo-context/learnings.md`, not reproduced here. Explicit-base
+  provisioning fixes it, whoever runs it.
+- **Merged worktrees pile up.** Snapshot at commit `0f8eac62`
+  (2026-11-13): 22 linked worktrees, 19 on branches already merged into the
+  integration branch, none removed, none locked or prunable. Which tool
+  created each one is **unverified**; the `.claude/worktrees/<name>` paths
+  follow the learnings recipe. Build output per worktree is 45–75 GB
+  according to the learnings note (not re-measured).
+- **Work left uncommitted** in a worktree when a writer's turn ended (Pi
+  steer fix round, November 2026). Source: the session's handoff notes.
+- **Recipe gaps:** the r0 recipe did not fail closed (review), and F5, F6
+  and F8 apply to any caller.
 
-- **The daemon would run git.** VIA runs no git today. Host supervises
-  only vendor processes, through anchors and absence proofs (runtime §5).
-  A git child is a new process class: either it is unsupervised, which
-  breaks "VIA proves cleanup", or it needs Host work.
-- **Repository code would run in the daemon, outside any bound.**
-  `git worktree add` runs the repository's `post-checkout` hook (verified),
-  and checkout runs smudge filters such as LFS, which may use the network.
-  Disabling them breaks repositories that depend on them.
-- **The daemon's environment is not the caller's.** The daemon has only
-  `BOOTSTRAP_ENV` (`crates/via-adapters/src/config.rs`). The caller's
-  `GIT_*` overrides and any per-shell git setup would not apply.
-- **The domain grows.** VIA wraps the agent. Repositories, branches and
-  merge state are a new domain of errors, Store facts and failpoints, and
-  they protect no agent behaviour.
-- **Ownership invites deletion.** A recorded "VIA owns this worktree" fact
-  only pays off through cleanup, and cleanup is the part that cannot be
-  made safe.
+**Constructed** (no incident yet):
+- **An MCP agent parent provisions its writers' worktrees.** This is
+  scheduled, not hypothetical: plan item 7 lets VIA-spawned agents delegate
+  through VIA, the skill gives every writer its own worktree, and the MCP
+  design (via-o7k) is running now.
+- **A caller without a shell or git,** for example a hosted façade. A thin
+  SDK spawns the `via` binary. That says nothing about whether its process
+  can run git or write the repository, so such callers have to be
+  classified by what they can provision (§7).
+- **A daemon crash during provisioning** (F5 reproduces it; not seen in
+  use).
+
+### 3.3 What VIA provisioning buys, separated
+
+| Part | For a shell caller with git (today's coordinator) | For an agent parent over MCP |
+|---|---|---|
+| Create from an explicit base | The fixed recipe (§6) does the same. Gain: about one guarded block per writer. | **Real** when the parent's bound cannot write the common `.git` (F3, F12). Otherwise the parent runs git itself (F11). |
+| Bind as `cwd` before launch | Already true: `cwd` is frozen at spawn (F1). | The same, plus the binding is recorded with the request. |
+| Recoverable provisioning (durable intent, then effects) | Git and the Store never share a transaction, so either way it is intent, then effect, then reconcile. VIA's version adds Store-backed recovery and named refusals for partial states (F4–F6). The caller's version is a guarded rerun. Gain: small, unless the caller cannot inspect git. | It matters, because the agent may not be able to inspect or repair git state. |
+| Association and provenance (who provisioned what, from which base) | The caller's task table records the same. | Useful for a tree's caller auditing what its agents provisioned. |
+| Retention, forever by default | Safe; it is the status quo. | Safe. |
+| Deletion | No safe automatic default: F8 deletes ignored and sometimes untracked files, the merge state is caller policy, and processes may outlive the turn (`cleanup: uncertain`). | Same, so it stays out of every option. |
+
+**Costs of VIA provisioning:**
+- a new supervised process class (F7 leaves a surviving filter child; F9);
+- repository code running without the caller's bound (F4 hooks, F7
+  filters), unless it is disabled, and disabling filters changes the
+  checkout (F7);
+- an explicit git environment instead of the caller's (F10);
+- partial states to define and recover (F4–F6);
+- a provisioning-authority rule that bounds do not provide today (F2, F3).
+
+Size estimate (unverified): three or four slices for §9.
 
 ## 4. Decision (proposed)
 
-1. **VIA does not create, own or delete worktrees for now.** C1, the Store
-   and the daemon do not change. `cwd` stays a caller-supplied, existing,
-   session-scope directory.
-2. **The coordinator skill gets the worktree recipe** (§6). The recipe
-   creates the worktree idempotently from a pinned base commit. It cleans up
-   only after merge, after the session's close shows `cleanup: quiescent`,
-   and after the user confirms, as the skill already requires. It removes
-   with `git worktree remove` and never `--force`, after copying any
-   evidence kept in ignored paths, and deletes branches with `git branch -d`
-   and never `-D`.
-3. **A live check, when the first Codex `workspace_write` writer runs:**
-   can it commit from a linked worktree, with and without the common git
-   directory in `--allow-dir`? Until it has been checked, the skill tells
-   such writers to leave committing to the coordinator.
+1. **Now: no VIA change.** C1, the Store and the daemon stay as they are.
+   `cwd` remains a caller-supplied, existing directory.
+2. **Now: fix the caller recipe** in the coordinator skill (§6). This
+   covers every observed need: it pins and reuses the base, fails closed,
+   checks the worktree's identity, handles leftover branches and
+   `initializing` locks, and takes an explicit inventory before any removal
+   the user confirms.
+3. **Checkpoint: decide VIA provisioning when the MCP design (via-o7k) is
+   accepted,** using the scenario and decision rule in §7. If the rule says
+   build, the build is §9 (creation, association and retention; never
+   deletion), with its own spec and roadmap.
+4. **Live check Q4 (F12) before the checkpoint**, because the decision
+   rule depends on it.
 
 ## 5. Alternatives considered
 
-**A. The full lease (plan item 8 as written).** VIA creates the worktree,
-records ownership, and removes it on provisioning failure and possibly on
-close. Rejected: §3 finds no observed problem it solves. Its distinctive
-part, removal, cannot be made safe without confirmation. It also needs a
-Store table, intent rows, restart recovery and supervision of git children.
-Rough size: five or six slices, each with failpoint tests.
+**A. The lease with VIA-driven removal** (at close, tree close or
+abandonment). Rejected in every case: removal cannot be made safe
+automatically (F8, plus caller-owned merge state). The plan does not require
+it.
 
-**B. A thin helper: VIA creates the worktree and never deletes it.** It
-saves one shell line per writer and records the resolved base commit in the
-receipt. Rejected for now. The receipt can still be refused after git has
-created the worktree (a bound race, the deadline, admission), which leaves a
-worktree that VIA made and the caller has to clean up anyway. It keeps every
-cost of running git in the daemon (hooks, filters, environment,
-supervision). §9 sketches it, in case the owner prefers it.
+**B. Creation, association and retention by VIA, never deletion** (§9).
+This is the candidate at the checkpoint. For a shell caller it buys almost
+nothing. For a limited-bound agent parent it may be the only way to give a
+writer its own worktree. It is not built now, because that parent does not
+exist yet and its bound model is being designed in via-o7k.
 
-**C. The caller recipe (chosen).** The coordinator keeps a guarded
-`git worktree add` and a cleanup checklist that cannot destroy work. This
-costs nothing in Core and addresses all three observed problems.
+**C. The caller recipe** (§6). Chosen now. It costs nothing in Core and
+covers the observed needs.
 
-## 6. The recipe for the skill (text to apply on acceptance)
+## 6. The caller recipe (text for the skill, on acceptance of Q2)
 
-Applied to `skills/via-coordinator/SKILL.md` §1 or §5 when the owner
-accepts Q2. `$REPO`, `$WORKTREES` and `$TARGET` (the branch the work merges
-into) are the coordinator's.
+`$REPO`, `$WORKTREES` (an absolute, canonical directory, inside a
+`--ceiling-allow-dir` when the ceiling is `workspace_write`), `$BASE` and
+`$TARGET` are the coordinator's. Each function returns non-zero at the
+first failed step, and nothing after it runs. Do not spawn the writer
+unless `make_worktree` returned 0. Tested against a rerun, a locked
+worktree, a leftover branch, a foreign directory and a wrong branch.
 
 ```bash
-# Pin the base once per run and record it in the task table.
-BASE_SHA=$(git -C "$REPO" rev-parse --verify "$BASE^{commit}")
-WORKTREE="$WORKTREES/$TASK"; BRANCH="wt/$RUN_ID-$TASK"
-# Idempotent: create once; on a rerun, check the existing one is this task's.
-if [ ! -e "$WORKTREE" ]; then
-  git -C "$REPO" worktree add -b "$BRANCH" "$WORKTREE" "$BASE_SHA"
-fi
-[ "$(git -C "$WORKTREE" symbolic-ref --short HEAD)" = "$BRANCH" ] || echo "STOP: $WORKTREE is not $BRANCH"
+stop() { echo "STOP: $*" >&2; return 1; }
+# Once per run: pin the base; record BASE_SHA in the task table and reuse it on reruns.
+pin_base() {
+  BASE_SHA=$(git -C "$REPO" rev-parse --verify "$BASE^{commit}") || { stop "no base $BASE"; return 1; }
+  COMMON=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir) || { stop "not git: $REPO"; return 1; }
+}
+# Per writer: sets WORKTREE and BRANCH; returns non-zero unless the worktree is ready.
+make_worktree() {
+  WORKTREE="$WORKTREES/$TASK"; BRANCH="wt/$RUN_ID-$TASK"
+  if [ ! -e "$WORKTREE" ]; then
+    if git -C "$REPO" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+      stop "branch $BRANCH exists without its worktree (an earlier add failed): ask before reusing it"; return 1
+    fi
+    git -C "$REPO" worktree add -b "$BRANCH" "$WORKTREE" "$BASE_SHA" \
+      || { stop "worktree add failed: inspect $WORKTREE and $BRANCH before retrying"; return 1; }
+  fi
+  # This repository's worktree, on this branch, from this base, and not half-made.
+  [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON" ] \
+    && [ "$(git -C "$WORKTREE" symbolic-ref -q --short HEAD)" = "$BRANCH" ] \
+    && git -C "$REPO" merge-base --is-ancestor "$BASE_SHA" "$BRANCH" \
+    && [ -z "$(git -C "$REPO" worktree list --porcelain \
+          | awk -v p="$WORKTREE" '$1=="worktree"{w=($2==p)} w&&$1=="locked"{print}')" ] \
+    || { stop "$WORKTREE is not this task's finished worktree"; return 1; }
+}
 ```
 
 - The worktree starts at a commit, so the child does not see uncommitted
-  edits in `$REPO`. Commit what the child needs first.
-- With a `workspace_write` ceiling, `$WORKTREES` must lie inside a
-  `--ceiling-allow-dir` directory (C1 §4.3).
-- Cleanup, only after asking the user. First check that the work is merged
-  (`git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET"`) and that
-  the session's close shows `cleanup: quiescent` with no `leftovers`. Then
-  copy out any report or evidence kept in an ignored path, because
-  `git worktree remove` deletes ignored files without asking. Run
-  `git -C "$REPO" worktree remove "$WORKTREE"` (never `--force`; a refusal
-  means unsaved changes) and `git -C "$REPO" branch -d "$BRANCH"` (never
-  `-D`; a refusal means unmerged commits).
+  edits in `$REPO`.
+- The `post-checkout` hook and filters run as the coordinator (F4, F7). A
+  hook failure leaves a finished worktree, which the checks above accept
+  only if it is intact.
+- **Removal**, only after the user confirms and after these checks:
+  - the work is merged:
+    `git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET"`;
+  - the session's close shows `cleanup: quiescent` with no `leftovers`;
+  - an inventory has been shown to the user. Run
+    `git -C "$WORKTREE" -c status.showUntrackedFiles=all status --porcelain --ignored=matching`.
+    In its output, `??` is untracked and `!!` is ignored; copy out any
+    report or evidence first.
 
-## 7. Revisit when
+  Then run
+  `git -C "$REPO" -c status.showUntrackedFiles=all worktree remove "$WORKTREE"`
+  (never `--force`), then `git -C "$REPO" branch -d "$BRANCH"` (never `-D`).
+- **For a Codex `workspace_write` writer, the coordinator commits** until
+  Q4 shows the writer can (F12).
 
-- **An agent parent must provision a writer's workspace.** The MCP server
-  (plan item 7) lets VIA-spawned agents delegate, and their bound stops them
-  creating a worktree themselves. Then design creation (§9) as a checked
-  operation within the parent's bound, never one that widens it.
-- **The caller recipe fails in practice.** Examples: orphaned or
-  half-created worktrees after crashes, or a wrong base despite the pinned
-  commit, seen in dogfooding more than once.
-- **A caller without git or a shell** (a hosted façade, not a thin SDK,
-  which spawns the binary and can run git) needs isolated writers.
-- **Removal is ever proposed.** It needs a confirmation channel or an
-  explicit caller verb (`via worktree remove`, refusing dirty or unmerged
-  work and naming ignored paths it would delete). Never an automatic side
-  effect of a turn, session or tree event.
+## 7. Checkpoint and revisit conditions
+
+**Checkpoint: acceptance of the MCP design (via-o7k).** Representative
+scenario, which that design's acceptance answers:
+
+> A root with a `workspace_write` ceiling whose `--ceiling-allow-dir` is
+> `$WORKTREES`, `max_depth 2`. A Codex coordinator agent at depth 1,
+> `workspace_write`, cwd `$REPO`. Over MCP it delegates two Codex writers,
+> each needing its own worktree under `$WORKTREES` from one base commit.
+
+**Decision rule:**
+- **Build §9** only if all of these hold:
+  - the accepted MCP design admits that parent;
+  - Q4 shows that it cannot create the worktrees inside its own bound,
+    even with the common `.git` in its write roots;
+  - the design offers no pre-provisioning instead (the root's caller
+    creating the destinations before delegation and naming them in the
+    brief).
+- **Stay deferred** if the parent is full-bound (F11), if pre-provisioning
+  is accepted, or if Q4 passes.
+
+The subscription design records its own MCP checkpoint (via-3ew).
+
+**Recipe incidents (observed trigger):**
+- **Workload:** writer worktrees created with the §6 recipe, in VIA's own
+  coordinator runs.
+- **What counts:** wrong base; a half-made or `initializing`-locked
+  worktree; a leftover branch that blocked a rerun; evidence lost at
+  removal; a recipe step that let the run continue after a failure.
+- **Where recorded:** a Beads issue labelled `worktree-incident`, with the
+  run and the step.
+- **Budget:** two incidents of a kind VIA provisioning would prevent,
+  within 30 days or 40 writer worktrees, whichever ends first, reopens Q3
+  outside the checkpoint.
+
+**A caller that cannot provision** (any caller other than a shell with git
+and write access to the repository, for example a hosted façade): the
+first such caller filed as a Beads feature, with its provisioning
+capability stated, reopens Q3.
 
 ## 8. Open questions for the owner
 
-**Q1. Defer plan item 8?** This departs from the approved plan.
-**Recommendation: defer.** §3 finds no observed problem that VIA ownership
-solves, and the costs are real: git and repository hooks running in the
-daemon, and removal that cannot be made safe.
+**Q1. Defer item 8 to the MCP checkpoint (§7)?** This departs from the
+approved plan. **Recommendation: yes.** The observed needs are met by the
+caller recipe. The one strong need, an agent parent, depends on bound and
+authority choices that via-o7k is making now.
 
-**Q2. Apply the §6 recipe to the coordinator skill?** It is a small
-documentation slice that addresses the three observed problems.
-**Recommendation: yes,** as its own bead, reviewed like the other skill
-changes.
+**Q2. Apply the §6 recipe to the coordinator skill now?**
+**Recommendation: yes,** as its own bead, reviewed like other skill
+changes. It closes the gaps in the r0 recipe that the review found.
 
-**Q3. If you want something built anyway: the thin helper (§9), not the
-lease.** **Recommendation: the thin helper,** create-only, with no
-ownership row and no deletion path.
+**Q3. If you prefer to build now: §9 (creation, association and retention;
+never deletion), not the lease.** **Recommendation: wait for the
+checkpoint.** If built, it needs its own spec and roadmap first.
 
-**Q4. Live check: committing from a linked worktree under Codex
-`workspace_write`.** **Recommendation:** run it, using the live-check model,
-when the first Codex `workspace_write` writer is used, not before (simple
-first). Meanwhile the skill says the coordinator commits for such writers.
+**Q4. Run the live check now: can a Codex `workspace_write` agent commit
+from a linked worktree, and run `git worktree add`, with and without the
+common `.git` in `--allow-dir`?** **Recommendation: yes, before the
+checkpoint,** with the live-check model. It decides both the skill's commit
+rule and §7's decision rule.
 
-**Q5. Naming.** "Lease" implies that VIA reclaims the worktree when the
-lease expires, and every option here rules that out. **Recommendation:**
-if anything is built, call it a **provisioned worktree**. Add it to
-`.repo-context/CONTEXT.md` then, with _Avoid_: lease, workspace (which
-collides with the `workspace_write` bound mode).
+**Q5. Naming.** "Lease" implies that VIA reclaims the worktree, and every
+option here rules that out. **Recommendation:** call it a **provisioned
+worktree** if it is built, and add it to `.repo-context/CONTEXT.md` then,
+with _Avoid_: lease, workspace (which collides with `workspace_write`).
 
-## 9. Sketch: the thin helper, if revisited
+**Q6. Provisioning authority, if built:** a grant fixed at root open versus
+the parent's bound covering the common `.git`. **Recommendation: the
+root-level grant** (§9). A human sets it once per tree, as with the
+ceiling, and it does not ask agents to hold write access to `.git`.
 
-This is not a spec. It records the decisions a spec would need, from the
-evidence above.
+## 9. The smaller build, scoped for the checkpoint (not a spec)
 
-**C1 surface.**
+Creation, association and retention only. VIA never removes a worktree, a
+branch or a file.
 
-| Item | Form |
-|---|---|
-| `spawn` param | `worktree?: {base, branch, path}`. With it, `cwd` names any directory in the repository (required). `path` is absolute, must not exist, and its parent must exist. VIA chooses no default for any of these. |
-| CLI | `via spawn --cwd REPO --worktree base=REF,branch=NAME,path=P …` |
-| Receipt | `worktree: {path, branch, base_commit, created}`, where `created: false` is a keyed replay that adopted the worktree. The effective `cwd` is `path`. |
-| Errors | `worktree_refused`, with `data.reason` ∈ `not_a_repository`, `base_not_found`, `branch_exists`, `branch_in_use`, `path_exists`, `git_unavailable`, `git_failed` (bounded stderr excerpt). Any refusal after creation adds `data.worktree_left: path`. |
-| `root/open`, `resume`, `close`, tree verbs | unchanged |
+**Shape.**
+- `spawn` gains `worktree?: {base, branch, path}`, and `cwd` names the
+  repository.
+- At receipt the session's effective `cwd` is `path`.
+- Provisioning runs after the receipt, before the first launch, as part of
+  turn 1's dispatch. The receipt is therefore the durable intent.
+- Later turns find the worktree in place.
 
-**Git operations.** `rev-parse --verify BASE^{commit}`, then
-`worktree add -b BRANCH PATH BASE_COMMIT`, run with hooks disabled
-(`-c core.hooksPath=/dev/null`), a timeout and a process-group kill.
-Repositories that need hooks or LFS filters use the caller recipe.
+**Authority.** Provisioning writes three places:
+- the destination;
+- the common `.git` (the branch ref and the `worktrees/<id>` admin
+  directory, F3);
+- whatever hooks and filters touch.
 
-**Failure modes:**
-- A dirty base is not an error: the base is a commit, and edits not yet
-  committed are not carried over.
-- An existing branch, a branch in use by another worktree, an existing
-  path, a missing ref and a cwd outside git are each refused by name, with
-  nothing created (git's own messages, verified).
-- A locked worktree affects only removal, which this helper never does.
+Bounds authorize none of these today (F2). Rules:
+- **Inside a tree:** the root carries an explicit grant, fixed at
+  `root/open`, that names the repositories (by common git directory) and the
+  destination directories where VIA may provision for that tree. A
+  provisioning request outside the grant is refused by name. No grant means
+  no provisioning in that tree.
+- The child's execution bound is still checked as today. Because the
+  destination does not exist yet, the check uses `path`'s resolved parent
+  plus the leaf name, inside the receipt transaction.
+- **Outside a tree:** the caller is the CLI user, who could run git
+  themselves, so only the path rules apply.
+- **Hooks are disabled.** Every configured smudge or process filter is
+  overridden to none with `required=false` (F7). The receipt warns
+  `worktree_filters_skipped`, naming them. A caller that needs hooks or
+  filters uses the caller recipe.
+- Git runs with an explicit environment (`HOME`, `PATH`, `LANG`). No
+  `GIT_*` variable is inherited (F10). The spec fixes the exact list.
 
-**Store.** No DDL: the worktree facts are session-scope and travel in the
-receipt and the frozen session parameters, as `cwd` does. If a table were
-ever needed, it would be v12, not v11. That v11 is unshipped is an
-inference; the owner's daily Store has probably already migrated to v11 on
-the merged build.
+**Recovery.**
+- **Prechecks before any effect:**
+  - the base resolves to a commit, frozen in the receipt;
+  - the path is absent (refused even if it exists empty, F6, so VIA never
+    adopts someone else's directory);
+  - the branch is absent.
+- The receipt commits the session, turn 1, the key identity and
+  `{path, branch, base_commit, repo_common_dir}` in one transaction. This is
+  the durable association that ties any later git state to this request
+  (F1; the key and identity rules of C1 §3.2).
+- **Dispatch** runs `git worktree add -b BRANCH PATH BASE_COMMIT`, then
+  verifies the result:
+  - the worktree is registered at the path;
+  - HEAD is on the branch, at the base commit;
+  - the worktree is not locked.
 
-**Bounds.** The new path does not exist yet, and C1 §4.3 treats a path
-that does not resolve as outside. So before git runs, VIA resolves `path`'s
-parent with symlinks and checks it against every governing write root. The
-normal check runs again in the receipt transaction. If that check refuses
-(a race), the worktree is left and named in the error.
+  Only then does the agent launch.
+- **Failures** fail turn 1 with a new failure class `provision_failed`,
+  with `data`:
+  - `reason`: `branch_exists`, `path_exists`, `base_not_found`, `git_failed`
+    or `partial`;
+  - `left`: `{branch?, worktree?, locked?}`, naming the residue (F4–F6),
+    which VIA never removes.
+- **Restart** with turn 1 in provisioning: inspect the git state against the
+  receipt's facts.
+  - Complete (F4: a hook can fail after checkout completes; hooks are off,
+    so this means checkout finished): launch as a queued turn would. No
+    prompt was ever sent, so the never-resend rule (C1 §7.5) is not
+    involved.
+  - `initializing`-locked or otherwise partial (F5): fail the turn
+    `provision_failed` with `reason: partial`.
+- A keyed retry replays the stored receipt. A different key never adopts
+  an existing path or branch.
 
-**Lifecycle:**
-- A provisioning failure leaves git's own rollback.
-- A receipt refused after creation leaves the worktree and names it.
-- Cancel before launch, cancel while running, session close, tree close
-  and daemon stop do nothing to the worktree.
-- Retention is forever: it is the caller's worktree.
-- VIA deletes nothing.
+**Supervision.**
+- Git runs under Host as a new anchor owner kind (provisioning, owned by
+  turn 1). It gets the same process-group absence proof and leftover scan
+  as vendor processes, so a surviving filter child (F7) is reported.
+- A fixed provisioning deadline counts toward the turn's wall deadline.
+- `cancel` before or during provisioning stops the group and fails nothing
+  else. The worktree, whole or partial, is left and named.
+- Daemon death follows runtime §5 (the anchor kills the group). Restart
+  reconciles as above.
+- The turn's cleanup facts cover the provisioning group.
+- Whether the anchors table needs a new owner kind, and so schema v12
+  rather than v11, is a spec question. Assuming the owner's daily Store
+  already migrated to v11 is an inference, not verified.
 
-**Crash recovery.** If the daemon crashes after git creates the worktree
-and before the receipt commits, a keyed retry adopts the worktree. It
-checks three things: the worktree is registered at `path`, its HEAD is on
-`branch`, and the branch tip equals `base_commit`. Nothing can have run in
-it without a receipt. An unkeyed retry gets `path_exists`, and the caller
-owns the orphan, a recorded limitation.
-
-**Phases.** All four slices use the fake harness and temporary repositories:
-- **W1:** the create path and named refusals.
-- **W2:** the bound pre-check and tree tests.
-- **W3:** failpoints after git creation and before the receipt, a restart,
-  and keyed adoption.
-- **W4:** the CLI, the skill text and one live check.
+**Not in scope:** removal, handoff of a session into another worktree, and
+setup scripts.
