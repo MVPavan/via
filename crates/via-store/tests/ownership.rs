@@ -980,6 +980,89 @@ fn o1_a_second_open_operation_on_one_tree_is_refused() {
     assert!(error.to_string().contains("UNIQUE"), "{error}");
 }
 
+async fn tree_resume(
+    client: &StoreClient,
+    id: &str,
+    number: u32,
+    ancestors: &[(&str, u32)],
+) -> TreeReceipt<()> {
+    client
+        .commit_tree_resume(
+            resume(id, number, u64::from(number)),
+            TreeGuard {
+                ancestors: ancestors
+                    .iter()
+                    .map(|(id, number)| (sid(id), turn(*number)))
+                    .collect(),
+            },
+        )
+        .await
+        .unwrap()
+}
+
+fn tree_operation(receipt: &TreeReceipt<()>) -> bool {
+    matches!(receipt, TreeReceipt::Refused(TreeRefusal::TreeOperation))
+}
+
+/// Ownership §3.4, §3.8: once an operation's intent has captured its
+/// targets, a resume it covers is refused in the receipt transaction, with
+/// nothing written. A root operation covers every session; a cancel on
+/// session N covers N's subtree but not N itself, nor sessions outside it.
+#[test]
+fn o1_an_open_operation_refuses_the_resumes_it_covers() {
+    let fixture = Fixture::new();
+    tree(&fixture);
+    let client = fixture.client();
+    fixture.run(async {
+        let cancel = client
+            .commit_tree_op(op(root(), TreeOpKind::Cancel, None))
+            .await
+            .unwrap();
+        let TreeTargets::Turns(targets) = &cancel.targets else {
+            panic!("{:?}", cancel.targets);
+        };
+        assert!(targets.contains(&(sid(B), turn(1))));
+        // Recovery pages the open operations by root, one per tree.
+        let page = client.open_tree_ops_page(None, 10).await.unwrap();
+        assert_eq!(page.len(), 1);
+        assert!(
+            client
+                .open_tree_ops_page(Some(page[0].root.clone()), 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(tree_operation(&tree_resume(&client, B, 2, &[(A, 1)]).await));
+        assert!(tree_operation(&tree_resume(&client, A, 2, &[]).await));
+        client
+            .commit_tree_op_done(cancel.id, json!({"state":"done"}), AT_MS + 1)
+            .await
+            .unwrap();
+        let cancel = client
+            .commit_tree_op(op(session(A), TreeOpKind::Cancel, None))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tree_resume(&client, A, 2, &[]).await,
+            TreeReceipt::Committed(())
+        ));
+        assert!(tree_operation(&tree_resume(&client, B, 2, &[(A, 2)]).await));
+        assert!(matches!(
+            tree_resume(&client, C, 2, &[]).await,
+            TreeReceipt::Committed(())
+        ));
+        client
+            .commit_tree_op_done(cancel.id, json!({"state":"done"}), AT_MS + 2)
+            .await
+            .unwrap();
+        // The refusals wrote nothing: B's next turn is still 2.
+        assert!(matches!(
+            tree_resume(&client, B, 2, &[(A, 2)]).await,
+            TreeReceipt::Committed(())
+        ));
+    });
+}
+
 /// Ownership §3.8, §3.10: a close intent captures the subtree's open
 /// sessions deepest first and marks the node and each of them `closing`; a
 /// joining close escalates only towards `force` and an earlier deadline.

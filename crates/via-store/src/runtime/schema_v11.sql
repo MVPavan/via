@@ -24,6 +24,7 @@ CREATE TABLE roots (
  CREATE INDEX sessions_tree ON sessions(tree_root, state) WHERE tree_root IS NOT NULL;
  CREATE INDEX sessions_children ON sessions(tree_root, parent_session, state)
     WHERE tree_root IS NOT NULL;
+ CREATE INDEX turns_live ON turns(session_id, number) WHERE state IN ('queued','running');
  CREATE TABLE mail (
     owner TEXT NOT NULL,
     seq INTEGER NOT NULL CHECK(seq >= 1),

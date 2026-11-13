@@ -111,6 +111,22 @@ fn check_ancestors(
     Ok(None)
 }
 
+/// The tree's open operation, through `tree_ops_open`: its node session
+/// (none: the root) and whether it is a close.
+pub(super) const OPEN_OPERATION: &str =
+    "SELECT node_session,kind='close' FROM tree_ops WHERE root=?1 AND done_ms IS NULL";
+
+fn open_operation(
+    conn: &Connection,
+    root: &str,
+) -> Result<Option<(Option<String>, bool)>, StoreError> {
+    conn.prepare_cached(OPEN_OPERATION)
+        .map_err(sql_error)?
+        .query_row([root], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()
+        .map_err(sql_error)
+}
+
 /// An open operation of `root` covers `parent` for spawning (§3.8): one on
 /// the root covers every parent; one on session N covers N and N's
 /// subtree.
@@ -120,22 +136,46 @@ fn operation_covers(
     parent: &Node,
     ancestors: &[String],
 ) -> Result<bool, StoreError> {
-    let open: Option<Option<String>> = conn
-        .query_row(
-            "SELECT node_session FROM tree_ops WHERE root=?1 AND done_ms IS NULL",
-            [root],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(sql_error)?;
-    Ok(match (open, parent) {
-        (None, _) | (Some(Some(_)), Node::Root(_)) => false,
-        (Some(None), _) => true,
-        (Some(Some(node)), Node::Session(parent)) => {
+    Ok(match (open_operation(conn, root)?, parent) {
+        (None, _) | (Some((Some(_), _)), Node::Root(_)) => false,
+        (Some((None, _)), _) => true,
+        (Some((Some(node), _)), Node::Session(parent)) => {
             node == parent.as_str() || ancestors.contains(&node)
         }
     })
 }
+
+/// An open operation of `root` covers a resume of `session`, whose
+/// ancestor sessions are `ancestors` (§3.8): one on the root, or on an
+/// ancestor, covers it; on the session itself only a close does, since a
+/// cancel's node is not its own target.
+fn operation_covers_resume(
+    conn: &Connection,
+    root: &str,
+    session: &SessionId,
+    ancestors: &[String],
+) -> Result<bool, StoreError> {
+    Ok(match open_operation(conn, root)? {
+        None => false,
+        Some((None, _)) => true,
+        Some((Some(node), close)) => {
+            ancestors.contains(&node) || (close && node == session.as_str())
+        }
+    })
+}
+
+/// Live children of a parent (§6.2): `sessions_children` seeks the open
+/// states only, so closed history is never read.
+pub(super) const CHILDREN_OPEN: &str = "SELECT count(*) FROM sessions
+     WHERE tree_root=?1 AND parent_session IS ?2 AND state IN ('active','idle')";
+
+/// Live sessions of a tree (§6.2), through `sessions_tree`.
+pub(super) const TREE_OPEN: &str =
+    "SELECT count(*) FROM sessions WHERE tree_root=?1 AND state IN ('active','idle')";
+
+/// Whether a tree has a live session, through `sessions_tree`.
+pub(super) const TREE_HAS_OPEN: &str = "SELECT EXISTS(SELECT 1 FROM sessions
+     WHERE tree_root=?1 AND state IN ('active','idle'))";
 
 /// The tree checks of a child's spawn receipt, inside its transaction, in
 /// §3.3's order, then §8.1's ancestor versions: the edge to insert, or the
@@ -202,21 +242,17 @@ pub(super) fn check_child_spawn(
         return Ok(Err(TreeRefusal::MaxDepth));
     }
     let children: u32 = tx
-        .query_row(
-            "SELECT count(*) FROM sessions WHERE tree_root=?1 AND parent_session IS ?2 AND state!='closed'",
-            params![root, parent_session],
-            |row| row.get(0),
-        )
+        .prepare_cached(CHILDREN_OPEN)
+        .map_err(sql_error)?
+        .query_row(params![root, parent_session], |row| row.get(0))
         .map_err(sql_error)?;
     if children >= max_children {
         return Ok(Err(TreeRefusal::MaxChildren));
     }
     let open: u32 = tx
-        .query_row(
-            "SELECT count(*) FROM sessions WHERE tree_root=?1 AND state!='closed'",
-            [root.as_str()],
-            |row| row.get(0),
-        )
+        .prepare_cached(TREE_OPEN)
+        .map_err(sql_error)?
+        .query_row([root.as_str()], |row| row.get(0))
         .map_err(sql_error)?;
     if open >= TREE_SESSIONS {
         return Ok(Err(TreeRefusal::TreeSessions));
@@ -233,8 +269,9 @@ pub(super) fn check_child_spawn(
 
 /// The tree rule of a resume receipt (§7.1, §8.1), inside its transaction:
 /// a tree session's batch carries its guard and one outside a tree none;
-/// with it, a receipt at or after the tree's deadline, or after an ancestor
-/// accepted a newer turn, is refused. `at` is the receipt's time, Unix ms.
+/// with it, a receipt covered by an open tree operation (§3.4, §3.8), at
+/// or after the tree's deadline, or after an ancestor accepted a newer
+/// turn, is refused. `at` is the receipt's time, Unix ms.
 pub(super) fn check_tree_resume(
     tx: &rusqlite::Transaction<'_>,
     session: &SessionId,
@@ -262,6 +299,10 @@ pub(super) fn check_tree_resume(
             ));
         }
     };
+    let ancestors = session_ancestors(tx, session.as_str())?;
+    if operation_covers_resume(tx, &root, session, &ancestors)? {
+        return Ok(Some(TreeRefusal::TreeOperation));
+    }
     let deadline: Option<i64> = tx
         .query_row(
             "SELECT deadline_ms FROM roots WHERE id=?1",
@@ -272,7 +313,6 @@ pub(super) fn check_tree_resume(
     if deadline.is_some_and(|deadline| at >= deadline) {
         return Ok(Some(TreeRefusal::DeadlinePassed));
     }
-    let ancestors = session_ancestors(tx, session.as_str())?;
     check_ancestors(tx, &ancestors, &guard.ancestors)
 }
 
@@ -717,12 +757,13 @@ pub(super) fn commit_mail_ack(
 }
 
 /// The open sessions of `root`'s tree strictly below `node` (the whole
-/// tree for no node), deepest first: at most [`TREE_SESSIONS`] (§6.2).
-/// Ancestors may be closed (§8.6), so the walk reads every session.
-const SUBTREE_OPEN: &str = "SELECT x.id FROM sessions x
+/// tree for no node), deepest first: at most [`TREE_SESSIONS`] (§6.2),
+/// sought through `sessions_tree` over the open states only. Ancestors may
+/// be closed (§8.6), so each candidate's parents are read by key.
+pub(super) const SUBTREE_OPEN: &str = "SELECT x.id FROM sessions x
      LEFT JOIN sessions p1 ON p1.id=x.parent_session
      LEFT JOIN sessions p2 ON p2.id=p1.parent_session
-     WHERE x.tree_root=?1 AND x.state!='closed'
+     WHERE x.tree_root=?1 AND x.state IN ('active','idle')
        AND (?2 IS NULL OR x.parent_session=?2 OR p1.parent_session=?2 OR p2.parent_session=?2)
      ORDER BY x.depth DESC, x.id";
 
@@ -795,11 +836,7 @@ pub(super) fn commit_tree_op(
     let targets = if closing {
         sessions.clone()
     } else {
-        let mut turns = tx
-            .prepare_cached(
-                "SELECT number FROM turns WHERE session_id=?1 AND state IN ('queued','running') ORDER BY number",
-            )
-            .map_err(sql_error)?;
+        let mut turns = tx.prepare_cached(LIVE_TURNS).map_err(sql_error)?;
         let mut sorted = sessions.clone();
         sorted.sort();
         let mut addresses = Vec::new();
@@ -855,6 +892,11 @@ pub(super) fn commit_tree_op(
     commit(tx)?;
     Ok(row)
 }
+
+/// A session's queued and running turns in order, through the partial
+/// index `turns_live`: terminal history is never read.
+pub(super) const LIVE_TURNS: &str = "SELECT number FROM turns
+     WHERE session_id=?1 AND state IN ('queued','running') ORDER BY number";
 
 fn kind_columns(kind: TreeOpKind) -> (&'static str, Option<&'static str>) {
     match kind {
@@ -954,11 +996,9 @@ pub(super) fn commit_root_closed(
         ));
     }
     let open: bool = tx
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sessions WHERE tree_root=?1 AND state!='closed')",
-            [root.as_str()],
-            |row| row.get(0),
-        )
+        .prepare_cached(TREE_HAS_OPEN)
+        .map_err(sql_error)?
+        .query_row([root.as_str()], |row| row.get(0))
         .map_err(sql_error)?;
     if open {
         return Err(StoreError::Refused("the tree has open sessions"));
@@ -1073,19 +1113,20 @@ pub(super) fn read_tree_op(
     }
 }
 
+/// Open operations in root order after root ?1, through `tree_ops_open`
+/// (one per tree): completed operations are never read.
+pub(super) const OPEN_OPS_PAGE: &str = "SELECT id,root,node_session,kind,op_key,identity_len,
+     identity_sha256,mode,deadline_ms,targets,created_ms,done_ms,result FROM tree_ops
+     WHERE done_ms IS NULL AND root>?1 ORDER BY root LIMIT ?2";
+
 pub(super) fn read_open_tree_ops(
     conn: &Connection,
-    after: Option<TreeOpId>,
+    after: Option<&RootId>,
     limit: u32,
 ) -> Result<Vec<TreeOpRow>, StoreError> {
-    let mut statement = conn
-        .prepare_cached(&format!(
-            "SELECT {TREE_OP_COLUMNS} FROM tree_ops WHERE done_ms IS NULL AND id>?1
-             ORDER BY id LIMIT ?2"
-        ))
-        .map_err(sql_error)?;
+    let mut statement = conn.prepare_cached(OPEN_OPS_PAGE).map_err(sql_error)?;
     let mut rows = statement
-        .query(params![after.map_or(0, |after| after.0), limit])
+        .query(params![after.map_or("", RootId::as_str), limit])
         .map_err(sql_error)?;
     let mut ops = Vec::new();
     while let Some(row) = rows.next().map_err(sql_error)? {
@@ -1098,10 +1139,13 @@ pub(super) fn read_open_tree_ops(
 /// a turn anchor names its session; a server anchor yields one row per link
 /// of a turn to it, naming that turn's session, or one row naming none.
 /// The predicate is the close and status cleanup predicate's
-/// (`session_cleanup_uncertain`), read daemon-wide.
-const EVIDENCE_ROWS: &str = "SELECT coalesce(a.owner_session,l.session_id) FROM anchors a
+/// (`session_cleanup_uncertain`), read daemon-wide. Ordered by the anchor
+/// only, which `anchors_unproven` already yields, so rows stream and the
+/// limit bounds the rows examined, even inside one server anchor's links.
+pub(super) const EVIDENCE_ROWS: &str =
+    "SELECT coalesce(a.owner_session,l.session_id) FROM anchors a
      LEFT JOIN server_turns l ON a.owner_server IS NOT NULL AND l.anchor_id=a.anchor_id
-     WHERE a.absence_time IS NULL ORDER BY a.anchor_id,l.session_id,l.turn LIMIT ?1";
+     WHERE a.absence_time IS NULL ORDER BY a.anchor_id LIMIT ?1";
 
 /// Whether session ?1 is in scope: in tree ?2 and, for a session node ?3,
 /// below it, or ?3 itself when ?4 (depth ≤ 4: three session ancestors).
@@ -1120,14 +1164,16 @@ pub(super) fn read_cleanup_evidence(
     let (root, session) = node_root(conn, node)?;
     let include_node = scope == EvidenceScope::NodeAndDescendants;
     let mut statement = conn.prepare_cached(EVIDENCE_ROWS).map_err(sql_error)?;
-    let scan = i64::try_from(EVIDENCE_SCAN + 1).map_err(|_| StoreError::CorruptEvidence)?;
+    let scan = i64::try_from(EVIDENCE_SCAN).map_err(|_| StoreError::CorruptEvidence)?;
     let rows = statement
         .query_map([scan], |row| row.get::<_, Option<String>>(0))
         .map_err(sql_error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(sql_error)?;
-    let incomplete = rows.len() > EVIDENCE_SCAN;
-    let seen: BTreeSet<String> = rows.into_iter().take(EVIDENCE_SCAN).flatten().collect();
+    // At most EVIDENCE_SCAN rows are examined; reaching the cap may have
+    // left rows unread, so it is conservatively incomplete.
+    let incomplete = rows.len() >= EVIDENCE_SCAN;
+    let seen: BTreeSet<String> = rows.into_iter().flatten().collect();
     let mut in_scope = conn.prepare_cached(IN_SCOPE).map_err(sql_error)?;
     let mut sessions = Vec::new();
     let mut total = 0_u64;
@@ -1150,3 +1196,6 @@ pub(super) fn read_cleanup_evidence(
         incomplete,
     })
 }
+
+#[cfg(test)]
+mod tests;

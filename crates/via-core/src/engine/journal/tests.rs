@@ -14,7 +14,8 @@ use via_store::{
 };
 
 use super::{
-    Head, TurnJournal, UNRESOLVED_LIMIT, Unresolved, admission, commit_event, read_result,
+    Head, TurnJournal, UNRESOLVED_LIMIT, Unresolved, admission, commit_event, duplicate,
+    read_result,
 };
 use crate::api::{Event, EventBody, FailureClass};
 use crate::engine::drive::SubmitFailure;
@@ -790,4 +791,27 @@ async fn a_corrupt_head_read_before_a_terminal_is_a_corrupt_failure() {
     assert_eq!(failed.error.kind, "store_error");
     let events = store.client().events(&session(), 1, 10).await.unwrap();
     assert_eq!(events.len(), 2, "nothing was written");
+}
+
+/// The same-sequence retry of a terminal known not committed sends the same
+/// content, its notice included: a tree session's terminal without its
+/// notice is a Store constraint failure (ownership §7.1).
+#[test]
+fn the_terminal_retry_copy_keeps_the_notice() {
+    let notice = json!({"state":"failed","label":null,"warnings":[]});
+    let record = TerminalRecord {
+        session_id: session(),
+        turn: turn(),
+        envelope: json!({"state":"failed"}),
+        event: json!({"type":"turn.ended"}),
+        steps: Vec::new(),
+        link_released: true,
+        notice: Some(notice.clone()),
+    };
+    let copy = duplicate(&record);
+    assert_eq!(copy.notice, Some(notice));
+    assert_eq!(
+        (copy.envelope, copy.event, copy.link_released),
+        (record.envelope, record.event, record.link_released)
+    );
 }

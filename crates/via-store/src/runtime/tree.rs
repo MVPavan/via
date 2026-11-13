@@ -484,8 +484,10 @@ impl StoreClient {
     }
 
     /// [`StoreClient::commit_resume`] for a session in a tree, which must
-    /// carry its guard (ownership §7.1): refused at or after the tree's
-    /// deadline, or when an ancestor accepted a newer turn than expected.
+    /// carry its guard (ownership §7.1): refused when an open tree
+    /// operation covers the session (§3.8: one on the root or an ancestor,
+    /// or a close on the session itself), at or after the tree's deadline,
+    /// or when an ancestor accepted a newer turn than expected.
     pub async fn commit_tree_resume(
         &self,
         record: ResumeRecord,
@@ -582,10 +584,12 @@ impl StoreClient {
     }
 
     /// Reads one page of up to `limit` (1 to 256) open tree operations in
-    /// id order after `after`, for restart replay (ownership §8.2).
+    /// root order after the root `after`, for restart replay (ownership
+    /// §8.2). A tree has at most one open operation, so the root is the
+    /// cursor, and the read seeks the open ones only.
     pub async fn open_tree_ops_page(
         &self,
-        after: Option<TreeOpId>,
+        after: Option<RootId>,
         limit: u32,
     ) -> Result<Vec<TreeOpRow>, StoreError> {
         if limit == 0 || limit > super::ANCHOR_PAGE_LIMIT {

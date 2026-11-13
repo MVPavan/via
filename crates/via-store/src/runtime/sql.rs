@@ -173,13 +173,13 @@ pub(super) fn validate_regular(path: &Path) -> Result<(), StoreError> {
 /// operation rows), frozen by `s1_store_v10_fixture_is_the_frozen_v10_schema`.
 /// A new Store runs it and then [`SCHEMA_V11`], in one transaction, so a new
 /// and a migrated Store have the same schema.
-const SCHEMA_V10: &str = include_str!("schema_v10.sql");
+pub(super) const SCHEMA_V10: &str = include_str!("schema_v10.sql");
 
 /// The v10 → v11 delta (ownership §7.1, decision D1): roots, root keys,
 /// the child edge and mailbox columns of `sessions`, notices and tree
 /// operations; purely additive, so existing rows are untouched and every
 /// session starts outside any tree. Frozen by `s1_store_v11_schema_is_frozen`.
-const SCHEMA_V11: &str = include_str!("schema_v11.sql");
+pub(super) const SCHEMA_V11: &str = include_str!("schema_v11.sql");
 
 /// Configures the sole writable connection; initializes the schema only in
 /// a database this open `created`. The version is checked again before the
@@ -566,7 +566,7 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         Command::MailPage(query, reply) => reply!(reply, read_mail_page(conn, &query)),
         Command::TreeOpRead(lookup, reply) => reply!(reply, read_tree_op(conn, &lookup)),
         Command::OpenTreeOps(after, limit, reply) => {
-            reply!(reply, read_open_tree_ops(conn, after, limit));
+            reply!(reply, read_open_tree_ops(conn, after.as_ref(), limit));
         }
         Command::CleanupEvidence(node, scope, reply) => {
             reply!(reply, read_cleanup_evidence(conn, &node, scope));

@@ -747,8 +747,9 @@ async fn attempt(
     }
 }
 
-/// A copy of `record` for the same-sequence retry: the same envelope and
-/// events.
+/// A copy of `record` for the same-sequence retry: the same envelope,
+/// events and notice (a tree session's terminal must carry its notice,
+/// ownership §7.1).
 fn duplicate(record: &TerminalRecord) -> TerminalRecord {
     TerminalRecord {
         session_id: record.session_id.clone(),
@@ -757,7 +758,7 @@ fn duplicate(record: &TerminalRecord) -> TerminalRecord {
         event: record.event.clone(),
         steps: record.steps.clone(),
         link_released: record.link_released,
-        notice: None,
+        notice: record.notice.clone(),
     }
 }
 

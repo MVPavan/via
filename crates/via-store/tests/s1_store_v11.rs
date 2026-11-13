@@ -94,6 +94,12 @@ const GOLDEN: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "index",
+        "turns_live",
+        "turns",
+        "CREATE INDEX turns_live ON turns(session_id, number) WHERE state IN ('queued','running')",
+    ),
+    (
+        "index",
         "turns_one_running",
         "turns",
         "CREATE UNIQUE INDEX turns_one_running ON turns(session_id) WHERE state='running'",

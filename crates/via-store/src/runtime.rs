@@ -1374,7 +1374,7 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Option<TreeOpRow>, StoreError>>,
     ),
     OpenTreeOps(
-        Option<TreeOpId>,
+        Option<RootId>,
         u32,
         oneshot::Sender<Result<Vec<TreeOpRow>, StoreError>>,
     ),
