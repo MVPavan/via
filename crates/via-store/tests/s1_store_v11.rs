@@ -567,3 +567,79 @@ fn s1_store_v11_a_newer_store_is_refused_untouched() {
     assert_eq!(fs::read(&db).unwrap(), before);
     assert!(!wal(root.path()).exists());
 }
+
+/// Ownership O3 (§3.4, C1 §3.6) across the v10 → v11 upgrade: a session
+/// closed before O3 has a cached close result of five members and no
+/// `mailbox` or `open_children`. Reading it for a close (an unkeyed close of
+/// a closed session) adds both, read now; a keyed close's replay still
+/// returns its stored result unchanged.
+#[test]
+fn s1_store_v11_a_pre_o3_close_result_gains_the_ownership_members() {
+    let old = r#"{"session_id":"s_7f3k9q2mzr4d","state":"closed","cancelled_turns":["s_7f3k9q2mzr4d/1"],"cleanup":"quiescent","leftovers":null}"#;
+    let root = v10::private_dir();
+    {
+        let conn = v10::create(root.path());
+        conn.execute_batch(&format!(
+            "BEGIN IMMEDIATE;
+             UPDATE session_ord SET next=1;
+             INSERT INTO sessions(id,handle_hash,receipt,params,state,next_seq,admission,
+                 close_result,created_ms,updated_ms,harness,label,ord,vendor_session_id,
+                 transcript_hint,adapter_version)
+               VALUES ('s_7f3k9q2mzr4d',zeroblob(32),'{{\"state\":\"queued\"}}',
+                 '{{\"harness\":\"fake\"}}','closed',4,'closing','{old}',1767225600000,
+                 1767225602000,'fake',NULL,1,NULL,NULL,NULL);
+             INSERT INTO turns(session_id,number,prompt,prompt_blob,effective,state,queued_at,
+                 queued_seq,submitted_at,accepted_at,correlation,envelope,cancel_cause,
+                 ended_seq,evidence_dir,vendor_version,version_status)
+               VALUES ('s_7f3k9q2mzr4d',1,'p',NULL,'{{}}','cancelled',
+                 '2026-01-01T00:00:00.000Z',1,NULL,NULL,NULL,'{{\"state\":\"cancelled\"}}',
+                 'close',2,NULL,NULL,NULL);
+             INSERT INTO operations VALUES ('s_7f3k9q2mzr4d','c1','close',5,zeroblob(32),NULL,
+                 '{old}');
+             COMMIT;"
+        ))
+        .unwrap();
+    }
+    let store = Store::open(root.path()).unwrap();
+    let client = store.client();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let session = SessionId::try_from("s_7f3k9q2mzr4d").unwrap();
+    let (unkeyed, keyed) = runtime.block_on(async {
+        (
+            client
+                .session_close_result(&session)
+                .await
+                .unwrap()
+                .unwrap(),
+            client
+                .keyed_operation(&session, "c1")
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+    });
+    let mut expected: serde_json::Value = serde_json::from_str(old).unwrap();
+    expected["mailbox"] = serde_json::json!({"head":0,"acked_through":0,"pending":0});
+    expected["open_children"] = serde_json::json!(0);
+    assert_eq!(unkeyed, expected);
+    assert_eq!(
+        keyed.result.unwrap(),
+        serde_json::from_str::<serde_json::Value>(old).unwrap(),
+        "a keyed replay returns the stored result"
+    );
+    drop(client);
+    drop(store);
+    // The read wrote nothing: the cached result is still the old one.
+    let conn = read_only(root.path());
+    let cached: String = conn
+        .query_row(
+            "SELECT close_result FROM sessions WHERE id='s_7f3k9q2mzr4d'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(cached, old);
+}

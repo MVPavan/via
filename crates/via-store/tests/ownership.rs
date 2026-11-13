@@ -14,7 +14,7 @@ use std::{fmt::Write as _, path::Path};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use via_store::{
-    AcceptanceRecord, ChildSpawn, CleanupEvidence, CloseMode, ClosedOutcome, ClosedRecord,
+    AcceptanceRecord, Bounds, ChildSpawn, CleanupEvidence, CloseMode, ClosedOutcome, ClosedRecord,
     DeadlineClock, EvidenceScope, Identity, MailCursor, MailQuery, Node, ResumeRecord,
     RevisionRecord, RootClosure, RootId, RootKey, RootRecord, RootState, SessionEdge, SessionId,
     SessionTree, SpawnRecord, Store, StoreClient, StoreError, SubmissionRecord, SubmitFailedRecord,
@@ -180,6 +180,7 @@ async fn child(
                     .iter()
                     .map(|(id, number)| (sid(id), turn(*number)))
                     .collect(),
+                bounds: Bounds::Within,
             },
         )
         .await
@@ -444,6 +445,7 @@ fn o1_child_spawn_checks_refuse_with_nothing_written() {
                 resume(A, 2, 2),
                 TreeGuard {
                     ancestors: Vec::new(),
+                    bounds: Bounds::Within,
                 },
             )
             .await
@@ -897,6 +899,7 @@ fn o1_a_second_open_operation_on_one_tree_is_refused() {
                 resume(B, 2, 2),
                 TreeGuard {
                     ancestors: vec![(sid(A), turn(1))],
+                    bounds: Bounds::Within,
                 },
             )
             .await
@@ -1002,6 +1005,7 @@ async fn tree_resume(
                     .iter()
                     .map(|(id, number)| (sid(id), turn(*number)))
                     .collect(),
+                bounds: Bounds::Within,
             },
         )
         .await
@@ -1380,5 +1384,211 @@ fn o1_cleanup_evidence_lists_at_most_64_sessions() {
             (64, 70, false)
         );
         assert_eq!(read.sessions[0].as_str(), "s_000000000000");
+    });
+}
+
+/// A child spawn whose batch carries Core's verdict `bounds`.
+async fn child_with(
+    client: &StoreClient,
+    (id, parent): (&str, Node),
+    ancestors: &[(&str, u32)],
+    bounds: Bounds,
+) -> TreeRefusal {
+    let receipt = client
+        .commit_child_spawn(
+            spawn_record(id, id.as_bytes()[2]),
+            None,
+            ChildSpawn {
+                parent,
+                ancestors: ancestors
+                    .iter()
+                    .map(|(id, number)| (sid(id), turn(*number)))
+                    .collect(),
+                bounds,
+            },
+        )
+        .await
+        .unwrap();
+    match receipt {
+        TreeReceipt::Refused(refusal) => refusal,
+        TreeReceipt::Committed(_) => panic!("{id} committed"),
+    }
+}
+
+/// Ownership O3 (§3.3 check 5, §8.1): Core's bound verdict is applied
+/// last, and only to a current read. With every other check passing an
+/// exceeded bound refuses a spawn or a resume with nothing written; a
+/// parent closing, a depth past `max_depth` or an ancestor that accepted a
+/// newer turn wins over it.
+#[test]
+fn o3_the_bound_verdict_comes_last_and_only_on_a_current_read() {
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    fixture.run(async {
+        open_root(&client, limits(4, 3)).await;
+        committed_child(&client, A, root(), &[]).await;
+        committed_child(&client, B, session(A), &[(A, 1)]).await;
+        committed_child(&client, C, session(B), &[(B, 1), (A, 1)]).await;
+        assert_eq!(
+            child_with(&client, (X, root()), &[], Bounds::Exceeded).await,
+            TreeRefusal::BoundExceeded
+        );
+        assert_eq!(
+            child_with(&client, (X, session(A)), &[(A, 1)], Bounds::Exceeded).await,
+            TreeRefusal::BoundExceeded
+        );
+        // Depth 4 under a tree of depth 3.
+        assert_eq!(
+            child_with(
+                &client,
+                (X, session(C)),
+                &[(C, 1), (B, 1), (A, 1)],
+                Bounds::Exceeded
+            )
+            .await,
+            TreeRefusal::MaxDepth
+        );
+        // A resume of B with an exceeded bound.
+        let guard = |bounds| TreeGuard {
+            ancestors: vec![(sid(A), turn(1))],
+            bounds,
+        };
+        assert!(matches!(
+            client
+                .commit_tree_resume(resume(B, 2, 2), guard(Bounds::Exceeded))
+                .await
+                .unwrap(),
+            TreeReceipt::Refused(TreeRefusal::BoundExceeded)
+        ));
+        // A resumed: a verdict read before it is stale, never applied.
+        client
+            .commit_tree_resume(
+                resume(A, 2, 2),
+                TreeGuard {
+                    ancestors: Vec::new(),
+                    bounds: Bounds::Within,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            child_with(&client, (X, session(A)), &[(A, 1)], Bounds::Exceeded).await,
+            TreeRefusal::AncestorChanged
+        );
+        assert!(matches!(
+            client
+                .commit_tree_resume(resume(B, 2, 2), guard(Bounds::Exceeded))
+                .await
+                .unwrap(),
+            TreeReceipt::Refused(TreeRefusal::AncestorChanged)
+        ));
+        // A closing parent.
+        client
+            .commit_closing(via_store::ClosingRecord {
+                session_id: sid(C),
+                operation: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            child_with(
+                &client,
+                (X, session(C)),
+                &[(C, 1), (B, 1), (A, 2)],
+                Bounds::Exceeded
+            )
+            .await,
+            TreeRefusal::ParentClosed
+        );
+    });
+    let counts: (i64, i64) = (
+        fixture.query("SELECT count(*) FROM sessions"),
+        fixture.query("SELECT count(*) FROM turns"),
+    );
+    assert_eq!(counts, (3, 4), "refusals wrote nothing");
+}
+
+/// Ownership O3 (§3.4): `Closing` of a session with open children writes
+/// nothing and reports how many; once they are closed it commits. The
+/// close result carries the session's mailbox and its open children.
+#[test]
+fn o3_closing_refuses_open_children_and_the_result_carries_the_mailbox() {
+    let mut fixture = Fixture::new();
+    let client = fixture.client();
+    let closing = |id: &str| via_store::ClosingRecord {
+        session_id: sid(id),
+        operation: None,
+    };
+    fixture.run(async {
+        open_root(&client, limits(4, 2)).await;
+        committed_child(&client, A, root(), &[]).await;
+        committed_child(&client, B, session(A), &[(A, 1)]).await;
+        committed_child(&client, C, session(A), &[(A, 1)]).await;
+        assert_eq!(
+            client.commit_closing(closing(A)).await.unwrap(),
+            via_store::ClosingOutcome::ChildrenOpen(2)
+        );
+        // B's turn ends: its notice is A's first.
+        client
+            .commit_terminal(cancelled(B, 1, 2, Some(notice("cancelled"))))
+            .await
+            .unwrap();
+    });
+    let admission: String =
+        fixture.query(&format!("SELECT admission FROM sessions WHERE id='{A}'"));
+    assert_eq!(admission, "open", "the refusal wrote nothing");
+    fixture.raw(&format!(
+        "UPDATE sessions SET state='closed' WHERE id IN ('{B}','{C}')"
+    ));
+    let client = fixture.client();
+    fixture.run(async {
+        assert_eq!(
+            client.commit_closing(closing(A)).await.unwrap(),
+            via_store::ClosingOutcome::Closing
+        );
+        client
+            .commit_terminal(cancelled(A, 1, 2, Some(notice("cancelled"))))
+            .await
+            .unwrap();
+        let ClosedOutcome::Closed(result) = client
+            .commit_closed(ClosedRecord {
+                session_id: sid(A),
+                event: event("session.closed", 3),
+                operation: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("A did not close");
+        };
+        assert_eq!(
+            (&result["mailbox"], &result["open_children"]),
+            (&json!({"head":1,"acked_through":0,"pending":1}), &json!(0)),
+            "{result}"
+        );
+        // A session outside every tree reports an empty mailbox.
+        let x = client.commit_keyed_spawn(spawn_record(X, 9), None).await;
+        assert!(x.is_ok());
+        client.commit_closing(closing(X)).await.unwrap();
+        client
+            .commit_terminal(cancelled(X, 1, 2, None))
+            .await
+            .unwrap();
+        let ClosedOutcome::Closed(result) = client
+            .commit_closed(ClosedRecord {
+                session_id: sid(X),
+                event: event("session.closed", 3),
+                operation: None,
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("X did not close");
+        };
+        assert_eq!(
+            (&result["mailbox"], &result["open_children"]),
+            (&json!({"head":0,"acked_through":0,"pending":0}), &json!(0)),
+            "{result}"
+        );
     });
 }

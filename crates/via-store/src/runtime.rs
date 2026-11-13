@@ -201,6 +201,7 @@ pub struct TerminalCancel {
 }
 
 /// Atomic session and first-turn creation proposed by Core.
+#[derive(Clone)]
 pub struct SpawnRecord {
     /// Canonical Core-minted session id.
     pub session_id: SessionId,
@@ -239,6 +240,7 @@ pub struct ReceiptRecord {
 
 /// A spawn's C1 `idempotency_key` and exact retry identity, kept for the
 /// session's lifetime.
+#[derive(Clone)]
 pub struct SpawnKey {
     /// Caller key, unique per Store.
     pub key: String,
@@ -257,6 +259,7 @@ pub struct StoredSpawnKey {
 }
 
 /// A keyed mutation's exact result, replayed for the same `op_key` (C1 §3).
+#[derive(Clone)]
 pub struct OperationRecord {
     /// Caller key, unique per session.
     pub op_key: String,
@@ -267,6 +270,7 @@ pub struct OperationRecord {
 }
 
 /// A queued turn Core proposes for an existing session, with its receipt.
+#[derive(Clone)]
 pub struct ResumeRecord {
     /// Owning session.
     pub session_id: SessionId,
@@ -689,6 +693,16 @@ pub struct CloseIntent {
     pub op_key: String,
     /// Retry identity of the params with the handle replaced by its hash.
     pub identity: Identity,
+}
+
+/// What a `Closing` commit did (design §4 step 6, ownership §3.4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClosingOutcome {
+    /// The session is durably `closing`.
+    Closing,
+    /// The session has this many open children: nothing was written
+    /// (`children_open`).
+    ChildrenOpen(u32),
 }
 
 /// The `Closing` commit: the session's `closing` gate and, when keyed, the
@@ -1228,7 +1242,10 @@ pub(crate) enum Command {
         TerminalExtras,
         oneshot::Sender<Result<(), StoreError>>,
     ),
-    Closing(ClosingRecord, oneshot::Sender<Result<(), StoreError>>),
+    Closing(
+        ClosingRecord,
+        oneshot::Sender<Result<ClosingOutcome, StoreError>>,
+    ),
     Closed(
         ClosedRecord,
         oneshot::Sender<Result<ClosedOutcome, StoreError>>,
@@ -2460,9 +2477,15 @@ impl StoreClient {
 
     /// Commits `Closing`: the session's `closing` gate and a keyed close's
     /// intent row, in one transaction. A closed session is refused
-    /// ([`StoreError::Refused`]); a session already closing only gains the
+    /// ([`StoreError::Refused`]); one with open children writes nothing
+    /// ([`ClosingOutcome::ChildrenOpen`], ownership §3.4), read in the same
+    /// transaction, so a concurrent spawn under it either committed first
+    /// or finds it closing; a session already closing only gains the
     /// intent row.
-    pub async fn commit_closing(&self, record: ClosingRecord) -> Result<(), StoreError> {
+    pub async fn commit_closing(
+        &self,
+        record: ClosingRecord,
+    ) -> Result<ClosingOutcome, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Closing(record, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
@@ -3096,7 +3119,7 @@ mod tree_sql;
 
 pub use disk::{PAGE_BYTES, WalLimits};
 pub use tree::{
-    ChildCounts, ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
+    Bounds, ChildCounts, ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
     EvidenceScope, MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX,
     RootClosure, RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
     SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent,

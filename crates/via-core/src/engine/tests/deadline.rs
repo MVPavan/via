@@ -37,7 +37,7 @@ const RETRY: Duration = Duration::from_secs(5);
 const SECOND: &str = "h_SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSA";
 
 /// Runs `body` on a current-thread runtime whose clock starts paused.
-fn paused<T>(body: impl Future<Output = T>) -> T {
+pub(super) fn paused<T>(body: impl Future<Output = T>) -> T {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -50,13 +50,13 @@ fn paused<T>(body: impl Future<Output = T>) -> T {
 /// own thread: Tokio does not auto-advance while a blocking task runs
 /// (`tokio::time::pause`, "Preventing auto-advance"). Only the test's
 /// `advance` moves the clock meanwhile.
-struct Still {
+pub(super) struct Still {
     stop: mpsc::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl Still {
-    fn hold() -> Self {
+    pub(super) fn hold() -> Self {
         let (stop, stopped) = mpsc::channel::<()>();
         let task = tokio::task::spawn_blocking(move || {
             let _ = stopped.recv_timeout(CAP);
@@ -64,7 +64,7 @@ impl Still {
         Self { stop, task }
     }
 
-    async fn release(self) {
+    pub(super) async fn release(self) {
         drop(self.stop);
         self.task.await.unwrap();
     }

@@ -2,7 +2,10 @@
 //! §3.2, §3.3, §3.5, §3.6, §3.11, §6.2): a root and its direct children,
 //! one notice per terminal turn in the root's mailbox, the mailbox's paging,
 //! acknowledgement and long-poll, fan-out and key replay, and the root
-//! handle's authority over its children.
+//! handle's authority over its children. Ownership O3 (§3.2, §3.4, §6.1,
+//! §8.6): session parents, the ceiling, `children_open`, close results
+//! with `mailbox` and `open_children`, a forced stop over open children,
+//! and one harness-process slot shared by a parent and its child.
 
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
@@ -31,6 +34,8 @@ const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
 const A_HANDLE: &str = "h_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 /// Child B's own handle.
 const B_HANDLE: &str = "h_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+/// A grandchild's own handle.
+const G_HANDLE: &str = "h_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGA";
 
 /// Every terminal turn of a tree session has exactly one revision-0
 /// notice, and no turn that has not ended has one (ownership §5.1, §7.1).
@@ -949,11 +954,11 @@ fn o2_root_handle_authority() -> TestResult {
     })
 }
 
-/// Ownership O2 scope: `ceiling` and `max_depth` above 1 are refused until
-/// their slices, as is a session `parent`, and a `deadline_ms` that is not
-/// a positive integer, or ends after year 9999, since O5; a parent is checked before anything is written or
-/// read (§2 order: parse, parent exists, handle, then the instructions
-/// file).
+/// Ownership O2 scope, narrowed by O3 and O5: nothing is refused until a
+/// later slice any more; a `deadline_ms` that is not a positive integer, or
+/// ends after year 9999, a `ceiling` that is no bound and `max_depth` above
+/// 4 are invalid; a parent is checked before anything is written or read
+/// (§2 order: parse, parent exists, handle, then the instructions file).
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -1020,7 +1025,7 @@ fn o2_refusals_until_their_slice() -> TestResult {
             ),
             (
                 "root/open",
-                json!({"handle":ROOT_HANDLE,"limits":{"max_depth":2}}),
+                json!({"handle":ROOT_HANDLE,"limits":{"max_depth":5}}),
                 "invalid_params",
                 "limits.max_depth",
             ),
@@ -1033,8 +1038,8 @@ fn o2_refusals_until_their_slice() -> TestResult {
             (
                 "spawn",
                 spawn("s_000000000000", Some(ROOT_HANDLE)),
-                "invalid_params",
-                "parent",
+                "session_not_found",
+                "",
             ),
             (
                 "spawn",
@@ -1094,6 +1099,696 @@ fn o2_refusals_until_their_slice() -> TestResult {
                 && sandbox.count("SELECT count(*) FROM roots")? == 1,
             || "a refused request wrote".to_owned(),
         )
+    })
+}
+
+/// `via spawn --background` of a fake child of `parent` (a root or a
+/// session), authorized by `parent_handle` read from a file.
+fn spawn_under(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    (parent, parent_handle): (&str, &str),
+    (prompt, handle): (&str, &str),
+) -> Result<Value, ScenarioError> {
+    let file = handle_file(sandbox, parent_handle)?;
+    cli(
+        sandbox,
+        evidence,
+        &format!("spawn_{prompt}"),
+        &spawn_args(parent, &file, (prompt, handle)),
+    )
+}
+
+fn spawn_args<'a>(
+    parent: &'a str,
+    file: &'a str,
+    (prompt, handle): (&'a str, &'a str),
+) -> Vec<&'a str> {
+    vec![
+        "spawn",
+        "--harness",
+        "fake",
+        "--model",
+        "fake",
+        "--prompt",
+        prompt,
+        "--handle",
+        handle,
+        "--parent",
+        parent,
+        "--parent-handle-file",
+        file,
+        "--background",
+        "--json",
+    ]
+}
+
+/// `via close <session>` under `handle`.
+fn close(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    name: &str,
+    (session, handle): (&str, &str),
+) -> Result<Value, ScenarioError> {
+    cli(
+        sandbox,
+        evidence,
+        name,
+        &["close", session, "--handle", handle, "--json"],
+    )
+}
+
+/// Roadmap O3 through C1: `via root open` with `--max-depth` and a
+/// `--ceiling`; the ceiling refuses an unbounded child in the root's name;
+/// a depth-2 child spawned with `--parent s_…`; plain `close` of a parent
+/// with an open child is `children_open`; the parent's own mailbox and ack;
+/// close results with `mailbox` and `open_children`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tree's lifecycle keeps its steps and checks together"
+)]
+fn o3_session_parents_through_c1() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1")];
+    scenario(
+        "o3_session_parents",
+        &fixture(&scripts),
+        |sandbox, evidence| {
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let capped = cli(
+                sandbox,
+                evidence,
+                "root_open_ceiling",
+                &[
+                    "root",
+                    "open",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--ceiling-bound",
+                    "workspace_write",
+                    "--ceiling-allow-dir",
+                    "/via-o3/allowed",
+                    "--json",
+                ],
+            )?;
+            check(
+                capped["ceiling"]
+                    == json!({"mode":"workspace_write","extra_write_dirs":["/via-o3/allowed"],
+                          "network":false}),
+                || format!("unexpected ceiling: {capped}"),
+            )?;
+            let capped = text(&capped, "root_id")?;
+            let file = handle_file(sandbox, ROOT_HANDLE)?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "spawn_unbounded",
+                &spawn_args(&capped, &file, ("x1", A_HANDLE)),
+                "bound_exceeds_parent",
+            )?;
+            check(
+                error["code"] == -32023
+                    && error["data"]["field"] == "bound"
+                    && error["data"]["dimension"] == "unstated"
+                    && error["data"]["ancestor"] == capped.as_str(),
+                || format!("unexpected bound refusal: {error}"),
+            )?;
+            let opened = root_open(sandbox, evidence, &["--max-depth", "2"])?;
+            check(
+                opened["limits"] == json!({"max_children":32,"max_depth":2})
+                    && opened["ceiling"].is_null(),
+                || format!("unexpected root receipt: {opened}"),
+            )?;
+            let root = text(&opened, "root_id")?;
+            let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+            let parent = text(&parent, "session_id")?;
+            sandbox.await_gate("p1")?;
+            let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+            check(
+                child["parent"] == parent.as_str()
+                    && child["root"] == root.as_str()
+                    && child["depth"] == 2,
+                || format!("unexpected depth-2 receipt: {child}"),
+            )?;
+            let child = text(&child, "session_id")?;
+            // Depth 3 exceeds the root's `max_depth`.
+            let file = handle_file(sandbox, B_HANDLE)?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "spawn_too_deep",
+                &spawn_args(&child, &file, ("g1", G_HANDLE)),
+                "tree_limit",
+            )?;
+            check(
+                error["data"]["limit"] == "max_depth" && error["data"]["max"] == 2,
+                || format!("unexpected tree_limit: {error}"),
+            )?;
+            wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "close_parent_open",
+                &["close", &parent, "--handle", A_HANDLE, "--json"],
+                "children_open",
+            )?;
+            check(
+                error["code"] == -32026 && error["data"]["open_children"] == 1,
+                || format!("unexpected children_open: {error}"),
+            )?;
+            let page = mailbox(sandbox, evidence, "mailbox_parent", &parent, &[])?;
+            check(
+                page["parent"] == parent.as_str()
+                    && page["head"] == 1
+                    && notices(&page)? == [(child.clone(), 1, "completed".to_owned(), 0)],
+                || format!("unexpected parent mailbox: {page}"),
+            )?;
+            let acked = ack(sandbox, evidence, "ack_parent", (&parent, 1, A_HANDLE))?;
+            check(acked["pending"] == 0, || format!("unexpected ack: {acked}"))?;
+            // The root's handle authorizes its grandchild.
+            let closed = close(sandbox, evidence, "close_child", (&child, ROOT_HANDLE))?;
+            check(
+                closed["state"] == "closed"
+                    && closed["mailbox"] == json!({"head":0,"acked_through":0,"pending":0})
+                    && closed["open_children"] == 0,
+                || format!("unexpected child close result: {closed}"),
+            )?;
+            sandbox.release_gate("p1").map_err(infra)?;
+            wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+            let closed = close(sandbox, evidence, "close_parent", (&parent, A_HANDLE))?;
+            check(
+                closed["state"] == "closed"
+                    && closed["mailbox"] == json!({"head":1,"acked_through":1,"pending":0})
+                    && closed["open_children"] == 0,
+                || format!("unexpected parent close result: {closed}"),
+            )?;
+            let status = cli(
+                sandbox,
+                evidence,
+                "status_child",
+                &["status", &child, "--json"],
+            )?;
+            check(
+                status["parent"] == parent.as_str()
+                    && status["root"] == root.as_str()
+                    && status["depth"] == 2,
+                || format!("unexpected grandchild status: {status}"),
+            )?;
+            notices_match_terminals(sandbox)
+        },
+    )
+}
+
+/// Ownership §8.6, roadmap O3: `daemon stop --force` closes a parent with
+/// unfinished work although it has an open child. After a restart the
+/// child stays controllable through the closed parent's handle, its
+/// notices still append to the parent's mailbox, no child can be spawned
+/// under the parent, and the parent's close result reports its open child.
+#[test]
+fn o3_a_forced_stop_closes_a_parent_over_its_open_child() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1"), completes(2, "c2")];
+    scenario("o3_forced_stop", &fixture(&scripts), |sandbox, evidence| {
+        let daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "2"])?,
+            "root_id",
+        )?;
+        let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+        let parent = text(&parent, "session_id")?;
+        sandbox.await_gate("p1")?;
+        let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+        let child = text(&child, "session_id")?;
+        wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+        daemon.shutdown()?;
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let states = |name: &str| -> Result<(Value, Value), ScenarioError> {
+            let parent = cli(
+                sandbox,
+                evidence,
+                &format!("{name}_parent"),
+                &["status", &parent, "--json"],
+            )?;
+            let child = cli(
+                sandbox,
+                evidence,
+                &format!("{name}_child"),
+                &["status", &child, "--json"],
+            )?;
+            Ok((parent["state"].clone(), child["state"].clone()))
+        };
+        let (parent_state, child_state) = states("status_restarted")?;
+        check(parent_state == "closed" && child_state == "idle", || {
+            format!("after the forced stop: parent {parent_state}, child {child_state}")
+        })?;
+        let closed = close(sandbox, evidence, "close_result_open", (&parent, A_HANDLE))?;
+        check(
+            closed["state"] == "closed" && closed["open_children"] == 1,
+            || format!("the forced close result hides its open child: {closed}"),
+        )?;
+        cli(
+            sandbox,
+            evidence,
+            "resume_child",
+            &[
+                "resume", &child, "--prompt", "c2", "--handle", A_HANDLE, "--json",
+            ],
+        )?;
+        wait(sandbox, evidence, &format!("{child}/2"), "completed")?;
+        let page = mailbox(sandbox, evidence, "mailbox_parent", &parent, &[])?;
+        check(
+            notices(&page)?
+                == [
+                    (child.clone(), 1, "completed".to_owned(), 0),
+                    (child.clone(), 2, "completed".to_owned(), 0),
+                ],
+            || format!("a notice missing after the parent closed: {page}"),
+        )?;
+        let file = handle_file(sandbox, A_HANDLE)?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_under_closed",
+            &spawn_args(&parent, &file, ("g1", G_HANDLE)),
+            "session_closed",
+        )?;
+        check(error["data"]["field"] == "parent", || {
+            format!("unexpected session_closed: {error}")
+        })?;
+        close(sandbox, evidence, "close_child", (&child, A_HANDLE))?;
+        let closed = close(sandbox, evidence, "close_result_none", (&parent, A_HANDLE))?;
+        check(closed["open_children"] == 0, || {
+            format!("the close result's open_children is stale: {closed}")
+        })?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// Ownership §6.1, roadmap O3: at `harness_processes.limit` 1 a parent's
+/// running turn holds the only slot; a `wait` on its queued child times
+/// out, and the child runs once the parent's turn ends. (The tree-settled
+/// `wait` of the roadmap's wording lands with O4's tree operations.)
+#[test]
+fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1")];
+    scenario("o3_one_slot", &fixture(&scripts), |sandbox, evidence| {
+        let config = sandbox.state.join("daemon.json");
+        fs::write(&config, r#"{"harness_processes":{"limit":1}}"#).map_err(infra)?;
+        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(infra)?;
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "2"])?,
+            "root_id",
+        )?;
+        let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+        let parent = text(&parent, "session_id")?;
+        sandbox.await_gate("p1")?;
+        let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+        let child = text(&child, "session_id")?;
+        let status = cli(
+            sandbox,
+            evidence,
+            "daemon_status",
+            &["daemon", "status", "--json"],
+        )?;
+        check(status["harness_processes"]["limit"] == 1, || {
+            format!("the slot limit was not applied: {status}")
+        })?;
+        refused(
+            sandbox,
+            evidence,
+            "wait_child_starved",
+            &[
+                "wait",
+                &format!("{child}/1"),
+                "--timeout-ms",
+                "1000",
+                "--json",
+            ],
+            "wait_timeout",
+        )?;
+        let queued = cli(
+            sandbox,
+            evidence,
+            "status_child_queued",
+            &["status", &child, "--json"],
+        )?;
+        check(queued["turns"][0]["state"] == "queued", || {
+            format!("the child ran without a slot: {queued}")
+        })?;
+        sandbox.release_gate("p1").map_err(infra)?;
+        wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+        wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// The fake's profile with every bound mode and network control.
+fn bounded_profile() -> Value {
+    let unsupported = json!({"support":"unsupported","reason":"no"});
+    json!({"capabilities": {
+        "verbs": {"spawn":{"support":"native"},"resume":{"support":"native"},
+                  "steer":unsupported,"cancel":{"support":"native"},
+                  "close":{"support":"native"}},
+        "params": {"instructions":unsupported,"output_schema":unsupported,
+                   "effort":unsupported,"max_steps":unsupported},
+        "bounds": ["read_only","workspace_write","full"], "network_control": true,
+        "recover": unsupported, "usage": {"tokens":"turn","cost":"unavailable"}
+    }})
+}
+
+/// `script` matched only by a start request that carries `bound`: a turn
+/// started with any other bound finds no script and fails.
+fn with_bound(mut script: Value, bound: &Value) -> Value {
+    script["expected_request"]["bound"] = bound.clone();
+    script
+}
+
+/// Roadmap O3, transitivity (ownership §4, "accepted turns are not
+/// re-checked"): child C has turn 1 running and turn 2 queued, both
+/// frozen at `full`, when its parent P narrows to `read_only`. New wider
+/// receipts under P are refused in P's name, while C's two turns keep
+/// their `full` bound: each starts with exactly that bound (the fake has
+/// no script for any other) and completes. A bound clamped at dispatch,
+/// or a turn refused at dispatch, fails this test.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one narrowing keeps its running and queued turns together"
+)]
+fn o3_accepted_turns_keep_their_frozen_bound_across_a_narrowing() -> TestResult {
+    let full = json!({"mode":"full","extra_write_dirs":[],"network":true});
+    let read_only = json!({"mode":"read_only","extra_write_dirs":[],"network":false});
+    let scripts = [
+        with_bound(completes(1, "p1"), &full),
+        with_bound(completes(2, "p2"), &read_only),
+        with_bound(held(1, "c1"), &full),
+        with_bound(completes(2, "c2"), &full),
+    ];
+    let fixture = json!({"profile": bounded_profile(), "scripts": scripts});
+    scenario("o3_frozen_bounds", &fixture, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "3"])?,
+            "root_id",
+        )?;
+        let wide = ["--bound", "full", "--network"];
+        let root_file = handle_file(sandbox, ROOT_HANDLE)?;
+        let mut args = spawn_args(&root, &root_file, ("p1", A_HANDLE));
+        args.extend(wide);
+        let parent = text(&cli(sandbox, evidence, "spawn_p1", &args)?, "session_id")?;
+        wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+        let parent_file = handle_file(sandbox, A_HANDLE)?;
+        let mut args = spawn_args(&parent, &parent_file, ("c1", B_HANDLE));
+        args.extend(wide);
+        let child = text(&cli(sandbox, evidence, "spawn_c1", &args)?, "session_id")?;
+        sandbox.await_gate("c1")?;
+        let queued = cli(
+            sandbox,
+            evidence,
+            "resume_c2",
+            &[
+                "resume", &child, "--prompt", "c2", "--handle", B_HANDLE, "--json",
+            ],
+        )?;
+        check(
+            queued["state"] == "queued" && queued["effective"]["bound"] == full,
+            || format!("unexpected queued receipt: {queued}"),
+        )?;
+        // P narrows while C/1 runs and C/2 waits.
+        cli(
+            sandbox,
+            evidence,
+            "narrow_p",
+            &[
+                "resume",
+                &parent,
+                "--prompt",
+                "p2",
+                "--bound",
+                "read_only",
+                "--handle",
+                A_HANDLE,
+                "--json",
+            ],
+        )?;
+        wait(sandbox, evidence, &format!("{parent}/2"), "completed")?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "resume_c3_refused",
+            &[
+                "resume", &child, "--prompt", "c3", "--handle", B_HANDLE, "--json",
+            ],
+            "bound_exceeds_parent",
+        )?;
+        check(
+            error["data"]["dimension"] == "mode" && error["data"]["ancestor"] == parent.as_str(),
+            || format!("unexpected resume refusal: {error}"),
+        )?;
+        let child_file = handle_file(sandbox, B_HANDLE)?;
+        let mut args = spawn_args(&child, &child_file, ("g1", G_HANDLE));
+        args.extend(wide);
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_g1_refused",
+            &args,
+            "bound_exceeds_parent",
+        )?;
+        check(
+            error["data"]["dimension"] == "mode" && error["data"]["ancestor"] == parent.as_str(),
+            || format!("unexpected spawn refusal: {error}"),
+        )?;
+        let status = cli(
+            sandbox,
+            evidence,
+            "status_child",
+            &["status", &child, "--json"],
+        )?;
+        check(
+            status["active_turn"]["n"] == 1
+                && status["active_turn"]["state"] == "running"
+                && status["queue"][0]["n"] == 2
+                && status["queue"][0]["effective"]["bound"] == full,
+            || format!("the accepted turns changed: {status}"),
+        )?;
+        sandbox.release_gate("c1").map_err(infra)?;
+        for n in [1, 2] {
+            let envelope = wait(sandbox, evidence, &format!("{child}/{n}"), "completed")?;
+            check(envelope["bound"]["effective"] == full, || {
+                format!("turn {n} did not keep its frozen bound: {envelope}")
+            })?;
+        }
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// A fake turn `turn` with prompt `prompt` that takes one steer before it
+/// completes.
+fn steered(turn: u32, prompt: &str) -> Value {
+    let vendor_turn = format!("fake-turn-{turn}");
+    json!({"expected_request":{"type":"start","turn":turn,"prompt":prompt},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":vendor_turn}},
+        {"action":"expect_request","expected":{"type":"steer"}},
+        {"action":"emit","message":{"type":"steer_delivered","id":3,"vendor_turn_id":vendor_turn}},
+        {"action":"emit","message":{"type":"terminal","vendor_turn_id":vendor_turn,
+         "status":"completed","final_text":"done","stop_reason":"end_turn"}}]})
+}
+
+/// A fake turn `turn` with prompt `prompt` that runs until it is
+/// interrupted.
+fn interruptible(turn: u32, prompt: &str) -> Value {
+    let vendor_turn = format!("fake-turn-{turn}");
+    json!({"expected_request":{"type":"start","turn":turn,"prompt":prompt},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":vendor_turn}},
+        {"action":"expect_request","expected":{"type":"interrupt"}},
+        {"action":"emit","message":{"type":"terminal","vendor_turn_id":vendor_turn,
+         "status":"interrupted","final_text":"","stop_reason":"interrupted"}}]})
+}
+
+/// Ownership §2, §6.2, roadmap O3: a depth-4 lifecycle. A chain root → S1
+/// → S2 → S3 → S4 at `max_depth` 4. Each ancestor's handle (S3, S2, S1,
+/// then the root) resumes S4, steers its running turn (delivered) and
+/// cancels another running turn; S1's handle closes it, and S3's, S2's
+/// and the root's return the same close result. A sibling branch's handle and S4's own
+/// handle on its parent are `invalid_handle`; a spawn at depth 5 is
+/// `tree_limit`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one chain's authority matrix keeps its steps together"
+)]
+fn o3_a_depth_four_chain_under_every_ancestor_handle() -> TestResult {
+    const H1: &str = "h_111111111111111111111111111111111111111111A";
+    const H2: &str = "h_222222222222222222222222222222222222222222A";
+    const H3: &str = "h_333333333333333333333333333333333333333333A";
+    const H4: &str = "h_444444444444444444444444444444444444444444A";
+    const HX: &str = "h_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXA";
+    let ancestors = [H3, H2, H1, ROOT_HANDLE];
+    let mut scripts = vec![
+        completes(1, "s1"),
+        completes(1, "s2"),
+        completes(1, "s3"),
+        completes(1, "d0"),
+        completes(1, "x1"),
+    ];
+    for (index, turn) in (0..ancestors.len()).zip((2_u32..).step_by(2)) {
+        scripts.push(steered(turn, &format!("steer{index}")));
+        scripts.push(interruptible(turn + 1, &format!("hold{index}")));
+    }
+    let fixture = json!({"profile": steer_profile(), "scripts": scripts});
+    scenario("o3_depth_four", &fixture, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "4"])?,
+            "root_id",
+        )?;
+        let mut parent = (root.clone(), ROOT_HANDLE);
+        let mut chain = Vec::new();
+        for (prompt, handle) in [("s1", H1), ("s2", H2), ("s3", H3), ("d0", H4)] {
+            let receipt = spawn_under(sandbox, evidence, (&parent.0, parent.1), (prompt, handle))?;
+            let session = text(&receipt, "session_id")?;
+            wait(sandbox, evidence, &format!("{session}/1"), "completed")?;
+            chain.push((session.clone(), receipt["depth"].clone()));
+            parent = (session, handle);
+        }
+        check(
+            chain
+                .iter()
+                .map(|(_, depth)| depth.clone())
+                .collect::<Vec<_>>()
+                == [json!(1), json!(2), json!(3), json!(4)],
+            || format!("unexpected depths: {chain:?}"),
+        )?;
+        let s1 = chain[0].0.clone();
+        let s3 = chain[2].0.clone();
+        let s4 = chain[3].0.clone();
+        for (index, (handle, turn)) in ancestors.iter().zip((2_u32..).step_by(2)).enumerate() {
+            let prompt = format!("steer{index}");
+            cli(
+                sandbox,
+                evidence,
+                &format!("resume_{prompt}"),
+                &[
+                    "resume", &s4, "--prompt", &prompt, "--handle", handle, "--json",
+                ],
+            )?;
+            await_count(
+                sandbox,
+                &format!(
+                    "SELECT count(*) FROM turns WHERE session_id='{s4}' AND number={turn} \
+                     AND accepted_at IS NOT NULL"
+                ),
+                1,
+            )?;
+            let steer = cli(
+                sandbox,
+                evidence,
+                &format!("steer_{index}"),
+                &["steer", &s4, "--text", "more", "--handle", handle, "--json"],
+            )?;
+            check(steer["delivery"] == "injected", || {
+                format!("ancestor {index} did not steer: {steer}")
+            })?;
+            wait(sandbox, evidence, &format!("{s4}/{turn}"), "completed")?;
+            let prompt = format!("hold{index}");
+            cli(
+                sandbox,
+                evidence,
+                &format!("resume_{prompt}"),
+                &[
+                    "resume", &s4, "--prompt", &prompt, "--handle", handle, "--json",
+                ],
+            )?;
+            await_count(
+                sandbox,
+                &format!(
+                    "SELECT count(*) FROM turns WHERE session_id='{s4}' AND number={} \
+                     AND accepted_at IS NOT NULL",
+                    turn + 1
+                ),
+                1,
+            )?;
+            let cancelled = cli(
+                sandbox,
+                evidence,
+                &format!("cancel_{index}"),
+                &["cancel", &s4, "--handle", handle, "--json"],
+            )?;
+            check(cancelled["turn"] == format!("{s4}/{}", turn + 1), || {
+                format!("ancestor {index} did not cancel: {cancelled}")
+            })?;
+            wait(
+                sandbox,
+                evidence,
+                &format!("{s4}/{}", turn + 1),
+                "cancelled",
+            )?;
+        }
+        // Outside the subtree: a sibling branch under S1, and S4 on its
+        // own parent.
+        let x = spawn_under(sandbox, evidence, (&s1, H1), ("x1", HX))?;
+        wait(
+            sandbox,
+            evidence,
+            &format!("{}/1", text(&x, "session_id")?),
+            "completed",
+        )?;
+        for (name, target, handle) in [("x", &s4, HX), ("own_on_parent", &s3, H4)] {
+            for (verb, args) in [
+                (
+                    "resume",
+                    vec![
+                        "resume", target, "--prompt", "z", "--handle", handle, "--json",
+                    ],
+                ),
+                (
+                    "steer",
+                    vec!["steer", target, "--text", "z", "--handle", handle, "--json"],
+                ),
+                (
+                    "cancel",
+                    vec!["cancel", target, "--handle", handle, "--json"],
+                ),
+                ("close", vec!["close", target, "--handle", handle, "--json"]),
+            ] {
+                refused(
+                    sandbox,
+                    evidence,
+                    &format!("{name}_{verb}"),
+                    &args,
+                    "invalid_handle",
+                )?;
+            }
+        }
+        let file = handle_file(sandbox, H4)?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_depth_five",
+            &spawn_args(&s4, &file, ("d5", HX)),
+            "tree_limit",
+        )?;
+        check(
+            error["data"]["limit"] == "max_depth" && error["data"]["max"] == 4,
+            || format!("unexpected depth-5 refusal: {error}"),
+        )?;
+        let closed = close(sandbox, evidence, "close_s1", (&s4, H1))?;
+        check(
+            closed["state"] == "closed" && closed["open_children"] == 0,
+            || format!("S1's handle did not close S4: {closed}"),
+        )?;
+        // Every other ancestor's close returns the same result.
+        for (name, handle) in [
+            ("close_s3", H3),
+            ("close_s2", H2),
+            ("close_root", ROOT_HANDLE),
+        ] {
+            let again = close(sandbox, evidence, name, (&s4, handle))?;
+            check(again == closed, || format!("{name} returned {again}"))?;
+        }
+        notices_match_terminals(sandbox)
     })
 }
 

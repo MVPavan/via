@@ -377,20 +377,6 @@ impl Engine {
             })
     }
 
-    /// The root of `session`'s tree when the tree has a deadline, for its
-    /// timer (ownership §6.3). Store decides the deadline itself, in the
-    /// receipt's transaction.
-    pub(super) async fn deadline_root(
-        &self,
-        session: &SessionId,
-        deadline: Option<i64>,
-    ) -> Result<Option<RootId>, crate::ApiError> {
-        match deadline {
-            Some(_) => self.tree_root(session).await,
-            None => Ok(None),
-        }
-    }
-
     /// A session's tree root and deadline, for the restart handoff; `None`
     /// outside every tree.
     pub(super) async fn tree_of(

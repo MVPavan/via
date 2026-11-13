@@ -9,13 +9,14 @@ use std::{
 use serde_json::Value;
 use via_store::{
     BLOB_CHUNK, BlobRef, INLINE_MAX, OperationRecord, Prompt, PromptFileError, ResumeRecord,
-    SessionSnapshot, SpawnKey, SpawnRecord, StoreError, TreeReceipt,
+    SessionSnapshot, SpawnKey, SpawnRecord, StoreError,
 };
 
 use via_adapters::{
     DescribeRequest, RoutePlan, SteerError, SteerInput, Support, VendorTurnId, Verb,
 };
 
+use super::bounds;
 use super::drive::steer_delivery;
 use super::journal::{self, Head};
 use super::lane::SteerKey;
@@ -417,6 +418,13 @@ impl Engine {
             body: EventBody::TurnQueued { queue_position: 0 },
         }
         .to_value()?;
+        // Ownership §4: the child's bound facts, checked against every
+        // governing bound with the receipt.
+        let child = bounds::Child {
+            bound: planned.effective.bound().cloned(),
+            cwd: PathBuf::from(&cwd),
+            passthrough: !members.vendor_args.is_empty(),
+        };
         #[cfg(test)]
         self.hold(&self.faults.hold_receipt).await;
         let adopting = pending.take();
@@ -434,7 +442,7 @@ impl Engine {
         };
         let stored = match &parent {
             None => self.store.commit_keyed_spawn(record, key).await,
-            Some(parent) => match self.commit_child(record, key, parent).await {
+            Some(parent) => match self.commit_child(record, key, (parent, &child)).await {
                 Ok(stored) => stored,
                 Err(refused) => {
                     *pending = adopting;
@@ -454,18 +462,24 @@ impl Engine {
         }
         #[cfg(test)]
         self.hold(&self.faults.hold_published).await;
-        self.session_opened();
-        let slot = Slot::new(Head::new(Some(2)), std::sync::Weak::clone(&self.me));
-        lock(&self.sessions).insert(session.clone(), Arc::clone(&slot));
-        self.receipted(&session, turn, &slot);
-        // Ownership §6.3: the tree now has a queued turn.
-        if let Some(parent) = &parent {
-            self.arm_tree(&parent.root.root_id, parent.root.deadline_ms);
-        }
+        self.spawn_published(&session, turn, parent.as_ref());
         Ok(Receipted {
             receipt,
             enqueued: Some((session, turn)),
         })
+    }
+
+    /// A committed spawn, under admission: its session's lane slot, its
+    /// receipted first turn, and the tree's deadline timer (ownership §6.3:
+    /// the tree now has a queued turn).
+    fn spawn_published(&self, session: &SessionId, turn: TurnNumber, parent: Option<&Parent>) {
+        self.session_opened();
+        let slot = Slot::new(Head::new(Some(2)), std::sync::Weak::clone(&self.me));
+        lock(&self.sessions).insert(session.clone(), Arc::clone(&slot));
+        self.receipted(session, turn, &slot);
+        if let Some(parent) = parent {
+            self.arm_tree(&parent.root.root_id, parent.root.deadline_ms);
+        }
     }
 
     /// C1 §3.3: authenticates, replays a keyed retry, then commits the next
@@ -609,9 +623,21 @@ impl Engine {
             )?),
             None => effective,
         };
+        // Ownership §3.4, §4: a tree session's every resume, its bound
+        // given or inherited, is checked against every governing bound.
+        let tree = if snapshot.route.in_tree {
+            let child = bounds::Child {
+                bound: effective.bound().cloned(),
+                cwd: PathBuf::from(cwd.as_ref()),
+                passthrough: !frozen.vendor_args.is_empty(),
+            };
+            self.tree_turn(&session, child).await?
+        } else {
+            None
+        };
         let warnings = self.resume_warnings(&frozen);
         self.queue_turn(
-            session,
+            (session, tree),
             &snapshot,
             (prompt, effective, warnings),
             operation,
@@ -622,23 +648,22 @@ impl Engine {
 
     /// Commits the session's next turn `queued` with its frozen effective
     /// values, its `turn.queued` event at the shared head and any `op_key`
-    /// result, then returns the turn receipt.
+    /// result, then returns the turn receipt. A tree session's receipt
+    /// carries its tree checks (`tree`, ownership §3.4, §8.1).
     async fn queue_turn(
         &self,
-        session: SessionId,
+        (session, tree): (SessionId, Option<tree::TreeTurn>),
         snapshot: &SessionSnapshot,
         (prompt, effective, warnings): (Prompt, Effective, Vec<Warning>),
         operation: Option<(String, via_store::Identity)>,
         (admission, pending): (&Admission<'_>, &mut Option<BlobRef>),
     ) -> Result<Receipted, ApiError> {
-        let guard = if snapshot.route.in_tree {
-            self.tree_guard(&session).await?
-        } else {
-            None
-        };
         // Ownership §6.3: a tree with a deadline arms its timer with the turn.
         let deadline = snapshot.route.tree_deadline_ms;
-        let root = self.deadline_root(&session, deadline).await?;
+        let root = tree
+            .as_ref()
+            .filter(|_| deadline.is_some())
+            .map(|tree| tree.root().clone());
         let turn = TurnNumber::try_from(snapshot.turns + 1).map_err(|_| ApiError::STORE)?;
         let slot = self.slot_for(&session);
         let receipt = TurnReceipt {
@@ -681,18 +706,17 @@ impl Engine {
         };
         // Ownership §7.1, §8.1: a tree session's receipt carries its guard;
         // its refusal wrote nothing.
-        let committed = match guard {
+        let committed = match &tree {
             None => self.store.commit_resume(record).await,
-            Some(guard) => match self.store.commit_tree_resume(record, guard).await {
-                Ok(TreeReceipt::Committed(())) => Ok(()),
-                Ok(TreeReceipt::Refused(refusal)) => {
+            Some(tree) => match self.commit_tree_turn(record, (tree, deadline)).await {
+                Ok(committed) => committed,
+                Err(refused) => {
                     *pending = adopting;
                     drop(head);
                     drop(slot);
                     self.retire(&session);
-                    return Err(tree::resume_refused(refusal, deadline));
+                    return Err(refused);
                 }
-                Err(error) => Err(error),
             },
         };
         match self.receipt_reply(committed) {

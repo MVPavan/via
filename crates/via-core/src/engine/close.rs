@@ -9,8 +9,8 @@ use std::{
 
 use serde_json::Value;
 use via_store::{
-    CancelCause, CloseIntent, ClosedOutcome, ClosedRecord, ClosingRecord, KeyedOperation,
-    OperationVerb, StoreError,
+    CancelCause, CloseIntent, ClosedOutcome, ClosedRecord, ClosingOutcome, ClosingRecord,
+    KeyedOperation, OperationVerb, StoreError,
 };
 
 use super::drive::{Cancelled, Step};
@@ -112,7 +112,9 @@ impl Engine {
         }
         let durably_closing = snapshot.closing || lock(&self.closing).contains(&session);
         if !durably_closing {
-            // Step 6: `Closing` and the intent row in one transaction.
+            // Step 6: `Closing` and the intent row in one transaction;
+            // ownership §3.4: refused, with nothing written, while the
+            // session has open children.
             let committed = self
                 .store
                 .commit_closing(ClosingRecord {
@@ -120,9 +122,17 @@ impl Engine {
                     operation: operation.clone(),
                 })
                 .await;
-            if let Err(error) = committed {
-                drop(slot);
-                return Err(self.closing_failed(&session, &error, &admission));
+            match committed {
+                Ok(ClosingOutcome::Closing) => {}
+                Ok(ClosingOutcome::ChildrenOpen(open)) => {
+                    drop(slot);
+                    self.retire(&session);
+                    return Err(ApiError::children_open(open));
+                }
+                Err(error) => {
+                    drop(slot);
+                    return Err(self.closing_failed(&session, &error, &admission));
+                }
             }
         }
         // Step 7: publication and dispatcher start, atomically under

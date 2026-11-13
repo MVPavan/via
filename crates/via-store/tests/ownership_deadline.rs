@@ -13,10 +13,10 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use via_store::{
-    ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, EXPIRY_STOPPED, Node, ResumeRecord,
-    RootId, RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError, SubmissionGate,
-    SubmissionRecord, TerminalRecord, TreeGuard, TreeLimits, TreeOpIntent, TreeOpKind, TreeReceipt,
-    TreeRefusal, TurnNumber,
+    Bounds, ChildSpawn, CloseMode, ClosingRecord, DeadlineClock, EXPIRY_STOPPED, Node,
+    ResumeRecord, RootId, RootRecord, SessionId, SpawnRecord, Store, StoreClient, StoreError,
+    SubmissionGate, SubmissionRecord, TerminalRecord, TreeGuard, TreeLimits, TreeOpIntent,
+    TreeOpKind, TreeReceipt, TreeRefusal, TurnNumber,
 };
 
 #[path = "support/v10.rs"]
@@ -60,7 +60,7 @@ fn root_record(id: &str, hash: u8, deadline_ms: Option<i64>) -> RootRecord {
         label: None,
         limits: TreeLimits {
             max_children: 8,
-            max_depth: 1,
+            max_depth: 2,
         },
         deadline_ms,
         ceiling: None,
@@ -180,20 +180,34 @@ async fn spawn(
     id: &str,
     parent: Node,
 ) -> TreeReceipt<via_store::ReceiptRecord> {
+    let child = ChildSpawn {
+        parent,
+        ancestors: Vec::new(),
+        bounds: Bounds::Within,
+    };
+    spawn_child(client, id, child).await
+}
+
+async fn spawn_child(
+    client: &StoreClient,
+    id: &str,
+    child: ChildSpawn,
+) -> TreeReceipt<via_store::ReceiptRecord> {
     client
-        .commit_child_spawn(
-            spawn_record(id),
-            None,
-            ChildSpawn {
-                parent,
-                ancestors: Vec::new(),
-            },
-        )
+        .commit_child_spawn(spawn_record(id), None, child)
         .await
         .unwrap()
 }
 
 async fn resume(client: &StoreClient, id: &str) -> TreeReceipt<()> {
+    let guard = TreeGuard {
+        ancestors: Vec::new(),
+        bounds: Bounds::Within,
+    };
+    resume_guarded(client, id, guard).await
+}
+
+async fn resume_guarded(client: &StoreClient, id: &str, guard: TreeGuard) -> TreeReceipt<()> {
     client
         .commit_tree_resume(
             ResumeRecord {
@@ -204,9 +218,7 @@ async fn resume(client: &StoreClient, id: &str) -> TreeReceipt<()> {
                 event: event("turn.queued", 2),
                 operation: None,
             },
-            TreeGuard {
-                ancestors: Vec::new(),
-            },
+            guard,
         )
         .await
         .unwrap()
@@ -342,6 +354,52 @@ fn o5_receipts_read_the_clock_in_their_transactions_in_order() {
     fixture.at(DEADLINE_MS - 1);
     assert_eq!(refusal(&fixture.run(spawn(&client, X, root()))), None);
     assert_eq!(refusal(&fixture.run(resume(&client, A))), None);
+}
+
+/// Integration with O3 (ownership §3.3 order, §8.1): under a session
+/// parent, a receipt both past the deadline and refused by its bound
+/// verdict is `DeadlinePassed`, since the bound verdict comes last; before
+/// the deadline the same receipt is `BoundExceeded`. Both for a child spawn
+/// under `A` and for a resume of a child of `A`.
+#[test]
+fn o5_a_deadline_comes_before_the_bound_verdict_under_a_session_parent() {
+    const Y: &str = "s_yyyyyyyyyyyy";
+    let fixture = Fixture::new();
+    let client = fixture.client();
+    let parent = Node::Session(sid(A));
+    let child = |bounds| ChildSpawn {
+        parent: parent.clone(),
+        ancestors: vec![(sid(A), turn(1))],
+        bounds,
+    };
+    let guard = |bounds| TreeGuard {
+        ancestors: vec![(sid(A), turn(1))],
+        bounds,
+    };
+    assert!(matches!(
+        fixture.run(spawn_child(&client, X, child(Bounds::Within))),
+        TreeReceipt::Committed(_)
+    ));
+    assert_eq!(
+        refusal(&fixture.run(spawn_child(&client, Y, child(Bounds::Exceeded)))),
+        Some(TreeRefusal::BoundExceeded)
+    );
+    assert_eq!(
+        refusal(&fixture.run(resume_guarded(&client, X, guard(Bounds::Exceeded)))),
+        Some(TreeRefusal::BoundExceeded)
+    );
+    fixture.at(DEADLINE_MS);
+    assert_eq!(
+        refusal(&fixture.run(spawn_child(&client, Y, child(Bounds::Exceeded)))),
+        Some(TreeRefusal::DeadlinePassed)
+    );
+    assert_eq!(
+        refusal(&fixture.run(resume_guarded(&client, X, guard(Bounds::Exceeded)))),
+        Some(TreeRefusal::DeadlinePassed)
+    );
+    let sessions: i64 = fixture.query("SELECT count(*) FROM sessions");
+    let turns: i64 = fixture.query("SELECT count(*) FROM turns");
+    assert_eq!((sessions, turns), (4, 4), "refusals wrote nothing");
 }
 
 /// Ownership §6.3: at or past the deadline, the expiry batch commits a

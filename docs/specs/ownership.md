@@ -57,7 +57,8 @@ themselves, with a fixed scan bound (§3.11), not from closed history.
 
 > **Moved to C1 (O2, via-dz3.2):** the root handle's authority over its
 > children, `parent_handle` and the credential-sensitive retry identity
-> (C1 §2, §3.2). Ancestor sessions' handles land with session parents (O3).
+> (C1 §2, §3.2). **Moved to C1 §2 (O3, via-dz3.3):** ancestor sessions'
+> handles across levels.
 
 - **Own handle.** As today, a session's handle authorizes `resume`, `steer`,
   `cancel` and `close` of that session.
@@ -116,9 +117,8 @@ of `session` and `root`; both or neither is `invalid_params`.
 ### 3.2 `root/open`
 
 > **Moved to C1 §3.15 (O2, via-dz3.2)** with `label`, `limits` and the key;
-> `deadline_ms` moved in O5 (via-dz3.4). Still here until they land:
-> `ceiling` and `max_depth` above 1 (O3); C1 refuses them as
-> `invalid_params`.
+> `ceiling` and `max_depth` up to 4 with O3 (via-dz3.3); `deadline_ms`
+> with O5 (via-dz3.4).
 
 CLI: `via root open [--label L] [--max-children N] [--max-depth N]
 [--deadline-ms N] [--ceiling-bound B [--ceiling-allow-dir D]…
@@ -158,9 +158,9 @@ hash, key) before the reply. Errors: `invalid_params`, `store_error`,
 ### 3.3 `spawn` with a parent
 
 > **Moved to C1 §3.2 (O2, via-dz3.2)** for a root `parent`: checks 1 and
-> 4, the receipt members; check 2 and `effective.tree_deadline_at` in O5
-> (via-dz3.4). Still here: a session `parent` (O3, refused in C1), depth
-> above 1 and bounds (O3).
+> 4, the receipt members; a session `parent`, checks 3 and 5 with O3
+> (via-dz3.3); check 2 and `effective.tree_deadline_at` with O5
+> (via-dz3.4).
 
 New params: `parent?` (`s_…` or `r_…`) and `parent_handle?` (required with
 `parent`, else `invalid_params`; CLI `--parent-handle-file F` or
@@ -185,6 +185,11 @@ The receipt gains `parent`, `root` and `depth`; `effective` gains
 `tree_deadline_at` (nullable). Nothing is inherited from the parent (§9).
 
 ### 3.4 Changes to `resume`, `steer`, `cancel` and `close`
+
+> **Moved to C1 §2, §3.3 and §3.6 (O3, via-dz3.3):** authority, the
+> resume bound re-check, `children_open` and the close result members.
+> The tree deadline to C1 §3.3 with O5 (via-dz3.4). Still here: the
+> tree-operation refusals (O4).
 
 - Authority per §2; key replay before the checks below.
 - `resume` of a child rechecks bounds (§4) against every ancestor's current
@@ -233,7 +238,8 @@ Params: `parent` (`s_…` or `r_…`), `after?` (default: the current
 
 ### 3.6 `mailbox/ack`
 
-> **Moved to C1 §3.17 (O2, via-dz3.2).** Ancestor handles land with O3.
+> **Moved to C1 §3.17 (O2, via-dz3.2);** ancestor handles with O3
+> (via-dz3.3).
 
 CLI: `via mailbox ack ID --through N [--handle-file F]`
 
@@ -497,8 +503,8 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 > **Moved to C1 §8.1 (O2, via-dz3.2):** `root_not_found`, `tree_limit`,
 > `tree_deadline_passed` (in force since O5) and the reused kinds;
-> `deadline_tree` to C1 §8.2 (O5, via-dz3.4). Still here:
-> `bound_exceeds_parent` (O3), `children_open` (O3).
+> `bound_exceeds_parent`, `children_open` and `parent_changed` with O3
+> (via-dz3.3); `deadline_tree` to C1 §8.2 (O5, via-dz3.4).
 
 | Code | `kind` | When |
 |---|---|---|
@@ -516,6 +522,8 @@ failure class `deadline_tree` (§6.3). Enums decode unknown values as today
 (C1 §1).
 
 ## 4. Bounds: child ≤ every ancestor
+
+> **Moved to C1 §4.3 (O3, via-dz3.3).**
 
 **Governing bounds** of a child: the current bound of every ancestor
 session (its latest accepted turn's effective bound, queued turns included:
@@ -841,6 +849,11 @@ restart either replay it or prove it moot.
 
 ### 8.1 Atomic claims at spawn and resume
 
+> **Moved to C1 §3.2 and §4.3 (O3, via-dz3.3)** for the parent, depth,
+> fan-out, tree-size and bound checks and the expected-version guard; the
+> deadline check with O5 (via-dz3.4), C1 §3.2 and §3.3. Still here: the
+> tree-operation checks (O4).
+
 The receipt transaction re-reads, under the single writer, the parent's open
 state, the open tree operation of the tree, the parent's open children, the
 tree's open sessions and the root's deadline, and commits only if all pass:
@@ -924,6 +937,8 @@ a deadline that passes while the daemon is down is applied at the next
 start.
 
 ### 8.6 Forced daemon stop
+
+> **Moved to C1 §3.14 (O3, via-dz3.3).**
 
 `--force` closes, as today, every session with unfinished work, ignoring
 `children_open` so the daemon can stop. A parent closed this way keeps its
