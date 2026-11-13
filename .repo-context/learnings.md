@@ -167,3 +167,7 @@ in the design record (`docs/`), not here.
   In a fresh worktree, build the workspace first (`cargo build --workspace`
   or a workspace nextest run): with no `via` binary every driven case fails
   fast with `1 uncertain anchors` (via-daz, 2026-11-13).
+- One full gate (dev, `test-failpoints` and release profiles) leaves 45–75 GB in a worktree's
+  `target/`. Run `cargo clean` in a worktree as soon as its branch merges, and in the main
+  checkout after a merged-result gate. Keep the daemon binary as a copy outside `target/`, so a
+  clean never removes a running daemon's executable.
