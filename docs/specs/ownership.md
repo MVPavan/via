@@ -115,9 +115,10 @@ of `session` and `root`; both or neither is `invalid_params`.
 
 ### 3.2 `root/open`
 
-> **Moved to C1 §3.15 (O2, via-dz3.2)** with `label`, `limits` and the key.
-> Still here until they land: `deadline_ms` (O5), `ceiling` and `max_depth`
-> above 1 (O3); C1 refuses them as `invalid_params`.
+> **Moved to C1 §3.15 (O2, via-dz3.2)** with `label`, `limits` and the key;
+> `deadline_ms` moved in O5 (via-dz3.4). Still here until they land:
+> `ceiling` and `max_depth` above 1 (O3); C1 refuses them as
+> `invalid_params`.
 
 CLI: `via root open [--label L] [--max-children N] [--max-depth N]
 [--deadline-ms N] [--ceiling-bound B [--ceiling-allow-dir D]…
@@ -157,8 +158,9 @@ hash, key) before the reply. Errors: `invalid_params`, `store_error`,
 ### 3.3 `spawn` with a parent
 
 > **Moved to C1 §3.2 (O2, via-dz3.2)** for a root `parent`: checks 1 and
-> 4, the receipt members. Still here: a session `parent` (O3, refused in
-> C1), the deadline check (O5), depth above 1 and bounds (O3).
+> 4, the receipt members; check 2 and `effective.tree_deadline_at` in O5
+> (via-dz3.4). Still here: a session `parent` (O3, refused in C1), depth
+> above 1 and bounds (O3).
 
 New params: `parent?` (`s_…` or `r_…`) and `parent_handle?` (required with
 `parent`, else `invalid_params`; CLI `--parent-handle-file F` or
@@ -494,8 +496,9 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 ### 3.12 New error kinds
 
 > **Moved to C1 §8.1 (O2, via-dz3.2):** `root_not_found`, `tree_limit`,
-> `tree_deadline_passed` (reserved) and the reused kinds. Still here:
-> `bound_exceeds_parent` (O3), `children_open` (O3), `deadline_tree` (O5).
+> `tree_deadline_passed` (in force since O5) and the reused kinds;
+> `deadline_tree` to C1 §8.2 (O5, via-dz3.4). Still here:
+> `bound_exceeds_parent` (O3), `children_open` (O3).
 
 | Code | `kind` | When |
 |---|---|---|
@@ -666,6 +669,11 @@ targets are at most 256 sessions and 2,304 turns. Limits are set once at
 design.
 
 ### 6.3 Aggregate deadline
+
+> **Moved to C1 §3.15, §7.2, §7.6 and §8.2 and runtime §6, §8 (O5,
+> via-dz3.4).** Still here until they land: a covering tree cancel or close
+> winning over expiry, live and at restart (O4; the Store's expiry batch
+> already refuses under an open operation), and disarming at root close.
 
 `deadline_at` is absolute, stored on the root and immutable, so it survives
 retries, resumes, replacement sessions and restarts. It cannot be extended,
@@ -877,7 +885,8 @@ re-reads and re-checks once; a second conflict is `admission_refused`
      `closing` marks still in place.
 3. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,
    queued turns without submission and without a durable stop (§6.3) fail
-   `deadline_tree`, with notices.
+   `deadline_tree`, with notices. *Moved to runtime §8 (O5, via-dz3.4),
+   with step 5's timers; it follows step 2 once O4 lands.*
 4. The existing queued pass and completion of sessions left `closing`,
    **excluding** every session that is a target **or the selected node** of
    a tree close (open, or completed in step 2). Queued turns cancelled or

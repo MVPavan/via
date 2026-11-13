@@ -14,8 +14,8 @@ use super::{
         ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope,
         MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey, RootRecord,
         RootRow, RootState, RootStatus, SessionEdge, SessionTree, SessionTreeStatus, StoredRootKey,
-        TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind,
-        TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
+        SubmissionGate, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey,
+        TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
     },
 };
 use crate::{Node, RootId};
@@ -314,6 +314,56 @@ pub(super) fn check_tree_resume(
         return Ok(Some(TreeRefusal::DeadlinePassed));
     }
     check_ancestors(tx, &ancestors, &guard.ancestors)
+}
+
+/// The submission gate (§3.8, §6.3), inside the submission transaction: a
+/// tree turn submitted at or after its tree's deadline, at `now` (Unix ms),
+/// is refused. O4 adds the `closing` and open-operation conditions here.
+pub(super) fn submission_gate(
+    tx: &rusqlite::Transaction<'_>,
+    session: &SessionId,
+    now: i64,
+) -> Result<Option<SubmissionGate>, StoreError> {
+    let deadline: Option<i64> = tx
+        .query_row(
+            "SELECT r.deadline_ms FROM sessions s JOIN roots r ON r.id=s.tree_root WHERE s.id=?1",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .flatten();
+    Ok(deadline
+        .is_some_and(|deadline| now >= deadline)
+        .then_some(SubmissionGate::TreeDeadline))
+}
+
+/// Whether a durable stop intent holds a tree session's queued turns
+/// against expiry (§6.3): the session is `closing` or closed, or an open
+/// tree operation stops its turns (one on the root or an ancestor, or a
+/// close of the session itself; a cancel's node keeps its own turns). A
+/// session outside every tree has no deadline: a constraint failure.
+pub(super) fn expiry_stopped(
+    tx: &rusqlite::Transaction<'_>,
+    session: &SessionId,
+) -> Result<bool, StoreError> {
+    let (state, admission, root): (String, String, Option<String>) = tx
+        .query_row(
+            "SELECT state,admission,tree_root FROM sessions WHERE id=?1",
+            [session.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or(StoreError::Constraint("session does not exist"))?;
+    let root = root.ok_or(StoreError::Constraint(
+        "a session outside any tree has no tree deadline",
+    ))?;
+    if state == "closed" || admission == "closing" {
+        return Ok(true);
+    }
+    let ancestors = session_ancestors(tx, session.as_str())?;
+    operation_covers_resume(tx, &root, session, &ancestors)
 }
 
 /// Appends a turn's notice with its terminal or revision (§5.1, §7.1),

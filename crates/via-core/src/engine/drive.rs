@@ -15,7 +15,7 @@ use via_adapters::{
 };
 use via_store::{
     AcceptanceRecord, CancelCause, Prompt, QueuedTurn, StepRow, StepsRecord, StoreError,
-    SubmissionRecord, TerminalExtras, TerminalRecord,
+    SubmissionGate, SubmissionRecord, TerminalExtras, TerminalRecord,
 };
 
 use super::batch::AffectedTurn;
@@ -86,6 +86,10 @@ pub(super) enum SubmitFailure {
     /// the same write, and no Store write failed (design §7.3). No
     /// queueing when Store itself could not parse the row.
     Corrupt(Option<Queueing>),
+    /// The submission gate refused the turn (ownership §3.8, §6.3):
+    /// nothing was written and no Store write failed; its cancellation
+    /// owner, the dispatcher, resolves it.
+    Gated(SubmissionGate, Queueing),
 }
 
 /// A queued turn's dispatch decision from its predecessors' durable state.
@@ -331,7 +335,10 @@ impl Engine {
                     self.dispatcher_cancel(&slot, &session, turn).await
                 }
                 // Another owner holds the head: its pop or rollback wakes us.
-                Front::Turn(_, Claim::Cancelling(Owner::Request) | Claim::Claimed) => Step::Wait,
+                Front::Turn(
+                    _,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry) | Claim::Claimed,
+                ) => Step::Wait,
             };
             match step {
                 Step::Next => {
@@ -1018,7 +1025,9 @@ impl Engine {
         let started = self.started((&session, turn), (queued, &effective), (submitted, clock));
         // Design §2 [r1.11]: both deadlines run from the submission clock.
         let origin = tokio::time::Instant::from_std(clock);
-        let (deadline, deadline_at) = wall_deadline(&effective, origin, submitted);
+        let frozen = &started.plan.frozen;
+        let (deadline, deadline_at, clamped) =
+            self.tree_clamp(wall_deadline(&effective, origin, submitted), frozen);
         let (mut record, activity, (route_stop, orders)) =
             start_turn(slot, (&session, turn), deadline.instant(), lane, uncertain);
         let mut control = Control {
@@ -1073,7 +1082,7 @@ impl Engine {
             order.as_ref(),
             deadline.instant(),
         );
-        let mut terminal = disposed.terminal;
+        let mut terminal = super::deadline::clamped(disposed.terminal, clamped);
         if let Some((outcome, cleanup)) = disposed.stop {
             let requested_at = if let Some(order) = &order {
                 order.requested_at.clone()
@@ -1186,7 +1195,7 @@ impl Engine {
     /// `cancel_queued`'s reads: the turn's queueing, then the settled
     /// session head; `None` when one fails. Store's read reply reports a
     /// corrupt one (design §7.1).
-    async fn cancel_reads(
+    pub(super) async fn cancel_reads(
         &self,
         slot: &Slot,
         session: &SessionId,
@@ -1310,7 +1319,8 @@ impl Engine {
             Err(unended) => {
                 let outcome = unended.outcome;
                 let site = match owner {
-                    Owner::Request => FailureSite::RequestCancel,
+                    // Expiry commits through `deadline.rs`, never here.
+                    Owner::Request | Owner::Expiry => FailureSite::RequestCancel,
                     // The retry failed, or the first write was uncertain.
                     Owner::Dispatcher => FailureSite::Resolution,
                 };
@@ -2719,11 +2729,13 @@ impl Engine {
         }
         // Sol r2 #5: held through the publication below, on every path.
         let _selection = slot.selection.lock().await;
+        let now = self.trees.now_ms();
         let submitted = match read {
             Some(read) => {
-                Self::commit_read_submission(&self.store, (session, turn), &slot.head, read).await
+                Self::commit_read_submission(&self.store, (session, turn), &slot.head, (read, now))
+                    .await
             }
-            None => Self::commit_submission(&self.store, session, turn, &slot.head).await,
+            None => Self::commit_submission(&self.store, session, turn, &slot.head, now).await,
         };
         #[cfg(test)]
         if submitted.is_ok()
@@ -2776,18 +2788,20 @@ impl Engine {
         session: &SessionId,
         turn: TurnNumber,
         head: &Head,
+        now_ms: i64,
     ) -> Result<Submission, SubmitFailure> {
         let read = journal.queued_turn(session, turn).await;
-        Self::commit_read_submission(journal, (session, turn), head, read).await
+        Self::commit_read_submission(journal, (session, turn), head, (read, now_ms)).await
     }
 
     /// [`Self::commit_submission`] from the queued row's `read`, already
-    /// made (x.3.2 X0 item 0).
+    /// made (x.3.2 X0 item 0), with the submission gate at `now_ms` on the
+    /// tree clock (ownership §3.8).
     async fn commit_read_submission(
         journal: &impl TurnJournal,
         (session, turn): (&SessionId, TurnNumber),
         head: &Head,
-        read: QueuedRead,
+        (read, now_ms): (QueuedRead, i64),
     ) -> Result<Submission, SubmitFailure> {
         let mut queued = match read {
             Ok(Some(queued)) => queued,
@@ -2837,15 +2851,23 @@ impl Engine {
         .to_value()
         .map_err(|_| SubmitFailure::NotCommitted(queueing(&queued)))?;
         let committed = journal
-            .commit_submission(SubmissionRecord {
-                session_id: session.clone(),
-                turn,
-                event,
-            })
+            .commit_submission(
+                SubmissionRecord {
+                    session_id: session.clone(),
+                    turn,
+                    event,
+                },
+                now_ms,
+            )
             .await;
         match committed {
             Ok(()) => head.committed(1),
             Err(error) => {
+                // Ownership §3.8: refused, nothing written; not a Store failure.
+                if let Some(gate) = SubmissionGate::of(&error) {
+                    drop(head);
+                    return Err(SubmitFailure::Gated(gate, queueing(&queued)));
+                }
                 let outcome = WriteOutcome::of(&error);
                 if outcome.head_unknown() {
                     head.lost();

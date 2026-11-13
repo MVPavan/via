@@ -22,6 +22,7 @@ use via_store::{Store, StoreClient, StoreLock};
 mod batch;
 mod close;
 mod control;
+mod deadline;
 mod drive;
 mod final_text;
 mod journal;
@@ -172,6 +173,8 @@ pub struct Engine {
     /// work ends, so diagnostics hold at most [`DIAGNOSTIC_STEPS`] of the
     /// Store's blob-step slots and turn work keeps the rest.
     diagnostics: Arc<tokio::sync::Semaphore>,
+    /// The tree clock and the live tree-deadline timers (ownership §6.3).
+    trees: deadline::Trees,
     /// Test-only in-process Store fault backend; production builds have none.
     #[cfg(test)]
     faults: Faults,
@@ -456,6 +459,7 @@ impl Engine {
             open_sessions: AtomicUsize::new(open_sessions),
             data_size: tokio::sync::Mutex::new(None),
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
+            trees: deadline::Trees::new(),
             #[cfg(test)]
             faults: Faults::default(),
         }))

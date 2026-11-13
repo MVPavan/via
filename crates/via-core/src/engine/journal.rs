@@ -29,10 +29,12 @@ use crate::{ApiError, SessionId, TurnNumber, TurnState};
 /// Core's narrow Store port for one turn: `StoreClient` in production, a closed
 /// fault backend in unit tests.
 pub(super) trait TurnJournal: Sync {
-    /// Commits submission intent with `turn.submitted`.
+    /// Commits submission intent with `turn.submitted`, after the
+    /// submission gate at `now_ms` on the tree clock (ownership §3.8).
     fn commit_submission(
         &self,
         record: SubmissionRecord,
+        now_ms: i64,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Commits one event of a running turn.
     fn commit_event(
@@ -93,8 +95,12 @@ pub(super) trait TurnJournal: Sync {
 }
 
 impl TurnJournal for StoreClient {
-    async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
-        Self::commit_submission(self, record).await
+    async fn commit_submission(
+        &self,
+        record: SubmissionRecord,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        Self::commit_gated_submission(self, record, now_ms).await
     }
 
     async fn commit_event(&self, record: EventRecord) -> Result<(), StoreError> {
@@ -269,6 +275,9 @@ pub(super) struct Unresolved {
     /// Changed after each [`Self::fail`]: a turn recorded unpersisted is
     /// no Store commit, so a waiter re-reads on this too (design §4.1).
     failures: watch::Sender<u64>,
+    /// Changed after each [`Self::resolve`]: a tree's deadline timer
+    /// re-reads whether its tree settled (ownership §6.3).
+    resolved: watch::Sender<u64>,
 }
 
 impl Unresolved {
@@ -293,6 +302,13 @@ impl Unresolved {
     /// Forgets a turn whose terminal is known committed.
     pub(super) fn resolve(&self, session: &SessionId, turn: TurnNumber) {
         lock(&self.entries).remove(&(session.clone(), turn));
+        self.resolved
+            .send_modify(|count| *count = count.wrapping_add(1));
+    }
+
+    /// Subscribes to [`Self::resolve`]'s changes.
+    pub(super) fn subscribe_resolved(&self) -> watch::Receiver<u64> {
+        self.resolved.subscribe()
     }
 
     /// Whether another turn of `session` than `turn` is still unresolved.

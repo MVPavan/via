@@ -595,6 +595,9 @@ struct RootOpenArgs {
     /// Deepest level of child sessions (default 1)
     #[arg(long, value_name = "N")]
     max_depth: Option<u32>,
+    /// Aggregate deadline of the whole tree, in milliseconds from now
+    #[arg(long, value_name = "N")]
+    deadline_ms: Option<u64>,
     /// Key that makes a retried open return the original receipt
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
@@ -969,6 +972,9 @@ fn root_open(args: RootOpenArgs) -> anyhow::Result<i32> {
             limits["max_depth"] = Value::from(max);
         }
         params["limits"] = limits;
+    }
+    if let Some(deadline) = args.deadline_ms {
+        params["deadline_ms"] = Value::from(deadline);
     }
     if let Some(key) = args.idempotency_key {
         params["idempotency_key"] = Value::String(key);

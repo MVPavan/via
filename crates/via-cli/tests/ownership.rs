@@ -949,10 +949,11 @@ fn o2_root_handle_authority() -> TestResult {
     })
 }
 
-/// Ownership O2 scope: `deadline_ms`, `ceiling` and `max_depth` above 1 are
-/// refused until O5 and O3, as is a session `parent`; a parent is checked
-/// before anything is written or read (§2 order: parse, parent exists,
-/// handle, then the instructions file).
+/// Ownership O2 scope: `ceiling` and `max_depth` above 1 are refused until
+/// their slices, as is a session `parent`, and a `deadline_ms` that is not
+/// positive since O5; a parent is checked before anything is written or
+/// read (§2 order: parse, parent exists, handle, then the instructions
+/// file).
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -977,7 +978,7 @@ fn o2_refusals_until_their_slice() -> TestResult {
         let cases = [
             (
                 "root/open",
-                json!({"handle":ROOT_HANDLE,"deadline_ms":60000}),
+                json!({"handle":ROOT_HANDLE,"deadline_ms":0}),
                 "invalid_params",
                 "deadline_ms",
             ),
@@ -1063,5 +1064,100 @@ fn o2_refusals_until_their_slice() -> TestResult {
                 && sandbox.count("SELECT count(*) FROM roots")? == 1,
             || "a refused request wrote".to_owned(),
         )
+    })
+}
+
+/// A fake script for turn 1 of `prompt`: accepted, then the agent hangs
+/// until Core's deadline ends the turn.
+fn hangs(prompt: &str) -> Value {
+    json!({"expected_request":{"type":"start","turn":1,"prompt":prompt},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":"fake-turn-1"}},
+        {"action":"hang"}]})
+}
+
+/// Roadmap O5 (ownership §6.3): a running child ends `failed(deadline_tree)`
+/// with `cancel` filled when its tree's deadline is earlier than its own
+/// wall deadline, and `deadline_wall` when its own is earlier; the root's
+/// receipt gives its `deadline_at` and the child's receipt the same
+/// `effective.tree_deadline_at`; the notice carries the class.
+#[test]
+fn o5_a_running_child_is_clamped_to_its_tree_deadline() -> TestResult {
+    let scripts = [hangs("tree"), hangs("wall")];
+    scenario("o5_clamp", &fixture(&scripts), |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let file = handle_file(sandbox, ROOT_HANDLE)?;
+        let mut children = Vec::new();
+        for (prompt, tree_ms, handle, wall) in [
+            ("tree", "3000", A_HANDLE, None),
+            ("wall", "600000", B_HANDLE, Some("1500")),
+        ] {
+            let root = cli(
+                sandbox,
+                evidence,
+                &format!("root_open_{prompt}"),
+                &[
+                    "root",
+                    "open",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--deadline-ms",
+                    tree_ms,
+                    "--json",
+                ],
+            )?;
+            let root_id = text(&root, "root_id")?;
+            let deadline_at = text(&root, "deadline_at")?;
+            let mut args = vec![
+                "spawn",
+                "--harness",
+                "fake",
+                "--model",
+                "fake",
+                "--prompt",
+                prompt,
+                "--handle",
+                handle,
+                "--parent",
+                &root_id,
+                "--parent-handle-file",
+                &file,
+                "--background",
+                "--json",
+            ];
+            if let Some(wall) = wall {
+                args.extend(["--wall-ms", wall]);
+            }
+            let receipt = cli(sandbox, evidence, &format!("spawn_{prompt}"), &args)?;
+            check(
+                receipt["effective"]["tree_deadline_at"] == deadline_at.as_str(),
+                || format!("{prompt}: tree_deadline_at is not {deadline_at}: {receipt}"),
+            )?;
+            children.push((prompt, root_id, text(&receipt, "turn")?));
+        }
+        for (prompt, root_id, address) in &children {
+            let envelope = wait(sandbox, evidence, address, "failed")?;
+            let class = if *prompt == "tree" {
+                "deadline_tree"
+            } else {
+                "deadline_wall"
+            };
+            check(
+                envelope["failure"]["class"] == class && envelope["cancel"].is_object(),
+                || format!("{prompt}: expected {class} with cancel: {envelope}"),
+            )?;
+            let page = mailbox(
+                sandbox,
+                evidence,
+                &format!("mailbox_{prompt}"),
+                root_id,
+                &[],
+            )?;
+            check(
+                page["notices"].as_array().map(Vec::len) == Some(1)
+                    && page["notices"][0]["failure_class"] == class,
+                || format!("{prompt}: expected one {class} notice: {page}"),
+            )?;
+        }
+        notices_match_terminals(sandbox)
     })
 }

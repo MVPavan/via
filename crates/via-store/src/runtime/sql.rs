@@ -20,13 +20,13 @@ use super::{
     steer::{
         commit_steer_intent, commit_steer_outcome, record_steer_outcome, resolve_steer_intents,
     },
-    tree::{ChildSpawn, TreeGuard},
+    tree::{ChildSpawn, EXPIRY_STOPPED, TreeGuard},
     tree_sql::{
         append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
-        commit_tree_op_escalation, read_cleanup_evidence, read_mail_page, read_open_tree_ops,
-        read_root, read_root_key, read_root_status, read_session_tree, read_session_tree_status,
-        read_tree_op,
+        commit_tree_op_escalation, expiry_stopped, read_cleanup_evidence, read_mail_page,
+        read_open_tree_ops, read_root, read_root_key, read_root_status, read_session_tree,
+        read_session_tree_status, read_tree_op, submission_gate,
     },
 };
 use crate::{
@@ -420,6 +420,7 @@ impl Command {
             | Self::SteerOutcome(..)
             | Self::SteerIntentsResolved(..)
             | Self::SubmitFailed(..)
+            | Self::TreeExpiry(..)
             | Self::FailureResolution(..)
             | Self::ClosingTerminal(..)
             | Self::SessionClosed(..)
@@ -593,6 +594,7 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         | Command::SteerOutcome(..)
         | Command::SteerIntentsResolved(..)
         | Command::SubmitFailed(..)
+        | Command::TreeExpiry(..)
         | Command::FailureResolution(..)
         | Command::AnchorIntent(..)
         | Command::AnchorIdentified(..)
@@ -719,7 +721,9 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
             reply!(reply, commit_tree_op_done(conn, op, &result, done));
         }
         Command::RootClosed(closure, reply) => reply!(reply, commit_root_closed(conn, &closure)),
-        Command::Submission(record, reply) => reply!(reply, commit_submission(conn, &record)),
+        Command::Submission(record, now, reply) => {
+            reply!(reply, commit_submission(conn, &record, now));
+        }
         Command::Acceptance(record, reply) => reply!(reply, commit_acceptance(conn, &record)),
         Command::Event(record, reply) => reply!(reply, commit_event(conn, &record)),
         Command::SessionEvent(record, reply) => {
@@ -750,6 +754,7 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
             reply!(reply, commit_steer_outcome(conn, &session, &outcome));
         }
         Command::SubmitFailed(record, reply) => reply!(reply, commit_submit_failed(conn, &record)),
+        Command::TreeExpiry(record, reply) => reply!(reply, commit_tree_expiry(conn, &record)),
         Command::FailureResolution(record, reply) => {
             reply!(reply, commit_failure_resolution(conn, &record));
         }
@@ -1215,9 +1220,9 @@ fn read_keyed_operation(
 const ROUTE_COLUMNS: &str = "harness,json_extract(receipt,'$.route'),
     coalesce(adapter_version,json_extract(receipt,'$.adapter_version')),
     vendor_session_id,transcript_hint,params,json_extract(receipt,'$.capabilities'),
-    label,tree_root IS NOT NULL";
+    label,tree_root IS NOT NULL,(SELECT deadline_ms FROM roots WHERE roots.id=tree_root)";
 
-/// The route identity read at `first` and the eight columns after it.
+/// The route identity read at `first` and the nine columns after it.
 fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRoute> {
     Ok(SessionRoute {
         harness: row.get(first)?,
@@ -1229,6 +1234,7 @@ fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRo
         capabilities: row.get(first + 6)?,
         label: row.get(first + 7)?,
         in_tree: row.get(first + 8)?,
+        tree_deadline_ms: row.get(first + 9)?,
     })
 }
 
@@ -1435,12 +1441,22 @@ fn read_next_seq(conn: &Connection, session: &SessionId) -> Result<Option<u64>, 
         .transpose()
 }
 
-fn commit_submission(conn: &mut Connection, record: &SubmissionRecord) -> Result<(), StoreError> {
+/// Commits submission intent with `turn.submitted`, after the submission
+/// gate at `now`, Unix ms (ownership §3.8): a refused turn stays `queued`
+/// and nothing is written.
+fn commit_submission(
+    conn: &mut Connection,
+    record: &SubmissionRecord,
+    now: i64,
+) -> Result<(), StoreError> {
     let session = &record.session_id;
     let at = event_at(&record.event)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
+    if let Some(gate) = submission_gate(&tx, session, now)? {
+        return Err(StoreError::Refused(gate.reason()));
+    }
     // Design §7.1: the turn's evidence folder, relative to the State
     // directory, commits with `turn.submitted`.
     let changed = tx
@@ -1778,6 +1794,49 @@ fn commit_terminal(
     });
     commit(tx)?;
     Ok(closed)
+}
+
+/// Commits a tree turn's expiry `queued → failed(deadline_tree)` with its
+/// `turn.ended` and notice (ownership §6.3), unless a durable stop intent
+/// holds it ([`expiry_stopped`]): then nothing is written and the refusal
+/// is [`EXPIRY_STOPPED`]. Only a turn never submitted expires.
+fn commit_tree_expiry(conn: &mut Connection, record: &TerminalRecord) -> Result<(), StoreError> {
+    if record.envelope.get("state").and_then(Value::as_str) != Some("failed") {
+        return Err(StoreError::Constraint("an expired turn ends failed"));
+    }
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_error)?;
+    if expiry_stopped(&tx, &record.session_id)? {
+        return Err(StoreError::Refused(EXPIRY_STOPPED));
+    }
+    let ended_seq = i64::try_from(seq(&record.event)?)
+        .map_err(|_| StoreError::Constraint("event sequence too large"))?;
+    let changed = tx
+        .execute(
+            "UPDATE turns SET state='failed',envelope=?3,ended_seq=?4
+             WHERE session_id=?1 AND number=?2 AND state='queued' AND submitted_at IS NULL",
+            params![
+                record.session_id.as_str(),
+                record.turn.get(),
+                json(&record.envelope)?,
+                ended_seq
+            ],
+        )
+        .map_err(sql_error)?;
+    if changed != 1 {
+        return Err(StoreError::Constraint("turn is not queued"));
+    }
+    insert_event(&tx, &record.session_id, &record.event)?;
+    append_notice(
+        &tx,
+        (&record.session_id, record.turn),
+        envelope_revision(&record.envelope)?,
+        record.notice.as_ref(),
+        event_at(&record.event)?,
+    )?;
+    update_session_state(&tx, &record.session_id, false)?;
+    commit(tx)
 }
 
 fn turn_state(

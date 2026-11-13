@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 
 use super::{
     Command, Identity, ReceiptRecord, ResumeRecord, SessionId, SpawnKey, SpawnRecord, StoreClient,
-    StoreError, TurnNumber, Value, encoded, oneshot,
+    StoreError, TerminalRecord, TurnNumber, Value, encoded, oneshot,
 };
 use crate::{Node, RootId};
 
@@ -224,6 +224,42 @@ pub enum TreeRefusal {
     /// (§8.1: Core re-checks once, then `parent_changed`).
     AncestorChanged,
 }
+
+/// Why the submission transaction refused a queued turn (ownership §3.8,
+/// §6.3): known not committed, and not a Store failure. The turn stays
+/// `queued`; its cancellation owner settles it. Ownership O4 adds the
+/// `closing` and open-operation conditions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionGate {
+    /// The submission is at or after its tree's `deadline_at`: the turn
+    /// ends `failed(deadline_tree)`.
+    TreeDeadline,
+}
+
+impl SubmissionGate {
+    /// The [`StoreError::Refused`] reason the gate is reported with.
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::TreeDeadline => "the tree's deadline has passed",
+        }
+    }
+
+    /// The gate a submission's error reports, if it is one.
+    #[must_use]
+    pub fn of(error: &StoreError) -> Option<Self> {
+        if let StoreError::Refused(reason) = error
+            && *reason == Self::TreeDeadline.reason()
+        {
+            return Some(Self::TreeDeadline);
+        }
+        None
+    }
+}
+
+/// [`StoreClient::commit_tree_expiry`]'s refusal reason: a durable stop
+/// intent holds the turn (ownership §6.3), so its stop's owner settles it.
+pub const EXPIRY_STOPPED: &str = "a stop intent holds the turn";
 
 /// A tree receipt batch's outcome.
 #[derive(Debug)]
@@ -541,6 +577,21 @@ impl StoreClient {
     ) -> Result<TreeReceipt<()>, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Resume(record, Some(guard), reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Commits a tree turn's expiry at its tree's deadline (ownership
+    /// §6.3): `queued → failed(deadline_tree)` for a turn never submitted,
+    /// with its `turn.ended` and its notice, in one transaction and with no
+    /// vendor I/O. A turn whose session is `closing` or closed, or lies in
+    /// the subtree an open tree operation stops (a cancel or close on the
+    /// root or an ancestor, or a close of the session itself), is refused
+    /// [`StoreError::Refused`] with [`EXPIRY_STOPPED`], nothing written:
+    /// the stop intent wins and its owner settles the turn. The caller
+    /// decides that the deadline has passed.
+    pub async fn commit_tree_expiry(&self, record: TerminalRecord) -> Result<(), StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TreeExpiry(record, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 

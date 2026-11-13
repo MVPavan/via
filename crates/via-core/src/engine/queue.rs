@@ -67,6 +67,8 @@ pub(super) enum Owner {
     Request,
     /// The dispatcher: a rollback with an order, the close pass or force.
     Dispatcher,
+    /// The tree's deadline timer, from `Waiting` only (ownership §6.3).
+    Expiry,
 }
 
 /// A queue entry's claim (design §3.1). Claims move only under slot state,
@@ -843,8 +845,10 @@ impl Slot {
             let mut state = lock(&self.state);
             if let Some(entry) = state.entry(turn) {
                 entry.outcome.send_replace(Some(outcome));
-                let rollback = entry.claim == Claim::Cancelling(Owner::Request)
-                    && outcome != QueuedOutcome::Uncertain;
+                let rollback = matches!(
+                    entry.claim,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry)
+                ) && outcome != QueuedOutcome::Uncertain;
                 if rollback {
                     entry.claim = Claim::Waiting;
                     entry.outcome = watch::Sender::new(None);
@@ -891,7 +895,9 @@ impl Slot {
                         next = Sweep::Cancel(entry.turn, entry.cause.clone());
                         break;
                     }
-                    Claim::Cancelling(Owner::Request) | Claim::Claimed => waiting = true,
+                    Claim::Cancelling(Owner::Request | Owner::Expiry) | Claim::Claimed => {
+                        waiting = true;
+                    }
                 }
             }
             if waiting && matches!(next, Sweep::Done) {
@@ -904,6 +910,35 @@ impl Slot {
             self.wake();
         }
         sweep
+    }
+
+    /// Takes every `Waiting` turn for the tree deadline's expiry (ownership
+    /// §6.3): each becomes `Cancelling{expiry}`, whatever permit its
+    /// dispatcher waits for, so it is never submitted. None while a close
+    /// order is set: the close pass owns the queue, and its stop wins over
+    /// expiry. A claimed head is its dispatcher's, whose submission the
+    /// gate refuses. Wakes: a claim change.
+    pub(super) fn take_expiring(&self) -> Vec<TurnNumber> {
+        let taken: Vec<TurnNumber> = {
+            let mut state = lock(&self.state);
+            if state.close.is_some() {
+                return Vec::new();
+            }
+            state
+                .queue
+                .iter_mut()
+                .filter(|entry| entry.claim == Claim::Waiting)
+                .map(|entry| {
+                    entry.claim = Claim::Cancelling(Owner::Expiry);
+                    entry.outcome = watch::Sender::new(None);
+                    entry.turn
+                })
+                .collect()
+        };
+        if !taken.is_empty() {
+            self.wake();
+        }
+        taken
     }
 
     /// Whether the dispatcher owns a cancellation of `turn`

@@ -334,6 +334,9 @@ pub struct SessionRoute {
     /// The session is in an ownership tree: each terminal or revision of
     /// its turns carries a notice (ownership §5.1, §7.1).
     pub in_tree: bool,
+    /// Its tree's absolute deadline, Unix ms (ownership §6.3); `None`
+    /// outside a tree or for a tree without one.
+    pub tree_deadline_ms: Option<i64>,
 }
 
 /// Durable state of a turn's predecessors, from which Core decides dispatch.
@@ -1209,7 +1212,12 @@ pub(crate) enum Command {
         TurnNumber,
         oneshot::Sender<Result<Predecessors, StoreError>>,
     ),
-    Submission(SubmissionRecord, oneshot::Sender<Result<(), StoreError>>),
+    /// With the gate's time, Unix ms (ownership §3.8).
+    Submission(
+        SubmissionRecord,
+        i64,
+        oneshot::Sender<Result<(), StoreError>>,
+    ),
     Acceptance(AcceptanceRecord, oneshot::Sender<Result<(), StoreError>>),
     Event(EventRecord, oneshot::Sender<Result<(), StoreError>>),
     SessionEvent(SessionEventRecord, oneshot::Sender<Result<(), StoreError>>),
@@ -1250,6 +1258,7 @@ pub(crate) enum Command {
     ),
     SteerIntentsResolved(Value, oneshot::Sender<Result<u64, StoreError>>),
     SubmitFailed(SubmitFailedRecord, oneshot::Sender<Result<(), StoreError>>),
+    TreeExpiry(TerminalRecord, oneshot::Sender<Result<(), StoreError>>),
     FailureResolution(
         FailureResolutionRecord,
         oneshot::Sender<Result<(), StoreError>>,
@@ -1553,7 +1562,7 @@ impl Command {
                 0,
                 0,
             ),
-            Self::Submission(record, _) => (
+            Self::Submission(record, _, _) => (
                 record.session_id.as_str().len() + encoded(&record.event),
                 0,
                 1,
@@ -1596,7 +1605,7 @@ impl Command {
             Self::SteerIntentsResolved(result, _) | Self::TreeOpDone(_, result, _, _) => {
                 (encoded(result), 0, 0)
             }
-            Self::Terminal(record, _, _) => {
+            Self::Terminal(record, _, _) | Self::TreeExpiry(record, _) => {
                 let (payload, envelope) = record.sizes();
                 (payload, envelope, 1)
             }
@@ -2314,10 +2323,31 @@ impl StoreClient {
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 
-    /// Commits submission intent before any agent I/O is authorized.
+    /// Commits submission intent before any agent I/O is authorized; its
+    /// gate (ownership §3.8) reads the event's time as the submission's.
     pub async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
+        let at = record
+            .event
+            .get("at")
+            .and_then(Value::as_str)
+            .map(at_ms)
+            .transpose()?
+            .ok_or(StoreError::Constraint("event at missing"))?;
+        self.commit_gated_submission(record, at).await
+    }
+
+    /// Commits submission intent before any agent I/O is authorized, after
+    /// the submission gate (ownership §3.8, §6.3) at `now_ms`, Core's clock
+    /// for tree deadlines: a turn of a tree whose `deadline_at` is at or
+    /// before it is refused [`StoreError::Refused`] with
+    /// [`SubmissionGate::reason`], nothing written.
+    pub async fn commit_gated_submission(
+        &self,
+        record: SubmissionRecord,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Submission(record, reply))?;
+        self.send(Command::Submission(record, now_ms, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 
@@ -3071,6 +3101,7 @@ pub use tree::{
     SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent,
     TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeReceipt, TreeRefusal, TreeTargets,
 };
+pub use tree::{EXPIRY_STOPPED, SubmissionGate};
 
 use anchor::{
     commit_anchor_identified, commit_anchor_intent, commit_arm_intent, commit_group_absence,

@@ -137,6 +137,8 @@ pub(crate) struct Frozen {
     /// The session is in an ownership tree: its turns' terminals and
     /// revisions carry notices (ownership §5.1).
     pub(crate) in_tree: bool,
+    /// Its tree's absolute deadline, Unix ms (ownership §6.3).
+    pub(crate) tree_deadline_ms: Option<i64>,
 }
 
 impl Frozen {
@@ -194,6 +196,7 @@ impl Frozen {
             capabilities,
             label: route.label.clone(),
             in_tree: route.in_tree,
+            tree_deadline_ms: route.tree_deadline_ms,
             ..Self::default()
         };
         if let Some(params) = params {

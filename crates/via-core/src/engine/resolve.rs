@@ -197,6 +197,11 @@ impl Engine {
                 (Some(queueing), FailureSite::Submission, SUBMISSION_FAILED)
             }
             SubmitFailure::Corrupt(queueing) => (queueing, FailureSite::CorruptRow, CORRUPT_ROW),
+            SubmitFailure::Gated(gate, queueing) => {
+                return self
+                    .gated(slot, (session, turn), (gate, queueing), connection)
+                    .await;
+            }
         };
         // No agent I/O: the harness-process slot is released first.
         drop(connection);
