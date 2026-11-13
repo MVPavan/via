@@ -84,7 +84,8 @@ with every known activation input (all Task 2 points armed, plus a partial
 configuration) and verifies they are ignored, then scans for unique control
 marker strings as supporting evidence. A string scan alone is insufficient. It
 drives the fake agent, so `target/debug/via-fake-agent` must exist (the
-nextest lines build it). Points added by later tasks join its `POINTS` list.
+nextest lines build it). Points added by later tasks join its `POINTS` list;
+the script first fails when a point its source scan finds is not listed.
 Daemon scenario tests (the `via-cli` tests that start a daemon, among them
 `s1_f01_...` through `s1_f30_...`, `s1_bounds_...`, `s1_c1_...` and
 `s1_store_...`) must use real daemon/SQLite paths and emit a summary, sha256

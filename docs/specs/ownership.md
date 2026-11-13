@@ -712,6 +712,7 @@ ALTER TABLE sessions ADD COLUMN mail_acked INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX sessions_tree ON sessions(tree_root, state) WHERE tree_root IS NOT NULL;
 CREATE INDEX sessions_children ON sessions(tree_root, parent_session, state)
   WHERE tree_root IS NOT NULL;
+CREATE INDEX turns_live ON turns(session_id, number) WHERE state IN ('queued','running');
 CREATE TABLE mail (
   owner TEXT NOT NULL,                   -- root id or parent session id
   seq INTEGER NOT NULL CHECK(seq >= 1),
@@ -739,6 +740,15 @@ PRAGMA user_version=11;
 `targets` is at most 2,304 turn addresses or 257 session ids, under 64 KiB,
 within one transaction's 1 MiB. `tree_ops_open` makes "one open operation
 per tree" a Store constraint.
+
+Reads of the live tree seek an index over live rows only, so closed
+history adds no work: fan-out, tree size, subtree targets and the root
+closure check name the open states (`state IN ('active','idle')`) in
+`sessions_tree` or `sessions_children`; a cancel's target capture reads
+`turns_live`; restart recovery pages open operations by root through
+`tree_ops_open`; the cleanup evidence read (§3.11) follows
+`anchors_unproven` in anchor order, so its 4,096-row limit bounds the rows
+examined, inside one server anchor's links too.
 
 Rules the Store enforces in its batches (cross-row or cross-column, so not
 expressible as `ALTER TABLE` column constraints):
@@ -769,8 +779,8 @@ expressible as `ALTER TABLE` column constraints):
 
 Current policy refuses an older Store and asks the user to recreate it
 (runtime §6), because no schema has been released. v11 is purely additive
-(four tables, five defaulted or nullable columns, four indexes). If the
-owner accepts decision D1, v10 → v11 is the first real migration: one
+(four tables, five defaulted or nullable columns, five indexes). The
+owner accepted decision D1, so v10 → v11 is the first real migration, one
 transaction with the `user_version` bump, run only after the read-only
 version inspection; existing rows are untouched and every session starts
 outside any tree. It is **one-way**: once committed, a v10 binary refuses

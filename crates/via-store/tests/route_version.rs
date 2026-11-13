@@ -56,6 +56,7 @@ async fn end(client: &StoreClient, number: u32, seq: u64, state: &str) {
                 event: event("turn.ended", seq, number),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             },
             TerminalExtras {
                 cancel_cause: (state == "cancelled").then_some(CancelCause::Cancel),

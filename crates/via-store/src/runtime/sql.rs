@@ -5,20 +5,27 @@ use super::{
     AcceptanceRecord, ActiveTurn, CancelCause, ClosedOutcome, ClosedRecord, ClosingRecord, Command,
     CommitOutcome, Connection, Duration, EventRecord, EventsPage, EventsQuery, EventsRead,
     EvidenceRefs, EvidenceRoot, FAILURE_BATCH_CANCELLATIONS, FailureResolutionRecord, Identity,
-    InstanceRecord, KeyedOperation, ListPage, ListQuery, MetadataExt, OperationRecord,
-    OperationVerb, OptionalExtension, PAGE_MAX, PAGE_SCAN, PAGE_WRAPPER, Path, Predecessors,
-    Prompt, QueuedSummary, QueuedTurn, ReadCorruption, ReceiptRecord, ResumeRecord, RevisableTurn,
-    RevisionRecord, SESSION_QUEUE_LIMIT, STATUS_ANCHORS, STATUS_QUEUE, STATUS_TURNS,
+    InstanceRecord, KeyedOperation, ListPage, ListQuery, MIGRATABLE_VERSION, MetadataExt,
+    OperationRecord, OperationVerb, OptionalExtension, PAGE_MAX, PAGE_SCAN, PAGE_WRAPPER, Path,
+    Predecessors, Prompt, QueuedSummary, QueuedTurn, ReadCorruption, ReceiptRecord, ResumeRecord,
+    RevisableTurn, RevisionRecord, SESSION_QUEUE_LIMIT, STATUS_ANCHORS, STATUS_QUEUE, STATUS_TURNS,
     SessionEventRecord, SessionId, SessionRoute, SessionSnapshot, SessionStatus, SessionSummary,
     SpawnKey, SpawnRecord, StatusQuery, StatusTurn, StepRow, StepsRecord, StoreError,
     StoreFailureKind, StoredEvent, StoredSpawnKey, SubmissionRecord, SubmitFailedRecord,
-    TerminalCancel, TerminalExtras, TerminalFacts, TerminalRecord, TransactionBehavior, TurnNumber,
-    UnfinishedTurn, Value, check_schema_version, commit_anchor_identified, commit_anchor_intent,
-    commit_arm_intent, commit_group_absence, commit_server_turn, commit_vendor_facts,
-    count_unproven_anchors, fs, oneshot, params, read_anchor_cohort, read_anchor_owners,
-    read_anchor_records, read_server_links,
+    TerminalCancel, TerminalExtras, TerminalFacts, TerminalRecord, TransactionBehavior,
+    TreeReceipt, TurnNumber, UnfinishedTurn, Value, check_schema_version, commit_anchor_identified,
+    commit_anchor_intent, commit_arm_intent, commit_group_absence, commit_server_turn,
+    commit_vendor_facts, count_unproven_anchors, fs, oneshot, params, read_anchor_cohort,
+    read_anchor_owners, read_anchor_records, read_server_links,
     steer::{
         commit_steer_intent, commit_steer_outcome, record_steer_outcome, resolve_steer_intents,
+    },
+    tree::{ChildSpawn, TreeGuard},
+    tree_sql::{
+        append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
+        commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
+        commit_tree_op_escalation, read_cleanup_evidence, read_mail_page, read_open_tree_ops,
+        read_root, read_root_key, read_session_tree, read_tree_op,
     },
 };
 use crate::{
@@ -163,79 +170,16 @@ pub(super) fn validate_regular(path: &Path) -> Result<(), StoreError> {
 /// Schema v10 (runtime §6; Task 4 design §6.6 plus the session's persisted
 /// `adapter_version`, the instance each turn's `turn.started` recorded,
 /// server-owned anchors, the turn → server-anchor link and keyed `steer`
-/// operation rows), frozen by `s1_store_v10_schema_is_frozen`.
-const SCHEMA_V10: &str = "CREATE TABLE sessions (
-    id TEXT PRIMARY KEY, handle_hash BLOB NOT NULL CHECK(length(handle_hash)=32),
-    receipt TEXT NOT NULL, params TEXT NOT NULL, state TEXT NOT NULL,
-    next_seq INTEGER NOT NULL CHECK(next_seq>=2),
-    admission TEXT NOT NULL DEFAULT 'open' CHECK(admission IN ('open','closing')),
-    close_result TEXT, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
-    harness TEXT NOT NULL, label TEXT, ord INTEGER NOT NULL UNIQUE,
-    vendor_session_id TEXT, transcript_hint TEXT, adapter_version TEXT);
- CREATE TABLE session_ord (only INTEGER PRIMARY KEY CHECK(only = 1), next INTEGER NOT NULL);
- INSERT INTO session_ord(only,next) VALUES (1,0);
- CREATE TABLE turns (
-    session_id TEXT NOT NULL REFERENCES sessions(id), number INTEGER NOT NULL,
-    prompt TEXT, prompt_blob TEXT, effective TEXT NOT NULL, state TEXT NOT NULL,
-    queued_at TEXT, queued_seq INTEGER NOT NULL, submitted_at TEXT,
-    accepted_at TEXT, correlation TEXT, envelope TEXT,
-    cancel_cause TEXT CHECK(cancel_cause IN ('cancel','close')), ended_seq INTEGER,
-    evidence_dir TEXT, vendor_version TEXT,
-    version_status TEXT CHECK(version_status IN ('tested','untested')),
-    CHECK((state IN ('completed','failed','cancelled','unknown')) = (ended_seq IS NOT NULL)),
-    CHECK((prompt IS NULL) <> (prompt_blob IS NULL)),
-    PRIMARY KEY(session_id,number));
- CREATE UNIQUE INDEX turns_one_running ON turns(session_id) WHERE state='running';
- CREATE TABLE spawn_keys (
-    key TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
-    identity_len INTEGER NOT NULL,
-    identity_sha256 BLOB NOT NULL CHECK(length(identity_sha256)=32), receipt TEXT NOT NULL);
- CREATE TABLE operations (
-    session_id TEXT NOT NULL REFERENCES sessions(id), op_key TEXT NOT NULL,
-    verb TEXT NOT NULL CHECK(verb IN ('resume','close','steer')), identity_len INTEGER NOT NULL,
-    identity_sha256 BLOB NOT NULL CHECK(length(identity_sha256)=32),
-    turn INTEGER, result TEXT, PRIMARY KEY(session_id,op_key),
-    CHECK(verb IN ('close','steer') OR (turn IS NOT NULL AND result IS NOT NULL)),
-    FOREIGN KEY(session_id,turn) REFERENCES turns(session_id,number));
- CREATE INDEX operations_open_steers ON operations(session_id,op_key)
-    WHERE verb='steer' AND result IS NULL;
- CREATE TABLE events (
-    session_id TEXT NOT NULL REFERENCES sessions(id), seq INTEGER NOT NULL,
-    turn INTEGER, type TEXT NOT NULL, event TEXT NOT NULL,
-    PRIMARY KEY(session_id,seq),
-    FOREIGN KEY(session_id,turn) REFERENCES turns(session_id,number)
-        DEFERRABLE INITIALLY DEFERRED);
- CREATE INDEX events_turn ON events(session_id,turn,seq);
- CREATE TABLE steps (
-    session_id TEXT NOT NULL,
-    turn INTEGER NOT NULL,
-    step INTEGER NOT NULL CHECK(step >= 1),
-    started_ms INTEGER NOT NULL,
-    ended_ms INTEGER NOT NULL,
-    tokens INTEGER CHECK(tokens IS NULL OR tokens >= 0),
-    PRIMARY KEY(session_id, turn, step),
-    FOREIGN KEY(session_id, turn) REFERENCES turns(session_id, number)
- ) WITHOUT ROWID;
- CREATE TABLE anchors (
-    anchor_id TEXT PRIMARY KEY, generation TEXT NOT NULL, marker TEXT NOT NULL,
-    socket_path TEXT NOT NULL, owner_session TEXT, owner_turn INTEGER, owner_server TEXT,
-    uid INTEGER NOT NULL, boot_id TEXT NOT NULL, pid_namespace TEXT NOT NULL,
-    phase TEXT NOT NULL, record_version INTEGER NOT NULL,
-    pid INTEGER, pgid INTEGER, start_ticks INTEGER, vendor_pid INTEGER,
-    absence_time TEXT,
-    CHECK((owner_session IS NULL) = (owner_turn IS NULL)),
-    CHECK((owner_server IS NULL) <> (owner_session IS NULL)),
-    FOREIGN KEY(owner_session,owner_turn) REFERENCES turns(session_id,number));
- CREATE INDEX anchors_unproven ON anchors(anchor_id) WHERE absence_time IS NULL;
- CREATE UNIQUE INDEX anchors_one_server ON anchors(owner_server) WHERE owner_server IS NOT NULL;
- CREATE TABLE server_turns (
-    session_id TEXT NOT NULL, turn INTEGER NOT NULL,
-    anchor_id TEXT NOT NULL REFERENCES anchors(anchor_id),
-    PRIMARY KEY(session_id, turn),
-    FOREIGN KEY(session_id, turn) REFERENCES turns(session_id, number)
- ) WITHOUT ROWID;
- CREATE INDEX server_turns_anchor ON server_turns(anchor_id);
- PRAGMA user_version=10;";
+/// operation rows), frozen by `s1_store_v10_fixture_is_the_frozen_v10_schema`.
+/// A new Store runs it and then [`SCHEMA_V11`], in one transaction, so a new
+/// and a migrated Store have the same schema.
+pub(super) const SCHEMA_V10: &str = include_str!("schema_v10.sql");
+
+/// The v10 → v11 delta (ownership §7.1, decision D1): roots, root keys,
+/// the child edge and mailbox columns of `sessions`, notices and tree
+/// operations; purely additive, so existing rows are untouched and every
+/// session starts outside any tree. Frozen by `s1_store_v11_schema_is_frozen`.
+pub(super) const SCHEMA_V11: &str = include_str!("schema_v11.sql");
 
 /// Configures the sole writable connection; initializes the schema only in
 /// a database this open `created`. The version is checked again before the
@@ -284,10 +228,31 @@ pub(super) fn configure(
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| StoreError::Open(error.to_string()))?;
         tx.execute_batch(SCHEMA_V10)
+            .and_then(|()| tx.execute_batch(SCHEMA_V11))
             .map_err(|error| StoreError::Open(error.to_string()))?;
         commit(tx)?;
+    } else if version == MIGRATABLE_VERSION {
+        migrate_v11(conn)?;
     }
     Ok(())
+}
+
+/// The v10 → v11 migration (ownership §7.2, decision D1): one transaction
+/// with the `user_version` bump, run only after the read-only version
+/// inspection. One-way: once committed, a v10 build refuses the Store as
+/// newer. A failure or crash before `COMMIT` leaves the v10 Store intact.
+/// Test builds: `store.migrate.v11` acts inside the transaction, after the
+/// delta and before `COMMIT`.
+fn migrate_v11(conn: &mut Connection) -> Result<(), StoreError> {
+    let open = |error: rusqlite::Error| StoreError::Open(format!("v10 → v11 migration: {error}"));
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(open)?;
+    tx.execute_batch(SCHEMA_V11).map_err(open)?;
+    #[cfg(feature = "test-failpoints")]
+    crate::failpoint::hit("store.migrate.v11")
+        .map_err(|error| StoreError::Open(format!("v10 → v11 migration: {error}")))?;
+    commit(tx).map_err(|error| StoreError::Open(format!("v10 → v11 migration: {error}")))
 }
 
 /// The SQLite thread's body (design §6.1, §6.3): serves the lanes in
@@ -386,6 +351,14 @@ impl Command {
                 | Self::AnchorRecords(..)
                 | Self::ServerLinks(..)
                 | Self::SessionAnchorsUnproven(..)
+                | Self::RootKey(..)
+                | Self::Root(..)
+                | Self::AuthenticateNode(..)
+                | Self::SessionTree(..)
+                | Self::MailPage(..)
+                | Self::TreeOpRead(..)
+                | Self::OpenTreeOps(..)
+                | Self::CleanupEvidence(..)
         )
     }
 
@@ -421,6 +394,14 @@ impl Command {
             Self::AnchorRecords(..) => "store.read.corrupt.anchor_records",
             Self::ServerLinks(..) => "store.read.corrupt.server_links",
             Self::SessionAnchorsUnproven(..) => "store.read.corrupt.session_anchors",
+            Self::RootKey(..) => "store.read.corrupt.root_key",
+            Self::Root(..) => "store.read.corrupt.root",
+            Self::AuthenticateNode(..) => "store.read.corrupt.authenticate_node",
+            Self::SessionTree(..) => "store.read.corrupt.session_tree",
+            Self::MailPage(..) => "store.read.corrupt.mail",
+            Self::TreeOpRead(..) => "store.read.corrupt.tree_op",
+            Self::OpenTreeOps(..) => "store.read.corrupt.open_tree_ops",
+            Self::CleanupEvidence(..) => "store.read.corrupt.cleanup_evidence",
             Self::Spawn(..)
             | Self::Resume(..)
             | Self::Submission(..)
@@ -446,7 +427,13 @@ impl Command {
             | Self::GroupAbsence(..)
             | Self::ServerTurn(..)
             | Self::VerifyBlobs(..)
-            | Self::SweepBlobs(..) => return None,
+            | Self::SweepBlobs(..)
+            | Self::RootOpen(..)
+            | Self::MailAck(..)
+            | Self::TreeOp(..)
+            | Self::TreeOpEscalation(..)
+            | Self::TreeOpDone(..)
+            | Self::RootClosed(..) => return None,
         })
     }
 }
@@ -570,6 +557,20 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
             let unproven = seam.and_then(|()| session_anchors_unproven(conn, session.as_str()));
             answer_journal(corruption, reply, unproven);
         }
+        Command::RootKey(key, reply) => reply!(reply, read_root_key(conn, &key)),
+        Command::Root(root, reply) => reply!(reply, read_root(conn, &root)),
+        Command::AuthenticateNode(node, hash, reply) => {
+            reply!(reply, authenticate_node(conn, &node, &hash));
+        }
+        Command::SessionTree(session, reply) => reply!(reply, read_session_tree(conn, &session)),
+        Command::MailPage(query, reply) => reply!(reply, read_mail_page(conn, &query)),
+        Command::TreeOpRead(lookup, reply) => reply!(reply, read_tree_op(conn, &lookup)),
+        Command::OpenTreeOps(after, limit, reply) => {
+            reply!(reply, read_open_tree_ops(conn, after.as_ref(), limit));
+        }
+        Command::CleanupEvidence(node, scope, reply) => {
+            reply!(reply, read_cleanup_evidence(conn, &node, scope));
+        }
         // `is_read` returned every other command above.
         command @ (Command::Spawn(..)
         | Command::Resume(..)
@@ -596,7 +597,13 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         | Command::GroupAbsence(..)
         | Command::ServerTurn(..)
         | Command::VerifyBlobs(..)
-        | Command::SweepBlobs(..)) => return Some(command),
+        | Command::SweepBlobs(..)
+        | Command::RootOpen(..)
+        | Command::MailAck(..)
+        | Command::TreeOp(..)
+        | Command::TreeOpEscalation(..)
+        | Command::TreeOpDone(..)
+        | Command::RootClosed(..)) => return Some(command),
     }
     None
 }
@@ -670,6 +677,10 @@ fn full_seam(conn: &Connection) -> bool {
 }
 
 /// Serves one mutation command; its reply follows [`settled`].
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive match over every command"
+)]
 fn serve_mutation(conn: &mut Connection, command: Command) {
     macro_rules! reply {
         ($reply:expr, $result:expr) => {{
@@ -684,8 +695,26 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
         }};
     }
     match command {
-        Command::Spawn(record, key, reply) => reply!(reply, commit_spawn(conn, record, key)),
-        Command::Resume(record, reply) => reply!(reply, commit_resume(conn, &record)),
+        Command::Spawn(record, key, child, reply) => {
+            reply!(reply, commit_spawn(conn, record, key, child.as_ref()));
+        }
+        Command::Resume(record, guard, reply) => {
+            reply!(reply, commit_resume(conn, &record, guard.as_ref()));
+        }
+        Command::RootOpen(record, key, reply) => {
+            reply!(reply, commit_root(conn, record, key.as_ref()));
+        }
+        Command::MailAck(owner, through, reply) => {
+            reply!(reply, commit_mail_ack(conn, &owner, through));
+        }
+        Command::TreeOp(intent, reply) => reply!(reply, commit_tree_op(conn, &intent)),
+        Command::TreeOpEscalation(op, mode, deadline, reply) => {
+            reply!(reply, commit_tree_op_escalation(conn, op, mode, deadline));
+        }
+        Command::TreeOpDone(op, result, done, reply) => {
+            reply!(reply, commit_tree_op_done(conn, op, &result, done));
+        }
+        Command::RootClosed(closure, reply) => reply!(reply, commit_root_closed(conn, &closure)),
         Command::Submission(record, reply) => reply!(reply, commit_submission(conn, &record)),
         Command::Acceptance(record, reply) => reply!(reply, commit_acceptance(conn, &record)),
         Command::Event(record, reply) => reply!(reply, commit_event(conn, &record)),
@@ -768,6 +797,14 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
         | Command::AnchorRecords(..)
         | Command::ServerLinks(..)
         | Command::SessionAnchorsUnproven(..)
+        | Command::RootKey(..)
+        | Command::Root(..)
+        | Command::AuthenticateNode(..)
+        | Command::SessionTree(..)
+        | Command::MailPage(..)
+        | Command::TreeOpRead(..)
+        | Command::OpenTreeOps(..)
+        | Command::CleanupEvidence(..)
         | Command::VerifyBlobs(..)
         | Command::SweepBlobs(..)
         | Command::SteerIntentsResolved(..) => {}
@@ -842,7 +879,7 @@ pub(super) fn identity_len(identity: &Identity) -> Result<i64, StoreError> {
 }
 
 /// Reads back a stored identity pair.
-fn stored_identity(len: i64, sha256: &[u8]) -> Result<Identity, StoreError> {
+pub(super) fn stored_identity(len: i64, sha256: &[u8]) -> Result<Identity, StoreError> {
     Ok(Identity {
         len: u64::try_from(len).map_err(|_| StoreError::CorruptEvidence)?,
         sha256: sha256.try_into().map_err(|_| StoreError::CorruptEvidence)?,
@@ -907,11 +944,15 @@ pub(super) fn at_ms(at: &str) -> Result<i64, StoreError> {
     Ok(((days * 24 + hour) * 60 + minute) * 60_000 + second * 1000 + milli)
 }
 
+/// Commits a spawn receipt; with `child`, after the tree checks
+/// ([`check_child_spawn`]) in the same transaction, which refuse with
+/// nothing written, and with the child's edge (ownership §3.3, §7.1).
 fn commit_spawn(
     conn: &mut Connection,
     record: SpawnRecord,
     key: Option<SpawnKey>,
-) -> Result<ReceiptRecord, StoreError> {
+    child: Option<&ChildSpawn>,
+) -> Result<TreeReceipt<ReceiptRecord>, StoreError> {
     if seq(&record.initial_event)? != 1 {
         return Err(StoreError::Constraint("initial event sequence must be one"));
     }
@@ -928,6 +969,13 @@ fn commit_spawn(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
+    let edge = match child {
+        Some(child) => match check_child_spawn(&tx, child, created)? {
+            Ok(edge) => Some(edge),
+            Err(refusal) => return Ok(TreeReceipt::Refused(refusal)),
+        },
+        None => None,
+    };
     // Design §6.6: the session's creation ordinal, from a counter that is
     // never decremented, so no ordinal is ever reused.
     let ord: i64 = tx
@@ -938,8 +986,8 @@ fn commit_spawn(
         )
         .map_err(sql_error)?;
     tx.execute(
-        "INSERT INTO sessions(id,handle_hash,receipt,params,state,next_seq,created_ms,updated_ms,harness,ord,label)
-         VALUES (?1,?2,?3,?4,'active',2,?5,?5,?6,?7,?8)",
+        "INSERT INTO sessions(id,handle_hash,receipt,params,state,next_seq,created_ms,updated_ms,harness,ord,label,tree_root,parent_session,depth)
+         VALUES (?1,?2,?3,?4,'active',2,?5,?5,?6,?7,?8,?9,?10,?11)",
         params![
             record.session_id.as_str(),
             &record.handle_hash[..],
@@ -948,7 +996,10 @@ fn commit_spawn(
             created,
             harness,
             ord,
-            record.label
+            record.label,
+            edge.as_ref().map(|edge| edge.root.as_str()),
+            edge.as_ref().and_then(|edge| edge.parent_session.as_deref()),
+            edge.as_ref().map_or(0, |edge| edge.depth)
         ],
     )
     .map_err(sql_error)?;
@@ -982,9 +1033,9 @@ fn commit_spawn(
     #[cfg(feature = "test-failpoints")]
     crate::failpoint::hit("store.spawn.after_commit")
         .map_err(|error| StoreError::Uncertain(error.to_string()))?;
-    Ok(ReceiptRecord {
+    Ok(TreeReceipt::Committed(ReceiptRecord {
         receipt: record.receipt,
-    })
+    }))
 }
 
 /// A prompt's `turns.prompt` and `turns.prompt_blob`: exactly one is set.
@@ -1015,12 +1066,28 @@ fn read_spawn_key(conn: &Connection, key: &str) -> Result<Option<StoredSpawnKey>
     .transpose()
 }
 
+/// A session's state, admission, latest turn number and queued turn count
+/// for a resume receipt. The count names the live states, so it seeks
+/// `turns_live` and never reads terminal history; the latest number is
+/// the primary key's last entry.
+pub(super) const RESUME_HEAD: &str = "SELECT state,admission,
+        (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
+        (SELECT count(*) FROM turns
+            WHERE session_id=?1 AND state IN ('queued','running') AND state='queued')
+     FROM sessions WHERE id=?1";
+
 /// Commits a queued turn at the session's next number with its frozen
 /// effective values, its `turn.queued` event and, when keyed, the `op_key`
 /// result, in one transaction. Checking that the turn is the session's next
 /// inside the transaction also proves that the latest turn Core inherited
 /// from under admission is still the latest (C1 P5).
-fn commit_resume(conn: &mut Connection, record: &ResumeRecord) -> Result<(), StoreError> {
+/// A tree session's batch carries its `guard` and is refused, with nothing
+/// written, by its tree rule ([`check_tree_resume`], ownership §7.1).
+fn commit_resume(
+    conn: &mut Connection,
+    record: &ResumeRecord,
+    guard: Option<&TreeGuard>,
+) -> Result<TreeReceipt<()>, StoreError> {
     let session = &record.session_id;
     let queued_at = event_at(&record.event)?;
     let queued_seq = i64::try_from(seq(&record.event)?).map_err(|_| StoreError::CorruptEvidence)?;
@@ -1028,13 +1095,9 @@ fn commit_resume(conn: &mut Connection, record: &ResumeRecord) -> Result<(), Sto
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
     let (state, admission, turns, queued): (String, String, u32, u32) = tx
-        .query_row(
-            "SELECT state,admission,(SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
-                (SELECT count(*) FROM turns WHERE session_id=?1 AND state='queued')
-             FROM sessions WHERE id=?1",
-            [session.as_str()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
+        .query_row(RESUME_HEAD, [session.as_str()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
         .optional()
         .map_err(sql_error)?
         .ok_or(StoreError::Constraint("session does not exist"))?;
@@ -1044,6 +1107,9 @@ fn commit_resume(conn: &mut Connection, record: &ResumeRecord) -> Result<(), Sto
     // Design §4: a closing session admits no turn; a refusal, not a failure.
     if admission == "closing" {
         return Err(StoreError::Refused("session is closing"));
+    }
+    if let Some(refusal) = check_tree_resume(&tx, session, guard, at_ms(queued_at)?)? {
+        return Ok(TreeReceipt::Refused(refusal));
     }
     if record.turn.get() != turns + 1 {
         return Err(StoreError::Constraint("turn is not the session's next"));
@@ -1086,7 +1152,8 @@ fn commit_resume(conn: &mut Connection, record: &ResumeRecord) -> Result<(), Sto
     )
     .map_err(sql_error)?;
     before_commit!("store.commit.receipt");
-    commit(tx)
+    commit(tx)?;
+    Ok(TreeReceipt::Committed(()))
 }
 
 fn read_operation(
@@ -1157,6 +1224,21 @@ fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRo
     })
 }
 
+/// A session's snapshot row: state, admission, turns, queued turns,
+/// latest effective, `cwd` and route identity. The queued count seeks
+/// `turns_live`, as [`RESUME_HEAD`]'s does.
+pub(super) fn snapshot_sql() -> String {
+    format!(
+        "SELECT state,admission,
+            (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
+            (SELECT count(*) FROM turns
+                WHERE session_id=?1 AND state IN ('queued','running') AND state='queued'),
+            (SELECT effective FROM turns WHERE session_id=?1 ORDER BY number DESC LIMIT 1),
+            json_extract(params,'$.cwd'),{ROUTE_COLUMNS}
+         FROM sessions WHERE id=?1"
+    )
+}
+
 fn read_snapshot(
     conn: &Connection,
     session: &SessionId,
@@ -1173,28 +1255,17 @@ fn read_snapshot(
         SessionRoute,
     );
     let row: Option<Row> = conn
-        .query_row(
-            &format!(
-                "SELECT state,admission,
-                    (SELECT coalesce(max(number),0) FROM turns WHERE session_id=?1),
-                    (SELECT count(*) FROM turns WHERE session_id=?1 AND state='queued'),
-                    (SELECT effective FROM turns WHERE session_id=?1 ORDER BY number DESC LIMIT 1),
-                    json_extract(params,'$.cwd'),{ROUTE_COLUMNS}
-                 FROM sessions WHERE id=?1"
-            ),
-            [session.as_str()],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    route_at(row, 6)?,
-                ))
-            },
-        )
+        .query_row(&snapshot_sql(), [session.as_str()], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                route_at(row, 6)?,
+            ))
+        })
         .optional()
         .map_err(sql_error)?;
     row.map(|(state, admission, turns, queued, latest, cwd, route)| {
@@ -1214,6 +1285,15 @@ fn read_snapshot(
     .transpose()
 }
 
+/// One page of durable `queued` turns in `(session, turn)` order after the
+/// turn (?1, ?2): a range of `turns_live`, so neither terminal history nor
+/// the live turns before the cursor are read. With no cursor, ?1 is null
+/// and the range starts before every session id.
+pub(super) const QUEUED_PAGE: &str = "SELECT session_id,number FROM turns
+     WHERE state IN ('queued','running') AND state='queued'
+       AND (session_id,number)>(coalesce(?1,''),?2)
+     ORDER BY session_id,number LIMIT ?3";
+
 /// One page of durable `queued` turns in `(session, turn)` order after `after`.
 fn read_queued_turns(
     conn: &Connection,
@@ -1223,13 +1303,7 @@ fn read_queued_turns(
     let (session, number) = after.map_or((None, 0), |(session, turn)| {
         (Some(session.as_str()), turn.get())
     });
-    let mut query = conn
-        .prepare_cached(
-            "SELECT session_id,number FROM turns WHERE state='queued'
-             AND (?1 IS NULL OR session_id>?1 OR (session_id=?1 AND number>?2))
-             ORDER BY session_id,number LIMIT ?3",
-        )
-        .map_err(sql_error)?;
+    let mut query = conn.prepare_cached(QUEUED_PAGE).map_err(sql_error)?;
     let rows = query
         .query_map(params![session, number, limit], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
@@ -1751,6 +1825,13 @@ fn insert_terminal(
         return Err(StoreError::Constraint("turn is not running"));
     }
     insert_event(tx, &record.session_id, &record.event)?;
+    append_notice(
+        tx,
+        (&record.session_id, record.turn),
+        envelope_revision(&record.envelope)?,
+        record.notice.as_ref(),
+        event_at(&record.event)?,
+    )?;
     insert_steps(tx, &record.session_id, record.turn, &record.steps)?;
     // Runtime §6 `server_turns`: a turn whose cleanup is known quiescent
     // releases its link with its terminal; otherwise the link stays, read
@@ -1844,8 +1925,26 @@ fn commit_revision(conn: &mut Connection, record: &RevisionRecord) -> Result<(),
         return Err(StoreError::Refused("turn is not revisable"));
     }
     insert_event(&tx, &record.session_id, &record.event)?;
+    append_notice(
+        &tx,
+        (&record.session_id, record.turn),
+        u32::try_from(revision).map_err(|_| StoreError::Constraint("revision invalid"))?,
+        record.notice.as_ref(),
+        event_at(&record.event)?,
+    )?;
     before_commit!("store.commit.revision");
     commit(tx)
+}
+
+/// A terminal envelope's `revision` (C1 §7.6): 0 when it names none.
+fn envelope_revision(envelope: &Value) -> Result<u32, StoreError> {
+    match envelope.get("revision") {
+        None | Some(Value::Null) => Ok(0),
+        Some(revision) => revision
+            .as_u64()
+            .and_then(|revision| u32::try_from(revision).ok())
+            .ok_or(StoreError::Constraint("terminal revision invalid")),
+    }
 }
 
 /// Recomputes a session's state after a terminal; `closed` makes it final.
@@ -2066,6 +2165,13 @@ fn commit_submit_failed(
     }
     insert_event(&tx, session, &record.submitted)?;
     insert_event(&tx, session, &record.ended)?;
+    append_notice(
+        &tx,
+        (session, record.turn),
+        envelope_revision(&record.envelope)?,
+        record.notice.as_ref(),
+        event_at(&record.ended)?,
+    )?;
     update_session_state(&tx, session, false)?;
     before_commit!("store.commit.terminal");
     commit(tx)
@@ -2122,14 +2228,16 @@ fn commit_failure_resolution(
     commit(tx)
 }
 
+/// The session's queued turn numbers, ascending, through `turns_live`.
+pub(super) const QUEUED_NUMBERS: &str = "SELECT number FROM turns
+     WHERE session_id=?1 AND state IN ('queued','running') AND state='queued' ORDER BY number";
+
 /// The session's queued turn numbers, ascending.
 fn queued_turn_numbers(
     tx: &rusqlite::Transaction<'_>,
     session: &SessionId,
 ) -> Result<Vec<u32>, StoreError> {
-    let mut statement = tx
-        .prepare("SELECT number FROM turns WHERE session_id=?1 AND state='queued' ORDER BY number")
-        .map_err(sql_error)?;
+    let mut statement = tx.prepare_cached(QUEUED_NUMBERS).map_err(sql_error)?;
     statement
         .query_map([session.as_str()], |row| row.get(0))
         .map_err(sql_error)?
@@ -2764,18 +2872,25 @@ fn read_unproven_anchors(conn: &Connection, session: &str) -> Result<Vec<String>
     .map_err(sql_error)
 }
 
+/// The session's first queued turns, through `turns_live`.
+pub(super) const STATUS_QUEUE_TURNS: &str = "SELECT t.number,o.op_key,t.queued_at,t.effective
+     FROM turns t
+     LEFT JOIN operations o ON o.session_id=t.session_id AND o.turn=t.number AND o.verb='resume'
+     WHERE t.session_id=?1 AND t.state IN ('queued','running') AND t.state='queued'
+     ORDER BY t.number LIMIT ?2";
+
 /// The session's first [`STATUS_QUEUE`] queued turns (§11.3 `queue`).
 fn read_status_queue(conn: &Connection, session: &str) -> Result<Vec<QueuedSummary>, StoreError> {
-    conn
-        .prepare_cached(
-            "SELECT t.number,o.op_key,t.queued_at,t.effective FROM turns t
-             LEFT JOIN operations o ON o.session_id=t.session_id AND o.turn=t.number AND o.verb='resume'
-             WHERE t.session_id=?1 AND t.state='queued' ORDER BY t.number LIMIT ?2",
-        )
+    conn.prepare_cached(STATUS_QUEUE_TURNS)
         .and_then(|mut statement| {
             statement
                 .query_map(params![session, STATUS_QUEUE], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get::<_, String>(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get::<_, String>(3)?,
+                    ))
                 })?
                 .collect::<Result<Vec<(u32, Option<String>, Option<String>, String)>, _>>()
         })

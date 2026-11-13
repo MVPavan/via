@@ -106,6 +106,7 @@ async fn ended_with(
                 event: event("turn.ended", 3 + u64::from(accepted), false),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             },
             TerminalExtras {
                 cancel_cause: cause,
@@ -122,6 +123,7 @@ fn revised_to(session: &str, state: &str, seq: u64) -> RevisionRecord {
         turn: first(),
         envelope: json!({"state":state,"revision":1,"vendor_stop_reason":"stop"}),
         event: event("turn.revised", seq, true),
+        notice: None,
     }
 }
 
@@ -158,6 +160,7 @@ fn revision(session: &str, revision: u32, seq: u64) -> RevisionRecord {
         turn: first(),
         envelope: json!({"state":"completed","revision":revision,"vendor_stop_reason":"end_turn"}),
         event: event("turn.revised", seq, true),
+        notice: None,
     }
 }
 

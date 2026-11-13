@@ -1,15 +1,16 @@
-//! Task 4 design §6.6, runtime §6: the schema, v10 since keyed `steer`
-//! operation rows and the partial index on the open ones (v9: server-owned
-//! anchors and the turn → server-anchor link), is frozen by a golden DDL.
+//! Task 4 design §6.6, runtime §6: the v10 schema (keyed `steer` operation
+//! rows and the partial index on the open ones; v9: server-owned anchors
+//! and the turn → server-anchor link), frozen by a golden DDL. Since v11 it
+//! is the schema a v10 build left, which v11 migrates (ownership §7.2, D1):
+//! the v10 fixture the migration tests use is checked against it here.
 #![expect(
     clippy::unwrap_used,
     reason = "test fixtures and assertions fail loudly"
 )]
 
-use std::{fs, os::unix::fs::PermissionsExt};
-
-use tempfile::TempDir;
-use via_store::Store;
+#[path = "support/v10.rs"]
+#[expect(dead_code, reason = "shared support; this file uses part of it")]
+mod v10;
 
 /// The v10 schema: every `sqlite_master` entry as `type name tbl_name sql`,
 /// with the SQL's whitespace collapsed. Changing it is a schema change.
@@ -152,42 +153,15 @@ const GOLDEN: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
-fn private_dir() -> TempDir {
-    let root = TempDir::new().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    root
-}
-
-fn collapse(sql: &str) -> String {
-    sql.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Design §6.6, runtime §6: a fresh Store is v10 exactly as frozen here, with the
-/// `session_ord` counter at `(1, 0)` and the evidence root beside it.
+/// Ownership §7.2 (D1): the v10 fixture, built from the DDL file the build
+/// runs first for every new Store, is exactly the frozen v10 schema, with
+/// the `session_ord` counter at `(1, 0)`.
 #[test]
-fn s1_store_v10_schema_is_frozen() {
-    let root = private_dir();
-    drop(Store::open(root.path()).unwrap());
-    let conn = rusqlite::Connection::open(root.path().join("store.sqlite3")).unwrap();
-    let version: i64 = conn
-        .pragma_query_value(None, "user_version", |row| row.get(0))
-        .unwrap();
-    assert_eq!(version, 10);
-    let mut query = conn
-        .prepare("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name")
-        .unwrap();
-    let actual: Vec<(String, String, String, String)> = query
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                collapse(&row.get::<_, Option<String>>(3)?.unwrap_or_default()),
-            ))
-        })
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
+fn s1_store_v10_fixture_is_the_frozen_v10_schema() {
+    let root = v10::private_dir();
+    let conn = v10::create(root.path());
+    assert_eq!(v10::user_version(&conn), 10);
+    let actual = v10::schema(&conn);
     let golden: Vec<(String, String, String, String)> = GOLDEN
         .iter()
         .map(|(kind, name, table, sql)| {
@@ -195,7 +169,7 @@ fn s1_store_v10_schema_is_frozen() {
                 (*kind).to_owned(),
                 (*name).to_owned(),
                 (*table).to_owned(),
-                collapse(sql),
+                v10::collapse(sql),
             )
         })
         .collect();
@@ -209,8 +183,4 @@ fn s1_store_v10_schema_is_frozen() {
         })
         .unwrap();
     assert_eq!(counter, (1, 0));
-    let evidence = fs::symlink_metadata(root.path().join("evidence")).unwrap();
-    assert!(evidence.is_dir());
-    assert_eq!(evidence.permissions().mode() & 0o777, 0o700);
-    assert!(!root.path().join("raw").exists());
 }

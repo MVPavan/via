@@ -473,6 +473,7 @@ pub(super) async fn commit_submit_failed(
             submitted,
             ended,
             envelope,
+            notice: None,
         })
         .await;
     match committed {

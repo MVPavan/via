@@ -274,7 +274,7 @@ pub(super) fn admit(
             };
             let client = client.clone();
             clients.spawn(async move {
-                let served = handle_client(stream, client).await;
+                let served = Box::pin(handle_client(stream, client)).await;
                 drop(slot);
                 served
             });

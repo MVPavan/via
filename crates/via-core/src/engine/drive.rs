@@ -3006,6 +3006,7 @@ pub(super) fn ended_record(
         event,
         steps,
         link_released,
+        notice: None,
     })
 }
 

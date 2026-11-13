@@ -167,6 +167,7 @@ impl Engine {
                 turn,
                 envelope: revised.envelope.clone(),
                 event: event.clone(),
+                notice: None,
             };
             let error = match self.store.commit_revision(record).await {
                 Ok(()) => {
