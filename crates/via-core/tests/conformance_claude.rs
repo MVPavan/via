@@ -702,9 +702,75 @@ fn claude_leftovers_reported() {
         .as_array_mut()
         .unwrap()
         .insert(7, json!({"spawn_escapee": {"ms": 15_000}}));
-    expect["turns"][0]["expect"]["leftovers"] =
-        json!({"scope": "turn", "processes": [{"comm": "sleep"}], "total": 1});
+    expect["turns"][0]["expect"]["leftovers"] = json!({"scope": "turn",
+        "processes": [{"comm": "sleep", "escapee": true}], "total": 1});
     check_variant("claude_leftovers_escapee", &escaped, &expect, knobs()).unwrap();
+}
+
+/// Review r1 #1 (via-daz): the daemon force raised while the turn's
+/// leftover scan runs (`routes.leftovers.scan` held) decides the outcome,
+/// as one raised before the close does: an acknowledged cancel (the
+/// turn's success) and a failure (the process exits with no result) both
+/// end `force_stop`, keeping their process evidence and leftover report.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn claude_force_during_leftover_scan() {
+    use std::os::unix::fs::DirBuilderExt;
+    const TOKEN: &str = "claude-force-in-scan-token";
+    assert_eq!(
+        std::env::var("NEXTEST_EXECUTION_MODE").as_deref(),
+        Ok("process-per-test"),
+        "a process-global failpoint: run it under cargo nextest"
+    );
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("points");
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    via_store::failpoint::activate(&dir, TOKEN).unwrap();
+    let points = dir;
+    let arm = |hit: u64| {
+        std::fs::write(
+            points.join("routes.leftovers.scan.json"),
+            json!({"token": TOKEN, "occurrence": hit, "action": "pause"}).to_string(),
+        )
+        .unwrap();
+    };
+    let empty = json!({"scope": "turn", "processes": [], "total": 0});
+    arm(1);
+    let replay = replay_of("claude_interrupt_pairing").unwrap();
+    let mut expect = conformance_expect::load(&fixtures(), "claude_interrupt_pairing").unwrap();
+    let wanted = &mut expect["turns"][0]["expect"];
+    wanted["error"] = json!("force_stop");
+    wanted["leftovers"] = empty.clone();
+    let knobs = conformance_run::Knobs {
+        force_on: Some("scan 1"),
+        ..conformance_run::Knobs::default()
+    };
+    check_variant("claude_force_in_scan_ok", &replay, &expect, knobs).unwrap();
+    arm(2);
+    let mut missing = replay;
+    let steps = missing["steps"].as_array_mut().unwrap();
+    steps.truncate(6);
+    steps.push(json!({"exit": {"code": 1, "stderr": ""}}));
+    let turn = &mut expect["turns"][0];
+    turn["gates"] = json!([]);
+    let wanted = &mut turn["expect"];
+    wanted["terminal"] = Value::Null;
+    wanted["usage"] = Value::Null;
+    wanted["stop_facts"] = json!({"acknowledged": false});
+    wanted["exit"] = json!({"code": 1, "signal": null});
+    let knobs = conformance_run::Knobs {
+        force_on: Some("scan 2"),
+        ..conformance_run::Knobs::default()
+    };
+    check_variant("claude_force_in_scan_failed", &missing, &expect, knobs).unwrap();
+    for hit in [1, 2] {
+        assert!(
+            points
+                .join(format!("routes.leftovers.scan.{hit}.ack"))
+                .exists(),
+            "scan {hit} was never held"
+        );
+    }
 }
 
 /// F18: a synthetic API-error message is never progress, a repeated block

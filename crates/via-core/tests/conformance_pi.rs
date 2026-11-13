@@ -3037,12 +3037,13 @@ fn pi_eof_is_stop() {
     check_built("pi_eof_is_stop", &replay, &expect, Knobs::default()).unwrap();
 }
 
-/// A leftover report naming one escaped `sleep`. `incomplete` is not
+/// A leftover report naming the fake's one escaped `sleep`, by its
+/// recorded identity (`escapee`). `incomplete` is not
 /// stated: an unrelated same-uid process caught mid-`execve` refuses its
 /// environment, which marks a real scan incomplete on a busy host (runtime
 /// §5); Host's unit tests pin a quiet scan's completeness.
 fn one_escapee() -> Value {
-    json!({"scope": "turn", "processes": [{"comm": "sleep"}], "total": 1})
+    json!({"scope": "turn", "processes": [{"comm": "sleep", "escapee": true}], "total": 1})
 }
 
 /// A leftover scan that found nothing (`incomplete` as [`one_escapee`]).
@@ -3145,6 +3146,87 @@ fn pi_leftovers_reported() {
     wanted["leftovers"] = one_escapee();
     let expect = case("pi_leftovers_escapee", 1, vec![turn("Say READY.", wanted)]);
     check_built("pi_leftovers_escapee", &replay, &expect, Knobs::default()).unwrap();
+}
+
+/// Review r1 #1 (via-daz): the daemon force raised while the turn's
+/// leftover scan runs (`routes.leftovers.scan` held) decides the outcome,
+/// as one raised before the close does: a completed turn and a failed one
+/// (EOF mid-run) both end `force_stop`, keeping their process evidence and
+/// their leftover report.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn pi_force_during_leftover_scan() {
+    const TOKEN: &str = "pi-force-in-scan-token";
+    own_process("pi_force_during_leftover_scan");
+    let root = tempfile::tempdir().unwrap();
+    let points = root.path().join("points");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&points)
+            .unwrap();
+    }
+    via_store::failpoint::activate(&points, TOKEN).unwrap();
+    let arm = |hit: u64| {
+        std::fs::write(
+            points.join("routes.leftovers.scan.json"),
+            json!({"token": TOKEN, "occurrence": hit, "action": "pause"}).to_string(),
+        )
+        .unwrap();
+    };
+    arm(1);
+    let replay = single(
+        "synthetic (via-daz r1 #1): a completed turn, forced in its scan",
+        argv(Argv::default()),
+        completed_steps(&State::default(), "Say READY.", "READY"),
+    );
+    let mut wanted = completed(1, "READY");
+    wanted["error"] = json!("force_stop");
+    wanted["exit"] = json!({"code": 0, "signal": null});
+    wanted["leftovers"] = no_leftovers();
+    let expect = case("pi_force_in_scan_ok", 1, vec![turn("Say READY.", wanted)]);
+    let knobs = Knobs {
+        force_on: Some("scan 1"),
+        ..Knobs::default()
+    };
+    check_built("pi_force_in_scan_ok", &replay, &expect, knobs).unwrap();
+    arm(2);
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt("Say READY."));
+    steps.extend(echo("Say READY."));
+    steps.push(update(json!({"type": "text_start", "contentIndex": 0})));
+    steps.push(json!({"exit": {"code": 0, "stderr": ""}}));
+    let replay = single(
+        "synthetic (via-daz r1 #1): EOF mid-run, forced in its scan",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut wanted = completed(1, "");
+    wanted["terminal"] = Value::Null;
+    wanted["final_text"] = Value::Null;
+    wanted["error"] = json!("force_stop");
+    wanted["exit"] = json!({"code": 0, "signal": null});
+    wanted["leftovers"] = no_leftovers();
+    unset(&mut wanted, "usage");
+    let expect = case(
+        "pi_force_in_scan_failed",
+        1,
+        vec![turn("Say READY.", wanted)],
+    );
+    let knobs = Knobs {
+        force_on: Some("scan 2"),
+        ..Knobs::default()
+    };
+    check_built("pi_force_in_scan_failed", &replay, &expect, knobs).unwrap();
+    for hit in [1, 2] {
+        assert!(
+            points
+                .join(format!("routes.leftovers.scan.{hit}.ack"))
+                .exists(),
+            "scan {hit} was never held"
+        );
+    }
 }
 
 /// Progress records that overfill the session channel (1,024 items),

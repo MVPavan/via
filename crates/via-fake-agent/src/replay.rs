@@ -34,7 +34,9 @@
 //! - `spawn_escapee` is `spawn_survivor` in a new process group of the
 //!   child's own (as a Claude Bash tool or a Pi `setsid` tool): the vendor
 //!   group's cleanup does not reach it, so it outlives the turn, a leftover
-//!   (C2 §4.2). It counts as a survivor towards the limit;
+//!   (C2 §4.2). It counts as a survivor towards the limit. Its identity goes
+//!   to the progress log as `escapee <pid> <start ticks> launch <n>`, so a
+//!   test can verify the process it reports or stops is this one;
 //! - `exit`, only as the last step, writes its `stderr` text (at most 1 KiB)
 //!   verbatim and exits with its `code`, which may not be [`FAILED`]. Its
 //!   trailing-input check is best effort (below), so every fixture that does
@@ -804,7 +806,8 @@ fn run_step(
             Ok(Instant::now())
         }
         Step::SpawnEscapee { ms } => {
-            spawn_survivor(ms, at.deadline, Group::Own)?;
+            let pid = spawn_survivor(ms, at.deadline, Group::Own)?;
+            progress.log(&format!("escapee {pid} {}", start_ticks(pid)?))?;
             Ok(Instant::now())
         }
         Step::Exit { code: _, stderr } => {
@@ -829,8 +832,8 @@ enum Group {
 /// Starts `sleep` in `group` for `ms`, capped by the time left before
 /// `deadline`, with its stdio detached so it holds no pipe of the
 /// adapter's. It is never waited for: it outlives the fake by design and
-/// exits on its own.
-fn spawn_survivor(ms: u64, deadline: Instant, group: Group) -> Result<(), String> {
+/// exits on its own. Returns its pid.
+fn spawn_survivor(ms: u64, deadline: Instant, group: Group) -> Result<u32, String> {
     let left = deadline.saturating_duration_since(Instant::now());
     let life = Duration::from_millis(ms).min(left);
     let mut command = Command::new("sleep");
@@ -848,9 +851,22 @@ fn spawn_survivor(ms: u64, deadline: Instant, group: Group) -> Result<(), String
     let survivor = command
         .spawn()
         .map_err(|error| format!("cannot start the survivor: {error}"))?;
+    let pid = survivor.id();
     // Not reaped here: the fake exits first and the survivor is reparented.
     drop(survivor);
-    Ok(())
+    Ok(pid)
+}
+
+/// Process `pid`'s start time in clock ticks (`/proc/<pid>/stat` field 22),
+/// which with the pid identifies it across pid reuse. The child is not yet
+/// reaped (this process is its parent), so its entry exists.
+fn start_ticks(pid: u32) -> Result<u64, String> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|error| format!("cannot read the escapee's stat: {error}"))?;
+    stat.rsplit_once(") ")
+        .and_then(|(_, rest)| rest.split_ascii_whitespace().nth(19))
+        .and_then(|ticks| ticks.parse().ok())
+        .ok_or_else(|| "malformed escapee stat".to_owned())
 }
 
 /// Replaces each `${name}` with its captured text and each `$${` with a

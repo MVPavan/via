@@ -1,5 +1,6 @@
 //! A replay fake's gate signal, sent by pid only to the launch that wrote
-//! it; and the stop of a process a case left behind. VIA's Host spawns and reaps the fake, so by the time a test signals
+//! it; and the stop of an escapee a case left behind, by its recorded
+//! identity. VIA's Host spawns and reaps the fake, so by the time a test signals
 //! a launch read from the fake's launch log, that launch may have ended
 //! and its pid gone to an unrelated process, whose default `SIGUSR1`
 //! action would end it.
@@ -33,22 +34,71 @@ pub(crate) fn gate(pid: u32, argv0: &Path) -> Result<(), String> {
         .map_err(|error| format!("fake {pid} ended before its signal: {error}"))
 }
 
-/// Kills the leftover `pid` Host's scan reported for a case, while it is
-/// still a process named `comm` (the pidfd pins it first, as in [`gate`]).
-/// One that already ended is fine: it exits on its own by design.
-pub(crate) fn stop_leftover(pid: u32, comm: &str) -> Result<(), String> {
-    let raw = i32::try_from(pid).map_err(|_| format!("pid {pid} out of range"))?;
-    let process = Pid::from_raw(raw).ok_or_else(|| format!("pid {pid} is no process"))?;
-    let Ok(pidfd) = pidfd_open(process, PidfdFlags::empty()) else {
-        return Ok(());
-    };
-    let Ok(name) = std::fs::read_to_string(format!("/proc/{pid}/comm")) else {
-        return Ok(());
-    };
-    if name.trim_end() != comm {
-        return Ok(());
+/// A process the fake left on purpose (`spawn_escapee`), identified as
+/// the fake recorded it when it started the process: pid and start ticks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Escapee {
+    pub(crate) pid: u32,
+    pub(crate) ticks: u64,
+}
+
+/// The escapees the fake recorded on its progress log `log`
+/// (`escapee <pid> <ticks> launch <n>`).
+pub(crate) fn escapees(log: &Path) -> Vec<Escapee> {
+    std::fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut words = line.strip_prefix("escapee ")?.split(' ');
+            Some(Escapee {
+                pid: words.next()?.parse().ok()?,
+                ticks: words.next()?.parse().ok()?,
+            })
+        })
+        .collect()
+}
+
+/// Process `pid`'s start ticks now, if it is live (not a zombie).
+pub(crate) fn start_ticks(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(") ")?.1;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields.next()?;
+    if matches!(state, "Z" | "X") {
+        return None;
     }
-    // An exit between the check and the send is the same end.
-    let _ = pidfd_send_signal(&pidfd, Signal::KILL);
-    Ok(())
+    fields.nth(18)?.parse().ok()
+}
+
+impl Escapee {
+    /// Whether the process now at `pid` is this escapee.
+    pub(crate) fn is_live(self) -> bool {
+        start_ticks(self.pid) == Some(self.ticks)
+    }
+
+    /// Kills this escapee, and only it: its pid is pinned by a pidfd
+    /// first, then its start ticks are checked, so a reused pid is never
+    /// signalled. Waits until it is gone.
+    pub(crate) fn stop(self) -> Result<(), String> {
+        let raw = i32::try_from(self.pid).map_err(|_| format!("pid {} out of range", self.pid))?;
+        let process = Pid::from_raw(raw).ok_or_else(|| format!("pid {raw} is no process"))?;
+        // Gone already, or the pid now names another process: nothing of ours
+        // is left to stop.
+        let Ok(pidfd) = pidfd_open(process, PidfdFlags::empty()) else {
+            return Ok(());
+        };
+        if !self.is_live() {
+            return Ok(());
+        }
+        // An exit between the check and the send is the same end.
+        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
+        let by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.is_live() {
+            if std::time::Instant::now() >= by {
+                return Err(format!("escapee {} outlived its stop", self.pid));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
+    }
 }

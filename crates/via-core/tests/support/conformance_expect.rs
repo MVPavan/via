@@ -114,7 +114,9 @@
 //! `leftovers` is `TurnEnd.leftovers`, Host's report-only scan (C2 §4.2):
 //! `{scope, processes: [{pid, comm, started_at}, …], total, incomplete}`,
 //! or null when no scan ran; a process's `pid` and `started_at` are
-//! run-specific, so a case states `comm` alone.
+//! run-specific, so a case states `comm` and `escapee`: the driver marks a
+//! process `escapee: true` only when it is one the fake recorded starting
+//! (`spawn_escapee`: pid and start ticks), still live under that identity.
 //!
 //! `warnings` holds what the adapter produces: the codes of the session
 //! plan's `RoutePlan.warnings` plus the turn's `warning` observations. A
@@ -534,7 +536,7 @@ const STOP_FACTS: &[&str] = &["acknowledged", "forced", "shared"];
 const INSTANCE: &[&str] = &["vendor_version", "version_status"];
 /// C2 `LeftoverReport`, and one of its processes.
 const LEFTOVERS: &[&str] = &["scope", "processes", "total", "incomplete"];
-const LEFTOVER_PROCESS: &[&str] = &["pid", "comm", "started_at"];
+const LEFTOVER_PROCESS: &[&str] = &["pid", "comm", "started_at", "escapee"];
 /// C2 `InstanceReport.version_status`: never `refused`.
 const INSTANCE_STATUS: &[&str] = &["tested", "untested"];
 /// C1 §3.1 `version_status`.

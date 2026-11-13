@@ -17,6 +17,8 @@
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
 mod daemon;
+#[path = "support/escapee.rs"]
+mod escapee;
 #[cfg(feature = "test-failpoints")]
 #[path = "support/failpoints.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
@@ -2754,9 +2756,10 @@ fn claude_structured_output_invalid_and_missing() -> TestResult {
 /// carries Host's report-only scan, taken once the process closed. A clean
 /// turn's is empty; a Bash-tool child that leads its own group (packet §7
 /// c7), out of the group cleanup's reach, outlives the turn and is
-/// reported. `incomplete` is only a boolean here: an unrelated same-uid
-/// process caught mid-`execve` marks a real scan incomplete on a busy host
-/// (runtime §5). The escapee is stopped here once reported.
+/// reported, by the identity the fake recorded for it. `incomplete` is
+/// only a boolean here: an unrelated same-uid process caught mid-`execve`
+/// marks a real scan incomplete on a busy host (runtime §5). The escapee
+/// is stopped here by that identity.
 #[test]
 fn claude_leftovers_on_the_envelope_through_daemon() -> TestResult {
     scenario("claude_leftovers_envelope", |d, evidence| {
@@ -2789,43 +2792,26 @@ fn claude_leftovers_on_the_envelope_through_daemon() -> TestResult {
         let escaped = session_of(&d.spawn(evidence, "spawn-escapee", &ask("TWO"), &[])?)?;
         let escaped = d.wait(evidence, &format!("{escaped}/1"))?;
         let leftovers = &escaped["leftovers"];
-        let pid = leftovers["processes"][0]["pid"].as_u64();
-        let reported = pid.map(|pid| stop_escapee(u32::try_from(pid).unwrap_or(0)));
+        let mut log = d.replayed.borrow().as_os_str().to_owned();
+        log.push(".progress");
+        let recorded = escapee::recorded(Path::new(&log));
+        // The report names exactly the fake's escapee: its recorded pid,
+        // still live with its recorded start ticks.
+        let exact = matches!(&recorded[..], [one] if one.is_live()
+            && leftovers["processes"][0]["pid"] == one.pid);
+        for one in &recorded {
+            one.stop().map_err(|error| fail(&error))?;
+        }
         check(
             completed(&escaped)
+                && exact
                 && leftovers["scope"] == "turn"
                 && leftovers["total"] == 1
                 && leftovers["incomplete"].is_boolean()
                 && leftovers["processes"][0]["comm"] == "sleep",
-            || format!("an escapee's leftovers: {escaped}"),
-        )?;
-        reported.unwrap_or_else(|| Err(fail("no escapee reported")))
+            || format!("an escapee's leftovers ({recorded:?}): {escaped}"),
+        )
     })
-}
-
-/// Kills the reported escapee `pid` while it is still the fake's `sleep`
-/// (pinned by a pidfd first), and confirms it gone.
-fn stop_escapee(pid: u32) -> Result<(), ScenarioError> {
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-    let process = i32::try_from(pid)
-        .ok()
-        .and_then(Pid::from_raw)
-        .ok_or_else(|| fail(&format!("pid {pid} is no process")))?;
-    if let Ok(pidfd) = pidfd_open(process, PidfdFlags::empty())
-        && fs::read_to_string(format!("/proc/{pid}/comm"))
-            .is_ok_and(|comm| comm.trim_end() == "sleep")
-    {
-        // An exit between the check and the send is the same end.
-        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
-    }
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !process::exited(pid).map_err(infra)? {
-        if Instant::now() >= deadline {
-            return Err(fail(&format!("escapee {pid} outlived its stop")));
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    Ok(())
 }
 
 /// S-LAUNCH, packet §4 B7: the vendor's environment comes only from the

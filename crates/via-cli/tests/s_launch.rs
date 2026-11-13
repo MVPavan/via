@@ -7,6 +7,8 @@
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses its probe only")]
 mod daemon;
+#[path = "support/escapee.rs"]
+mod escapee;
 #[path = "support/evidenced.rs"]
 #[expect(
     dead_code,
@@ -1614,10 +1616,11 @@ fn pi_completed_turn(escapee: bool) -> Value {
 /// C1 `leftovers` through the daemon on Pi (via-daz): every Pi envelope
 /// carries Host's report-only scan, taken once the process closed. A clean
 /// turn's is empty; a `setsid`-style escapee, out of the group cleanup's
-/// reach, outlives the turn and is reported. `incomplete` is only a
-/// boolean here: an unrelated same-uid process caught mid-`execve` marks a
-/// real scan incomplete on a busy host (runtime §5). The escapee is stopped
-/// here once reported, and nothing VIA started is left.
+/// reach, outlives the turn and is reported, by the identity the fake
+/// recorded for it. `incomplete` is only a boolean here: an unrelated
+/// same-uid process caught mid-`execve` marks a real scan incomplete on a
+/// busy host (runtime §5). The escapee is stopped here by that identity,
+/// and nothing VIA started is left.
 #[test]
 fn s_launch_pi_leftovers_on_the_envelope() -> TestResult {
     evidenced(|| {
@@ -1664,12 +1667,15 @@ fn s_launch_pi_leftovers_on_the_envelope() -> TestResult {
             return Err("two envelopes".into());
         };
         let leftovers = &escaped["leftovers"];
-        let reported = leftovers["processes"][0]["pid"]
-            .as_u64()
-            .map(u32::try_from)
-            .transpose()?;
-        if let Some(pid) = reported {
-            stop_escapee(pid)?;
+        let mut log = pi.as_os_str().to_owned();
+        log.push(".progress");
+        let recorded = escapee::recorded(Path::new(&log));
+        // The report names exactly the fake's escapee: its recorded pid,
+        // still live with its recorded start ticks.
+        let exact = matches!(&recorded[..], [one] if one.is_live()
+            && leftovers["processes"][0]["pid"] == one.pid);
+        for one in &recorded {
+            one.stop()?;
         }
         let empty = &clean["leftovers"];
         check(
@@ -1683,29 +1689,15 @@ fn s_launch_pi_leftovers_on_the_envelope() -> TestResult {
         )?;
         check(
             escaped["state"] == "completed"
+                && exact
                 && leftovers["scope"] == "turn"
                 && leftovers["total"] == 1
                 && leftovers["incomplete"].is_boolean()
                 && leftovers["processes"][0]["comm"] == "sleep",
-            || format!("an escapee's leftovers: {escaped}"),
+            || format!("an escapee's leftovers ({recorded:?}): {escaped}"),
         )?;
         nothing_left(&sandbox, &[&pi], Instant::now() + Duration::from_secs(15))
     })
-}
-
-/// Kills the reported escapee `pid` while it is still the fake's `sleep`
-/// (pinned by a pidfd first), and waits until it is gone.
-fn stop_escapee(pid: u32) -> TestResult {
-    use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
-    let process = Pid::from_raw(i32::try_from(pid)?).ok_or("pid 0")?;
-    if let Ok(pidfd) = pidfd_open(process, PidfdFlags::empty())
-        && fs::read_to_string(format!("/proc/{pid}/comm"))
-            .is_ok_and(|comm| comm.trim_end() == "sleep")
-    {
-        // An exit between the check and the send is the same end.
-        let _ = pidfd_send_signal(&pidfd, Signal::KILL);
-    }
-    all_gone(&[pid], Instant::now() + Duration::from_secs(5))
 }
 
 /// A fake `opencode serve --stdio` answering only the handshake's routes:

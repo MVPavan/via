@@ -446,25 +446,79 @@ async fn run_turn<P: PrivateProtocol>(
     let WireParts { sender, messages } = connection.into_parts();
     let mut serving = Serving::new(turn, &sender, hop, deadline, signals, P::open(input));
     let (result, closed_by) = serve_turn(&mut serving, &sender, messages, start).await;
-    let leftovers = leftovers::<P>(&sender, closed_by).await;
-    (result, Lane::Opened(serving.into_lane(), leftovers))
+    let Some(closed_by) = closed_by.filter(|_| P::SCANS_LEFTOVERS) else {
+        return (result, Lane::Opened(serving.into_lane(), None));
+    };
+    let gone = vendor_gone(&retirement::<P>(&result));
+    let scanner = &sender;
+    let leftovers = leftovers(gone, closed_by, |by| async move {
+        // Test builds: the scan is about to start; nothing is read yet.
+        // A failpoint error only ends the pause.
+        #[cfg(feature = "test-failpoints")]
+        let _ = via_wire::failpoint::hit_async("routes.leftovers.scan").await;
+        scanner.report_leftovers(LeftoverScope::Turn, by).await
+    })
+    .await;
+    let result = forced_after_scan(&serving, result);
+    (result, Lane::Opened(serving.into_lane(), Some(leftovers)))
+}
+
+/// Whether the close proved the vendor gone: a Host-confirmed exit, or
+/// Host's group absence. Only then may a scan attribute what it finds to
+/// the turn; otherwise the vendor itself may still be live.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum VendorGone {
+    Proven,
+    Unproven,
+}
+
+/// [`VendorGone`] from a route result's process facts.
+fn vendor_gone(retired: &Retirement) -> VendorGone {
+    if retired.exit.is_some() || matches!(retired.cleanup, Some(WireCleanup::Quiescent)) {
+        VendorGone::Proven
+    } else {
+        VendorGone::Unproven
+    }
 }
 
 /// Host's report-only leftover scan for a turn whose process closed by
 /// `closed_by` (C2 §4.2, runtime §5): once, after close and drain, within
 /// that unchanged bound and Host's one-second cap; it signals nothing. A
 /// bound already passed gives an incomplete report, never a later one.
-/// `None` when the protocol takes no scan or the process was kept.
-async fn leftovers<P: PrivateProtocol>(
-    sender: &WireSender,
-    closed_by: Option<Deadline>,
-) -> Option<LeftoverReport> {
-    let closed_by = closed_by.filter(|_| P::SCANS_LEFTOVERS)?;
-    Some(
-        sender
-            .report_leftovers(LeftoverScope::Turn, closed_by)
-            .await,
-    )
+/// Without proof the vendor is gone nothing is read: the report is
+/// incomplete and empty, since the vendor itself carries the marker.
+async fn leftovers<F, S>(gone: VendorGone, closed_by: Deadline, scan: S) -> LeftoverReport
+where
+    S: FnOnce(Deadline) -> F,
+    F: Future<Output = LeftoverReport>,
+{
+    match gone {
+        VendorGone::Proven => scan(closed_by).await,
+        VendorGone::Unproven => LeftoverReport {
+            scope: LeftoverScope::Turn,
+            processes: Vec::new(),
+            total: 0,
+            incomplete: true,
+        },
+    }
+}
+
+/// S1 rule 4 across the scan: the daemon force, raised while the scan ran
+/// after the outcome was decided, still decides it, as one raised before
+/// the close did. The process evidence and the report are kept.
+fn forced_after_scan<P: PrivateProtocol>(
+    serving: &Serving<'_, P>,
+    result: Result<P::Result, RouteFailure>,
+) -> Result<P::Result, RouteFailure> {
+    if serving.signals.force.borrow().is_none() {
+        return result;
+    }
+    let cause = RouteError::ForceStopped { turn: serving.turn };
+    match result {
+        // A result's undecoded message, if any, failed the turn already.
+        Ok(result) => Err(serving.failure_with(cause, &result, None)),
+        Err(failure) => Err(RouteFailure { cause, ..failure }),
+    }
 }
 
 /// [`run_turn`] once the connection is open: every exit finishes the
@@ -775,4 +829,73 @@ async fn finalize<P: PrivateProtocol>(
     // as the vendor's own.
     serving.after_terminal()?;
     Ok(exit)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{
+        Deadline, ExitReport, LeftoverReport, LeftoverScope, Retirement, VendorGone, WireCleanup,
+        leftovers, vendor_gone,
+    };
+
+    fn retired(exit: Option<ExitReport>, cleanup: Option<WireCleanup>) -> Retirement {
+        Retirement {
+            launched: true,
+            exit,
+            cleanup,
+            forced: false,
+            journal_uncertain: false,
+        }
+    }
+
+    /// Review r1 #2: only a Host-confirmed exit or group absence proves the
+    /// vendor gone; an uncertain close with no exit proves nothing.
+    #[test]
+    fn vendor_gone_needs_an_exit_or_group_absence() {
+        let exited = Some(ExitReport {
+            code: Some(0),
+            signal: None,
+        });
+        assert_eq!(vendor_gone(&retired(exited, None)), VendorGone::Proven);
+        assert_eq!(
+            vendor_gone(&retired(None, Some(WireCleanup::Quiescent))),
+            VendorGone::Proven
+        );
+        assert_eq!(
+            vendor_gone(&retired(None, Some(WireCleanup::Uncertain))),
+            VendorGone::Unproven
+        );
+        assert_eq!(vendor_gone(&retired(None, None)), VendorGone::Unproven);
+    }
+
+    /// Review r1 #2: after an uncertain close the scan is never started (no
+    /// candidate is read) and the report is incomplete and empty; with
+    /// proof it runs once, under the close's own bound.
+    #[tokio::test]
+    async fn an_unproven_close_reads_nothing() {
+        let by = Deadline::at(tokio::time::Instant::now() + std::time::Duration::from_secs(3));
+        let scans = Cell::new(0);
+        let scan = |bound: Deadline| {
+            scans.set(scans.get() + 1);
+            assert_eq!(bound.instant(), by.instant());
+            async {
+                LeftoverReport {
+                    scope: LeftoverScope::Turn,
+                    processes: Vec::new(),
+                    total: 0,
+                    incomplete: false,
+                }
+            }
+        };
+        let report = leftovers(VendorGone::Unproven, by, scan).await;
+        assert_eq!(scans.get(), 0);
+        assert!(report.incomplete);
+        assert_eq!((report.scope, report.total), (LeftoverScope::Turn, 0));
+        assert!(report.processes.is_empty());
+        let report = leftovers(VendorGone::Proven, by, scan).await;
+        assert_eq!(scans.get(), 1);
+        assert!(!report.incomplete);
+    }
 }

@@ -771,8 +771,11 @@ group leader, reachable only by a parent-pid walk: such descendants are
 outside the group, are the agent's responsibility, and are reported as
 leftovers (C2 §4.2), never part of cleanup: Host's report-only scan runs once
 per turn after Claude's process closed, within the close's bound, and its
-report is on every envelope of a turn whose process started (`null` only
-when none started). A SIGKILL of Claude leaves every
+report is on every envelope of a turn whose connection opened. It reads
+nothing unless Host confirmed the vendor's exit or proved its group absent;
+otherwise the report is `incomplete` and empty. `null` means no scan ran:
+nothing launched, or Wire's acquisition failed, possibly after the vendor
+started, and dropped the anchor control a scan needs. A SIGKILL of Claude leaves every
 tool running; those are leftovers too. A terminal result alone never proves
 child absence. Group escape limitations remain public.
 Do not dispatch the next turn until Core permits it under the cleanup gate.

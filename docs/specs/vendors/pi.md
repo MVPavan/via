@@ -851,8 +851,10 @@ SIGTERM and SIGHUP (E31). Tools that escape (`setsid`, or any tool after a
 SIGKILL of Pi) are leftovers (C2 §4.2), to be found through the inherited
 marker (E32): Host's report-only scan runs once per turn after Pi's
 process closed, within the close's bound, and reports them on the turn's
-envelope, as Claude's (via-daz). `leftovers` is `null` only when no process
-started.
+envelope, as Claude's (via-daz); without Host's confirmed exit or group
+absence it reads nothing and reports `incomplete`. `null` means no scan ran:
+nothing launched, or Wire's acquisition failed, possibly after Pi started,
+and dropped the anchor control a scan needs.
 
 **Recover:** unsupported, as Claude: `Unknown`, or `Dead` only with
 Host-confirmed death; no resend.
