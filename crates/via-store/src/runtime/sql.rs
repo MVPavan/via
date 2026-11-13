@@ -25,7 +25,8 @@ use super::{
         append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
         commit_tree_op_escalation, read_cleanup_evidence, read_mail_page, read_open_tree_ops,
-        read_root, read_root_key, read_session_tree, read_tree_op,
+        read_root, read_root_key, read_root_status, read_session_tree, read_session_tree_status,
+        read_tree_op,
     },
 };
 use crate::{
@@ -353,6 +354,7 @@ impl Command {
                 | Self::SessionAnchorsUnproven(..)
                 | Self::RootKey(..)
                 | Self::Root(..)
+                | Self::RootStatus(..)
                 | Self::AuthenticateNode(..)
                 | Self::SessionTree(..)
                 | Self::MailPage(..)
@@ -396,6 +398,7 @@ impl Command {
             Self::SessionAnchorsUnproven(..) => "store.read.corrupt.session_anchors",
             Self::RootKey(..) => "store.read.corrupt.root_key",
             Self::Root(..) => "store.read.corrupt.root",
+            Self::RootStatus(..) => "store.read.corrupt.root_status",
             Self::AuthenticateNode(..) => "store.read.corrupt.authenticate_node",
             Self::SessionTree(..) => "store.read.corrupt.session_tree",
             Self::MailPage(..) => "store.read.corrupt.mail",
@@ -559,6 +562,7 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         }
         Command::RootKey(key, reply) => reply!(reply, read_root_key(conn, &key)),
         Command::Root(root, reply) => reply!(reply, read_root(conn, &root)),
+        Command::RootStatus(root, reply) => reply!(reply, read_root_status(conn, &root)),
         Command::AuthenticateNode(node, hash, reply) => {
             reply!(reply, authenticate_node(conn, &node, &hash));
         }
@@ -799,6 +803,7 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
         | Command::SessionAnchorsUnproven(..)
         | Command::RootKey(..)
         | Command::Root(..)
+        | Command::RootStatus(..)
         | Command::AuthenticateNode(..)
         | Command::SessionTree(..)
         | Command::MailPage(..)
@@ -1209,9 +1214,10 @@ fn read_keyed_operation(
 /// and the frozen session parameters and capabilities as stored text.
 const ROUTE_COLUMNS: &str = "harness,json_extract(receipt,'$.route'),
     coalesce(adapter_version,json_extract(receipt,'$.adapter_version')),
-    vendor_session_id,transcript_hint,params,json_extract(receipt,'$.capabilities')";
+    vendor_session_id,transcript_hint,params,json_extract(receipt,'$.capabilities'),
+    label,tree_root IS NOT NULL";
 
-/// The route identity read at `first` and the six columns after it.
+/// The route identity read at `first` and the eight columns after it.
 fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRoute> {
     Ok(SessionRoute {
         harness: row.get(first)?,
@@ -1221,6 +1227,8 @@ fn route_at(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<SessionRo
         transcript: row.get(first + 4)?,
         params: row.get(first + 5)?,
         capabilities: row.get(first + 6)?,
+        label: row.get(first + 7)?,
+        in_tree: row.get(first + 8)?,
     })
 }
 
@@ -2580,8 +2588,9 @@ fn read_events_page(conn: &Connection, query: &EventsQuery) -> Result<EventsRead
 /// length checked before its summary is built). `next` is the last
 /// examined `ord`, `None` once the oldest session was examined.
 fn read_list_page(conn: &Connection, query: &ListQuery) -> Result<ListPage, StoreError> {
-    /// A summary's encoded members besides its variable text.
-    const SUMMARY_FIXED: usize = 192;
+    /// A summary's encoded members besides its variable text, with its
+    /// `parent` id and `depth` (ownership §3.11).
+    const SUMMARY_FIXED: usize = 240;
     /// Most bytes one text byte encodes to (`\u0001`).
     const ESCAPED: usize = 6;
     let before = match query.before {
@@ -2596,7 +2605,7 @@ fn read_list_page(conn: &Connection, query: &ListQuery) -> Result<ListPage, Stor
     let mut statement = conn
         .prepare(
             "SELECT id,state,admission,harness,json_extract(params,'$.model'),label,
-                created_ms,updated_ms,ord
+                created_ms,updated_ms,ord,parent_session,tree_root,depth
              FROM sessions WHERE ord<?1 ORDER BY ord DESC LIMIT 1000",
         )
         .map_err(sql_error)?;
@@ -2626,7 +2635,20 @@ fn read_list_page(conn: &Connection, query: &ListQuery) -> Result<ListPage, Stor
         let harness: String = row.get(3).map_err(sql_error)?;
         let label = text(row, 5)?;
         let updated_ms: i64 = row.get(7).map_err(sql_error)?;
+        let parent_session = text(row, 9)?;
+        let tree_root = text(row, 10)?;
+        let depth: u32 = row.get(11).map_err(sql_error)?;
+        // Ownership §3.11: a depth-1 child's owner is its root.
+        let parent = parent_session.or_else(|| tree_root.clone().filter(|_| depth > 0));
         let matches = query.state.as_ref().is_none_or(|wanted| *wanted == state)
+            && query
+                .parent
+                .as_ref()
+                .is_none_or(|wanted| parent.as_deref() == Some(wanted.as_str()))
+            && query
+                .root
+                .as_ref()
+                .is_none_or(|wanted| tree_root.as_deref() == Some(wanted.as_str()))
             && query
                 .harness
                 .as_ref()
@@ -2651,6 +2673,8 @@ fn read_list_page(conn: &Connection, query: &ListQuery) -> Result<ListPage, Stor
             label,
             created_ms: row.get(6).map_err(sql_error)?,
             last_active_ms: updated_ms,
+            parent,
+            depth,
         });
         if sessions.len() == query.limit as usize {
             break;
@@ -2802,6 +2826,7 @@ fn read_session_status(
         Some((number, _)) => read_step_page(conn, session, *number, query)?,
         None => (Vec::new(), false),
     };
+    let ownership = read_session_tree_status(conn, &query.session)?;
     Ok(Some(SessionStatus {
         state,
         admission,
@@ -2824,6 +2849,7 @@ fn read_session_status(
         turns,
         steps,
         more,
+        ownership,
     }))
 }
 

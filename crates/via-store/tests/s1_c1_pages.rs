@@ -295,6 +295,8 @@ fn query(before: Option<u64>, label: Option<&str>, limit: u32) -> ListQuery {
         label: label.map(str::to_owned),
         since_ms: None,
         limit,
+        parent: None,
+        root: None,
     }
 }
 

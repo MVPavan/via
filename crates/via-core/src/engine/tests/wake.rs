@@ -51,7 +51,7 @@ fn events_params(params: &Value) -> EventsParams {
 
 /// In a child, activates the failpoint controller before the Engine opens,
 /// with `points` counted; returns its directory.
-fn counted(root: &Path, points: &[&str]) -> PathBuf {
+pub(super) fn counted(root: &Path, points: &[&str]) -> PathBuf {
     let dir = root.join("failpoints");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     for point in points {

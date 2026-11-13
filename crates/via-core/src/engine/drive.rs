@@ -2999,6 +2999,9 @@ pub(super) fn ended_record(
         record.vendor,
     );
     let envelope = serde_json::to_value(&envelope).map_err(|_| ApiError::STORE)?;
+    // Ownership §5.1: a tree session's terminal carries its notice, in the
+    // same transaction, whatever ended the turn.
+    let notice = super::tree::notice(&started.plan.frozen, &envelope);
     Ok(TerminalRecord {
         session_id: started.session.clone(),
         turn: started.turn,
@@ -3006,7 +3009,7 @@ pub(super) fn ended_record(
         event,
         steps,
         link_released,
-        notice: None,
+        notice,
     })
 }
 

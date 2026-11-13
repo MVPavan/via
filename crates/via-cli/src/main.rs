@@ -46,6 +46,17 @@ Examples:
 
 On timeout the turn keeps running; run wait again.";
 
+const MAILBOX_EXAMPLES: &str = "\
+Examples:
+  via root open --label run-1 --handle-file root.handle
+  via spawn --harness <HARNESS> --model <MODEL> --prompt \"Fix the test\" \\
+      --parent r_9c2kq7m1zt4a --parent-handle-file root.handle --background
+  via mailbox r_9c2kq7m1zt4a --wait-ms 30000      notices not yet acknowledged
+  via mailbox ack r_9c2kq7m1zt4a --through 7 --handle-file root.handle
+
+Each notice says a child's turn ended; read it with `via result`. Notices
+come back until acknowledged.";
+
 const MODELS_EXAMPLES: &str = "\
 Examples:
   via models
@@ -101,6 +112,14 @@ enum Command {
     /// List the models each harness offers
     #[command(after_help = MODELS_EXAMPLES)]
     Models(ModelsArgs),
+    /// Open a root that owns child sessions and collects their completions
+    Root {
+        #[command(subcommand)]
+        command: RootCommand,
+    },
+    /// Read a root's or session's completion notices, or acknowledge them
+    #[command(after_help = MAILBOX_EXAMPLES)]
+    Mailbox(MailboxArgs),
     /// Relay the VIA JSON-RPC API between stdin/stdout and the daemon (for integrations)
     Serve {
         /// Use stdin and stdout
@@ -144,6 +163,16 @@ struct SpawnArgs {
     /// Key that makes a retried spawn return the original receipt
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
+    /// Root (r_...) that owns the new session
+    #[arg(long, value_name = "ID")]
+    parent: Option<String>,
+    #[arg(
+        long,
+        requires = "parent",
+        value_name = "FILE",
+        help = "Read the parent's handle from a file (else VIA_PARENT_HANDLE)"
+    )]
+    parent_handle_file: Option<PathBuf>,
     #[command(flatten)]
     turn: TurnArgs,
     /// Return after the receipt instead of waiting for the result
@@ -478,7 +507,7 @@ struct CloseArgs {
 
 #[derive(Args)]
 struct StatusArgs {
-    /// Session ID (s_...)
+    /// Session ID (s_...) or root ID (r_...)
     session: String,
     /// Turn number to describe (default: the running turn, else the latest)
     #[arg(long, value_name = "N")]
@@ -538,6 +567,84 @@ struct ListArgs {
     /// Continue from a previous page's next cursor
     #[arg(long)]
     cursor: Option<String>,
+    /// Only the direct children of this root or session
+    #[arg(long, value_name = "ID", conflicts_with = "root")]
+    parent: Option<String>,
+    /// Only the sessions under this root, closed ones included
+    #[arg(long, value_name = "ID")]
+    root: Option<String>,
+    /// Print JSON even on a terminal
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum RootCommand {
+    /// Open a new root; its handle authorizes every session under it
+    Open(RootOpenArgs),
+}
+
+#[derive(Args)]
+struct RootOpenArgs {
+    /// Label for the root
+    #[arg(long)]
+    label: Option<String>,
+    /// Most open child sessions at once (1 to 32, default 32)
+    #[arg(long, value_name = "N")]
+    max_children: Option<u32>,
+    /// Deepest level of child sessions (default 1)
+    #[arg(long, value_name = "N")]
+    max_depth: Option<u32>,
+    /// Key that makes a retried open return the original receipt
+    #[arg(long, value_name = "KEY")]
+    idempotency_key: Option<String>,
+    #[command(flatten)]
+    handle: HandleArgs,
+    /// Print JSON even on a terminal
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
+struct MailboxArgs {
+    #[command(subcommand)]
+    command: Option<MailboxCommand>,
+    /// Root ID (r_...) or session ID (s_...) whose notices to read
+    #[arg(required = true)]
+    parent: Option<String>,
+    /// Show notices after this sequence number (default: the acknowledged one)
+    #[arg(long, value_name = "SEQ")]
+    after: Option<u64>,
+    /// Maximum notices to show (default 100, max 1000)
+    #[arg(long, value_name = "N")]
+    limit: Option<u32>,
+    /// Wait up to this many milliseconds for a notice (max 30000)
+    #[arg(long, value_name = "MS")]
+    wait_ms: Option<u64>,
+    /// Keep printing new notices until Ctrl-C
+    #[arg(long)]
+    follow: bool,
+    /// Print JSON even on a terminal
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum MailboxCommand {
+    /// Acknowledge notices up to a sequence number, so they are not shown again
+    Ack(MailAckArgs),
+}
+
+#[derive(Args)]
+struct MailAckArgs {
+    /// Root ID (r_...) or session ID (s_...) whose notices to acknowledge
+    parent: String,
+    /// Acknowledge every notice up to this sequence number
+    #[arg(long, value_name = "SEQ")]
+    through: u64,
+    #[command(flatten)]
+    handle: HandleArgs,
     /// Print JSON even on a terminal
     #[arg(long)]
     json: bool,
@@ -591,6 +698,13 @@ impl Command {
             Self::List(args) => args.json,
             Self::Describe(args) => args.json,
             Self::Models(args) => args.json,
+            Self::Root {
+                command: RootCommand::Open(args),
+            } => args.json,
+            Self::Mailbox(args) => match &args.command {
+                Some(MailboxCommand::Ack(ack)) => ack.json,
+                None => args.json,
+            },
             Self::Daemon {
                 command: Some(DaemonCommand::Status { json } | DaemonCommand::Stop { json, .. }),
             } => *json,
@@ -830,7 +944,127 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
                 Output::new(View::Models, args.json),
             )
         }
+        Command::Root {
+            command: RootCommand::Open(args),
+        } => root_open(args),
+        Command::Mailbox(args) => mailbox(args),
         Command::Serve { .. } => client::serve_stdio().await,
+    }
+}
+
+/// `via root open` (ownership §3.2): the receipt shows a generated handle
+/// once, as a spawn's does.
+fn root_open(args: RootOpenArgs) -> anyhow::Result<i32> {
+    let handle = args.handle.read(true)?;
+    let mut params = json!({"handle": handle});
+    if let Some(label) = args.label {
+        params["label"] = Value::String(label);
+    }
+    if args.max_children.is_some() || args.max_depth.is_some() {
+        let mut limits = json!({});
+        if let Some(max) = args.max_children {
+            limits["max_children"] = Value::from(max);
+        }
+        if let Some(max) = args.max_depth {
+            limits["max_depth"] = Value::from(max);
+        }
+        params["limits"] = limits;
+    }
+    if let Some(key) = args.idempotency_key {
+        params["idempotency_key"] = Value::String(key);
+    }
+    let mut receipt = client::request("root/open", &params, true)?;
+    if let Some(result) = receipt.get_mut("result").and_then(Value::as_object_mut) {
+        result.insert("handle".to_owned(), Value::String(handle));
+    }
+    Ok(
+        match client::emit_response(&receipt, Output::new(View::Other, args.json))? {
+            Some(_) => 0,
+            None => 2,
+        },
+    )
+}
+
+/// `via mailbox` (ownership §3.5, §3.6): a page of notices, `--follow`
+/// long-polling from each page's `next_after`, or `ack`.
+fn mailbox(args: MailboxArgs) -> anyhow::Result<i32> {
+    if let Some(MailboxCommand::Ack(ack)) = args.command {
+        let handle = ack.handle.read(false)?;
+        let params = json!({"parent": ack.parent, "handle": handle, "through": ack.through});
+        return client::call(
+            "mailbox/ack",
+            &params,
+            true,
+            Output::new(View::Other, ack.json),
+        );
+    }
+    let parent = args.parent.ok_or_else(|| {
+        client::RequestError::invalid_params("parent", "a root or session ID is required")
+    })?;
+    let mut params = json!({"parent": parent});
+    if let Some(after) = args.after {
+        params["after"] = Value::from(after);
+    }
+    if let Some(limit) = args.limit {
+        params["limit"] = Value::from(limit);
+    }
+    if args.follow {
+        return mailbox_follow(params, args.wait_ms, args.json);
+    }
+    if let Some(wait) = args.wait_ms {
+        params["wait_ms"] = Value::from(wait);
+    }
+    client::call_within(
+        "mailbox",
+        &params,
+        true,
+        Output::new(View::Other, args.json),
+        events_read(args.wait_ms),
+    )
+}
+
+/// `via mailbox --follow`: long-polls from each reply's `next_after` and
+/// writes each page that has notices, as `events --follow` writes events,
+/// until Ctrl-C (exit 130) or a request error (exit 2).
+fn mailbox_follow(mut params: Value, wait_ms: Option<u64>, json: bool) -> anyhow::Result<i32> {
+    let wait = wait_ms
+        .filter(|wait| *wait > 0)
+        .unwrap_or(via_core::EVENTS_WAIT_MAX_MS);
+    params["wait_ms"] = Value::from(wait);
+    let read = events_read(Some(wait));
+    let as_json = render::wants_json(json, io::IsTerminal::is_terminal(&io::stdout()));
+    let _interrupt = exit_on_interrupt()?;
+    loop {
+        let response = client::request_within("mailbox", &params, true, read)?;
+        if response.get("error").is_some() {
+            client::emit_response(&response, Output::new(View::Other, json))?;
+            return Ok(2);
+        }
+        let page = response
+            .get("result")
+            .ok_or_else(|| anyhow::anyhow!("daemon reply has no result"))?;
+        if page["notices"]
+            .as_array()
+            .is_some_and(|notices| !notices.is_empty())
+        {
+            let mut stdout = io::stdout().lock();
+            if as_json {
+                write_json(&mut stdout, page)?;
+            } else {
+                io::Write::write_all(&mut stdout, render::render(View::Other, page).as_bytes())?;
+            }
+            io::Write::flush(&mut stdout)?;
+        }
+        // A page whose first read the bound cut has no cursor: read again
+        // from the default.
+        let next = &page["next_after"];
+        if next.is_null() {
+            if let Some(params) = params.as_object_mut() {
+                params.remove("after");
+            }
+        } else {
+            params["after"] = next.clone();
+        }
     }
 }
 
@@ -892,6 +1126,13 @@ fn spawn(args: SpawnArgs) -> anyhow::Result<i32> {
     }
     if let Some(key) = args.idempotency_key {
         params["idempotency_key"] = Value::String(key);
+    }
+    if let Some(parent) = args.parent {
+        params["parent"] = Value::String(parent);
+        // Never from argv: a file, else `VIA_PARENT_HANDLE`.
+        params["parent_handle"] = Value::String(client::read_parent_handle(
+            args.parent_handle_file.as_deref(),
+        )?);
     }
     args.turn.apply(&mut params)?;
     if !args.vendor_args.is_empty() {
@@ -977,6 +1218,29 @@ fn envelope_exit_code(envelope: &Value) -> i32 {
 
 /// `via status` (C1 §3.7): the omitted members take the daemon's defaults.
 fn status(args: &StatusArgs) -> anyhow::Result<i32> {
+    // Ownership §3.1: an `r_` id is a root's status, which has no turns
+    // or steps: their options are refused here, naming the option.
+    if args.session.starts_with("r_") {
+        for (field, given) in [
+            ("turn", args.turn.is_some()),
+            ("after_step", args.after_step.is_some()),
+            ("limit", args.limit.is_some()),
+        ] {
+            if given {
+                return Err(client::RequestError::invalid_params(
+                    field,
+                    "a root's status takes no turn, step or limit options",
+                )
+                .into());
+            }
+        }
+        return client::call(
+            "status",
+            &json!({"root": args.session}),
+            true,
+            Output::new(View::Other, args.json),
+        );
+    }
     let mut params = json!({"session":args.session});
     for (member, value) in [
         ("turn", args.turn),
@@ -1101,6 +1365,8 @@ fn list(args: ListArgs) -> anyhow::Result<i32> {
         ("label", args.label),
         ("since", args.since),
         ("cursor", args.cursor),
+        ("parent", args.parent),
+        ("root", args.root),
     ] {
         if let Some(value) = value {
             params[member] = Value::from(value);

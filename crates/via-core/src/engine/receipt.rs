@@ -9,7 +9,7 @@ use std::{
 use serde_json::Value;
 use via_store::{
     BLOB_CHUNK, BlobRef, INLINE_MAX, OperationRecord, Prompt, PromptFileError, ResumeRecord,
-    SessionSnapshot, SpawnKey, SpawnRecord, StoreError,
+    SessionSnapshot, SpawnKey, SpawnRecord, StoreError, TreeReceipt,
 };
 
 use via_adapters::{
@@ -21,8 +21,9 @@ use super::journal::{self, Head};
 use super::lane::SteerKey;
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
 use super::queue::{DAEMON_QUEUE_LIMIT, SESSION_QUEUE_LIMIT, Slot, Steering};
+use super::tree::{self, Parent};
 use super::{Admission, Engine, Receipted, lock};
-use crate::api::retry_identity_of;
+use crate::api::retry_identity_with;
 use crate::api::{
     Event, EventBody, Named, PATH_MAX, PlanFields, PromptSource, Receipt, TurnReceipt, Warning,
     retry_key, rfc3339,
@@ -39,7 +40,7 @@ impl Engine {
     /// the request; one that may have committed, or hit corruption, latches
     /// and is `unknown` with `retry: same_key_only`, which restart recovery
     /// settles.
-    fn receipt_failed(&self, error: &StoreError, admission: &Admission<'_>) -> ApiError {
+    pub(super) fn receipt_failed(&self, error: &StoreError, admission: &Admission<'_>) -> ApiError {
         let outcome = WriteOutcome::of(error);
         self.store_failure(FailureSite::Receipt, outcome, FailureScope::Request)
             .finish_held(admission);
@@ -266,6 +267,14 @@ impl Engine {
     ) -> Result<Receipted, ApiError> {
         let source = params.take_prompt()?;
         let mut members = params.session_members()?;
+        // Fix round 1 #1: the schema compiles off the executor, no lock held.
+        self.check_schema(params.per_turn().overrides()?.schema())
+            .await?;
+        let hash = hash_handle(&params.handle)?;
+        let key = retry_key(params.idempotency_key.as_deref())?.map(str::to_owned);
+        // Ownership §2: the parent exists and its handle authenticates
+        // before the key is looked up and before any file I/O or blob.
+        let parent = self.spawn_parent(&params).await?;
         // Sol r1 #4: an `instructions {path}` is read when the request is received.
         let instructions = match members.instructions_path.take() {
             Some(path) => {
@@ -275,11 +284,6 @@ impl Engine {
             }
             None => None,
         };
-        // Fix round 1 #1: the schema compiles off the executor, no lock held.
-        self.check_schema(params.per_turn().overrides()?.schema())
-            .await?;
-        let hash = hash_handle(&params.handle)?;
-        let key = retry_key(params.idempotency_key.as_deref())?.map(str::to_owned);
         // Checked with no lock held, applied only to new work: a keyed
         // replay comes before any current-state check (runtime §6).
         let cwd = self.session_cwd(params.cwd.take()).await;
@@ -293,9 +297,10 @@ impl Engine {
         let free = self.free_space().await;
         let receipted = match key
             .map(|key| {
-                retry_identity_of(
+                // Ownership §2: each handle replaced by its hash.
+                retry_identity_with(
                     raw_params,
-                    &hash,
+                    (&hash, parent.as_ref().map(|parent| &parent.hash)),
                     content.as_deref(),
                     instructions.as_deref(),
                 )
@@ -305,7 +310,7 @@ impl Engine {
         {
             Ok(key) => {
                 self.spawn_admitted(
-                    (params, members),
+                    (params, members, parent),
                     (prompt, encoded, cwd),
                     (hash, key, free),
                     &mut pending,
@@ -347,7 +352,7 @@ impl Engine {
     /// have happened, and left for discard otherwise.
     async fn spawn_admitted(
         &self,
-        (params, members): (SpawnParams, SessionMembers),
+        (params, members, parent): (SpawnParams, SessionMembers, Option<Parent>),
         (prompt, encoded, cwd): (Prompt, usize, Result<String, ApiError>),
         (hash, key, free): ([u8; 32], Option<SpawnKey>, Option<FreeSpace>),
         pending: &mut Option<BlobRef>,
@@ -396,7 +401,12 @@ impl Engine {
             capabilities: planned.plan.capabilities.clone(),
             effective: planned.effective.c1(),
         };
-        let receipt = serde_json::to_value(&receipt).map_err(|_| ApiError::STORE)?;
+        let mut receipt = serde_json::to_value(&receipt).map_err(|_| ApiError::STORE)?;
+        // Ownership §3.3: a child's receipt names its parent, root and
+        // depth, and its effective tree deadline.
+        if let Some(parent) = &parent {
+            tree::child_receipt(&mut receipt, parent);
+        }
         let at = rfc3339(SystemTime::now());
         let initial_event = Event {
             seq: 1,
@@ -410,24 +420,28 @@ impl Engine {
         #[cfg(test)]
         self.hold(&self.faults.hold_receipt).await;
         let adopting = pending.take();
-        let stored = self
-            .store
-            .commit_keyed_spawn(
-                SpawnRecord {
-                    session_id: session.clone(),
-                    handle_hash: hash,
-                    receipt: receipt.clone(),
-                    // Design §11.1 (A14), adapter design §5.1 #25: the
-                    // frozen session parameters, from the plan.
-                    params: intake::frozen_params(&planned, (&params, &members, &cwd))?,
-                    label: params.label,
-                    effective: planned.effective.stored()?,
-                    prompt,
-                    initial_event,
-                },
-                key,
-            )
-            .await;
+        let record = SpawnRecord {
+            session_id: session.clone(),
+            handle_hash: hash,
+            receipt: receipt.clone(),
+            // Design §11.1 (A14), adapter design §5.1 #25: the
+            // frozen session parameters, from the plan.
+            params: intake::frozen_params(&planned, (&params, &members, &cwd))?,
+            label: params.label,
+            effective: planned.effective.stored()?,
+            prompt,
+            initial_event,
+        };
+        let stored = match &parent {
+            None => self.store.commit_keyed_spawn(record, key).await,
+            Some(parent) => match self.commit_child(record, key, parent).await {
+                Ok(stored) => stored,
+                Err(refused) => {
+                    *pending = adopting;
+                    return Err(refused);
+                }
+            },
+        };
         if let Err(error) = self.receipt_reply(stored) {
             if WriteOutcome::of(&error) == WriteOutcome::NotCommitted {
                 *pending = adopting;
@@ -611,6 +625,11 @@ impl Engine {
         operation: Option<(String, via_store::Identity)>,
         (admission, pending): (&Admission<'_>, &mut Option<BlobRef>),
     ) -> Result<Receipted, ApiError> {
+        let guard = if snapshot.route.in_tree {
+            self.tree_guard(&session).await?
+        } else {
+            None
+        };
         let turn = TurnNumber::try_from(snapshot.turns + 1).map_err(|_| ApiError::STORE)?;
         let slot = self.slot_for(&session);
         let receipt = TurnReceipt {
@@ -639,21 +658,34 @@ impl Engine {
         }
         .to_value()?;
         let adopting = pending.take();
-        let committed = self
-            .store
-            .commit_resume(ResumeRecord {
-                session_id: session.clone(),
-                turn,
-                prompt,
-                effective: effective.stored()?,
-                event,
-                operation: operation.map(|(op_key, identity)| OperationRecord {
-                    op_key,
-                    identity,
-                    result: receipt.clone(),
-                }),
-            })
-            .await;
+        let record = ResumeRecord {
+            session_id: session.clone(),
+            turn,
+            prompt,
+            effective: effective.stored()?,
+            event,
+            operation: operation.map(|(op_key, identity)| OperationRecord {
+                op_key,
+                identity,
+                result: receipt.clone(),
+            }),
+        };
+        // Ownership §7.1, §8.1: a tree session's receipt carries its guard;
+        // its refusal wrote nothing.
+        let committed = match guard {
+            None => self.store.commit_resume(record).await,
+            Some(guard) => match self.store.commit_tree_resume(record, guard).await {
+                Ok(TreeReceipt::Committed(())) => Ok(()),
+                Ok(TreeReceipt::Refused(refusal)) => {
+                    *pending = adopting;
+                    drop(head);
+                    drop(slot);
+                    self.retire(&session);
+                    return Err(tree::refused(refusal, None));
+                }
+                Err(error) => Err(error),
+            },
+        };
         match self.receipt_reply(committed) {
             Ok(()) => head.committed(1),
             // Store's same-transaction closing check: a refusal, not a

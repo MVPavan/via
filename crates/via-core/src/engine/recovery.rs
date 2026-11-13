@@ -668,6 +668,8 @@ impl Engine {
             (identity, instance, &plan),
         );
         let envelope = serde_json::to_value(&envelope).map_err(|_| ApiError::STORE)?;
+        // Ownership §8.3: recovery's `unknown` carries its notice.
+        let notice = super::tree::notice(&plan.frozen, &envelope);
         let committed = journal::commit_terminal(
             &self.store,
             TerminalRecord {
@@ -677,7 +679,7 @@ impl Engine {
                 event,
                 steps: Vec::new(),
                 link_released,
-                notice: None,
+                notice,
             },
             None,
         )

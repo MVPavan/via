@@ -844,6 +844,182 @@ fn s1_f09_kill_while_running_restarts_unknown_no_resend() -> TestResult {
     })
 }
 
+// ------------------------------------------------------- ownership O2
+
+/// The root handle of the ownership scenario.
+const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
+
+/// Ownership O2 (roadmap: recovery's `unknown` and cancelled successors
+/// carry notices; ownership §5.1, runtime §7): a child of a root is killed
+/// with turn 1 running and turn 2 queued. Before the crash the root's
+/// mailbox is empty; after the restart it holds turn 1's `unknown` and turn
+/// 2's `cancelled` notice, once each, in commit order.
+#[test]
+fn o2_recovery_unknown_and_cancelled_successor_carry_notices() -> TestResult {
+    let fixture = json!({"scripts":[
+        script("o2", 1, vec![accepted(1), gate("o2"), terminal(1, "completed", "end_turn")]),
+    ]});
+    scenario("o2_recovery_notices", &fixture, |paths, evidence| {
+        let mut daemon = Daemon::start(paths, evidence, "crashed")?;
+        let (root, file) = open_root(paths, evidence)?;
+        let receipt = spawn(
+            paths,
+            evidence,
+            "spawn",
+            "o2",
+            &["--parent", &root, "--parent-handle-file", &file],
+        )?;
+        let session = session_of(&receipt)?;
+        paths.await_file("o2.entered")?;
+        paths.await_event(&session, 1, "turn.started")?;
+        resume(paths, evidence, "resume", &session, "o2-next", &[])?;
+        let before = paths.ok(evidence, "mailbox_before", &["mailbox", &root, "--json"])?;
+        check(before["notices"] == json!([]), || {
+            format!("a notice before any terminal: {before}")
+        })?;
+        daemon.kill()?;
+        let _daemon = Daemon::start(paths, evidence, "final")?;
+        recovered_unknown(paths, &session)?;
+        let page = paths.ok(evidence, "mailbox_after", &["mailbox", &root, "--json"])?;
+        let seen: Vec<(Value, Value, Value, Value)> = page["notices"]
+            .as_array()
+            .map(|notices| {
+                notices
+                    .iter()
+                    .map(|notice| {
+                        (
+                            notice["seq"].clone(),
+                            notice["turn"].clone(),
+                            notice["state"].clone(),
+                            notice["revision"].clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        check(
+            seen == [
+                (
+                    json!(1),
+                    json!(format!("{session}/1")),
+                    json!("unknown"),
+                    json!(0),
+                ),
+                (
+                    json!(2),
+                    json!(format!("{session}/2")),
+                    json!("cancelled"),
+                    json!(0),
+                ),
+            ] && page["notices"][0]["failure_class"] == "daemon_restart",
+            || format!("unexpected notices after recovery: {page}"),
+        )
+    })
+}
+
+/// Opens a root with [`ROOT_HANDLE`] and returns its id and the path of a
+/// file holding its handle.
+fn open_root(paths: &Paths, evidence: &Evidence) -> Result<(String, String), ScenarioError> {
+    let opened = paths.ok(
+        evidence,
+        "root_open",
+        &["root", "open", "--handle", ROOT_HANDLE, "--json"],
+    )?;
+    let root = opened["root_id"]
+        .as_str()
+        .ok_or_else(|| fail(&format!("no root id: {opened}")))?
+        .to_owned();
+    let file = paths
+        .state
+        .parent()
+        .ok_or_else(|| infra("state has no parent"))?
+        .join("root.handle");
+    fs::write(&file, ROOT_HANDLE).map_err(infra)?;
+    let file = file
+        .to_str()
+        .ok_or_else(|| infra("path is not UTF-8"))?
+        .to_owned();
+    Ok((root, file))
+}
+
+/// The page's notices as `(seq, child, turn, revision, state)`.
+fn notice_ids(page: &Value) -> Vec<(Value, Value, Value, Value, Value)> {
+    page["notices"]
+        .as_array()
+        .map(|notices| {
+            notices
+                .iter()
+                .map(|notice| {
+                    (
+                        notice["seq"].clone(),
+                        notice["child"].clone(),
+                        notice["turn"].clone(),
+                        notice["revision"].clone(),
+                        notice["state"].clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Ownership O2 fix round 1 #3 (roadmap: a crash after a read and before
+/// its ack returns the notices again; ownership §5.3): two children of a
+/// root complete and the root's mailbox is read, not acknowledged. The
+/// daemon is killed with SIGKILL; after the restart a bare read returns the
+/// same notices, by `seq`, child, turn and revision, with the cursor still
+/// at 0, and they can then be acknowledged.
+#[test]
+fn o2_read_but_unacked_notices_survive_a_crash() -> TestResult {
+    let fixture = json!({"scripts":[completes("o2-a", 1), completes("o2-b", 1)]});
+    scenario("o2_unacked_crash", &fixture, |paths, evidence| {
+        let mut daemon = Daemon::start(paths, evidence, "crashed")?;
+        let (root, file) = open_root(paths, evidence)?;
+        for prompt in ["o2-a", "o2-b"] {
+            let receipt = spawn(
+                paths,
+                evidence,
+                &format!("spawn-{prompt}"),
+                prompt,
+                &["--parent", &root, "--parent-handle-file", &file],
+            )?;
+            let session = session_of(&receipt)?;
+            let envelope = wait(paths, evidence, &format!("{session}/1"))?;
+            check(envelope["state"] == "completed", || {
+                format!("{prompt} did not complete: {envelope}")
+            })?;
+        }
+        let read = paths.ok(evidence, "mailbox_read", &["mailbox", &root, "--json"])?;
+        let before = notice_ids(&read);
+        check(
+            before.len() == 2 && read["acked_through"] == 0 && read["head"] == 2,
+            || format!("unexpected read before the crash: {read}"),
+        )?;
+        daemon.kill()?;
+        let _daemon = Daemon::start(paths, evidence, "final")?;
+        let again = paths.ok(evidence, "mailbox_again", &["mailbox", &root, "--json"])?;
+        check(
+            notice_ids(&again) == before && again["acked_through"] == 0 && again["head"] == 2,
+            || format!("after the crash {again} differs from {read}"),
+        )?;
+        let acked = paths.ok(
+            evidence,
+            "mailbox_ack",
+            &[
+                "mailbox",
+                "ack",
+                &root,
+                "--through",
+                "2",
+                "--handle",
+                ROOT_HANDLE,
+                "--json",
+            ],
+        )?;
+        check(acked["pending"] == 0, || format!("unexpected ack: {acked}"))
+    })
+}
+
 // ------------------------------------------------------------------ F22
 
 /// F22 (a), characterization (design §11): after a SIGKILL the anchor's
@@ -1240,6 +1416,66 @@ fn corrupt_effective(
     check(changed == 1, || format!("turn {n} was not queued"))
 }
 
+/// Fix round 1 #6: a root opened by a short-lived daemon before a crash
+/// scenario starts its own, and the spawn flags that make a session its
+/// child.
+#[cfg(feature = "test-failpoints")]
+fn tree_parent(paths: &Paths, evidence: &Evidence) -> Result<[String; 4], ScenarioError> {
+    let daemon = Daemon::start(paths, evidence, "root")?;
+    let (root, file) = open_root(paths, evidence)?;
+    daemon.shutdown()?;
+    Ok([
+        "--parent".to_owned(),
+        root,
+        "--parent-handle-file".to_owned(),
+        file,
+    ])
+}
+
+/// The session's notices in Store as `(turn, state, revision)`, by `seq`,
+/// after checking that every terminal turn of a tree session has exactly
+/// one revision-0 notice and no live turn has one (ownership §5.1).
+#[cfg(feature = "test-failpoints")]
+fn notices_of(paths: &Paths, session: &str) -> Result<Vec<(u32, String, u32)>, ScenarioError> {
+    let store = paths.store()?;
+    let mismatches: i64 = store
+        .query_row(
+            "SELECT
+               (SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id
+                 WHERE s.tree_root IS NOT NULL AND t.state NOT IN ('queued','running')
+                   AND (SELECT count(*) FROM mail m WHERE m.child=t.session_id
+                         AND m.turn=t.number AND m.revision=0) != 1)
+             + (SELECT count(*) FROM mail m JOIN turns t
+                 ON t.session_id=m.child AND t.number=m.turn
+                 WHERE t.state IN ('queued','running'))",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(infra)?;
+    check(mismatches == 0, || {
+        format!("{mismatches} turns whose notices do not match their terminal")
+    })?;
+    let mut statement = store
+        .prepare(
+            "SELECT turn, json_extract(notice,'$.state'), revision FROM mail
+              WHERE child=?1 ORDER BY seq",
+        )
+        .map_err(infra)?;
+    let rows = statement
+        .query_map([session], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .map_err(infra)?;
+    rows.collect::<Result<_, _>>().map_err(infra)
+}
+
+/// `(turn, state, 0)` triples, for [`notices_of`] comparisons.
+#[cfg(feature = "test-failpoints")]
+fn firsts(expected: &[(u32, &str)]) -> Vec<(u32, String, u32)> {
+    expected
+        .iter()
+        .map(|(turn, state)| (*turn, (*state).to_owned(), 0))
+        .collect()
+}
+
 /// Design §7.2 row 2 shape for a handoff turn failed on a corrupt row: no
 /// launch, `failed(store)` with `submitted_at` and `cancel: null`, and only
 /// `turn.queued`, `turn.submitted` and `turn.ended` in its history.
@@ -1277,8 +1513,12 @@ fn failed_on_corrupt_row(paths: &Paths, session: &str, n: u32) -> Result<(), Sce
 fn s1_f12_corrupt_frozen_row_fails_turn_on_restart() -> TestResult {
     let fixture = json!({"scripts":[completes("r1", 1), completes("r4", 4)]});
     scenario("s1_f12_corrupt_frozen_row", &fixture, |paths, evidence| {
+        // Fix round 1 #6: the session is a root's child, so each terminal
+        // of the handoff carries its notice.
+        let parent = tree_parent(paths, evidence)?;
+        let parent: Vec<&str> = parent.iter().map(String::as_str).collect();
         let (session, _) =
-            crash_with_queued_turns(paths, evidence, &["r1", "r2", "r3", "r4"], &[], &[])?;
+            crash_with_queued_turns(paths, evidence, &["r1", "r2", "r3", "r4"], &parent, &[])?;
         corrupt_effective(paths, &session, 2, "not json {")?;
         corrupt_effective(paths, &session, 3, r#"{"deadlines":"unparseable"}"#)?;
         let _daemon = Daemon::start(paths, evidence, "final")?;
@@ -1300,7 +1540,18 @@ fn s1_f12_corrupt_frozen_row_fails_turn_on_restart() -> TestResult {
         })?;
         check(paths.anchors_of_turn(&session, 4)? == 1, || {
             "turn 4 did not launch exactly once".to_owned()
-        })
+        })?;
+        let notices = notices_of(paths, &session)?;
+        check(
+            notices
+                == firsts(&[
+                    (1, "completed"),
+                    (2, "failed"),
+                    (3, "failed"),
+                    (4, "completed"),
+                ]),
+            || format!("notices of the handoff: {notices:?}"),
+        )
     })
 }
 
@@ -1315,8 +1566,12 @@ fn s1_recovery_corrupt_row_write_failure_fails_startup() -> TestResult {
         "s1_recovery_corrupt_row_write",
         &fixture,
         |paths, evidence| {
+            // Fix round 1 #6: a root's child; the failed write leaves
+            // neither the terminal nor its notice.
+            let parent = tree_parent(paths, evidence)?;
+            let parent: Vec<&str> = parent.iter().map(String::as_str).collect();
             let (session, _) =
-                crash_with_queued_turns(paths, evidence, &["w1", "w2", "w3"], &[], &[])?;
+                crash_with_queued_turns(paths, evidence, &["w1", "w2", "w3"], &parent, &[])?;
             corrupt_effective(paths, &session, 2, "not json {")?;
             let point = "store.commit.terminal";
             paths.failpoints.arm(point, 1, "fail_io").map_err(infra)?;
@@ -1333,13 +1588,22 @@ fn s1_recovery_corrupt_row_write_failure_fails_startup() -> TestResult {
             check(state == "queued", || {
                 format!("turn 2 after the failed write: {state}")
             })?;
+            let rolled_back = notices_of(paths, &session)?;
+            check(rolled_back == firsts(&[(1, "completed")]), || {
+                format!("notices after the failed write: {rolled_back:?}")
+            })?;
             paths.failpoints.disarm(point).map_err(infra)?;
             let _daemon = Daemon::start(paths, evidence, "final")?;
             failed_on_corrupt_row(paths, &session, 2)?;
             let third = wait(paths, evidence, &format!("{session}/3"))?;
             check(third["state"] == "completed", || {
                 format!("turn 3 after restart: {third}")
-            })
+            })?;
+            let notices = notices_of(paths, &session)?;
+            check(
+                notices == firsts(&[(1, "completed"), (2, "failed"), (3, "completed")]),
+                || format!("notices after the restart: {notices:?}"),
+            )
         },
     )
 }
@@ -1353,10 +1617,11 @@ fn crash_behind_running<'a>(
     paths: &'a Paths,
     evidence: &Evidence,
     prompts: &[&str],
+    spawn_extra: &[&str],
 ) -> Result<(String, Daemon<'a>), ScenarioError> {
     let mut daemon = Daemon::start(paths, evidence, "crashed")?;
     let (first, rest) = prompts.split_first().ok_or_else(|| infra("no prompts"))?;
-    let session = session_of(&spawn(paths, evidence, "spawn", first, &[])?)?;
+    let session = session_of(&spawn(paths, evidence, "spawn", first, spawn_extra)?)?;
     paths.await_event(&session, 1, "turn.started")?;
     for (index, prompt) in rest.iter().enumerate() {
         resume(
@@ -1404,11 +1669,22 @@ fn s1_recovery_corrupt_row_keeps_the_unknown_barrier() -> TestResult {
         "s1_recovery_corrupt_barrier",
         &fixture,
         |paths, evidence| {
-            let (session, _crashed) = crash_behind_running(paths, evidence, &["b1", "b2", "b3"])?;
+            // Fix round 1 #6: a root's child; the corrupt row's
+            // cancellation carries its notice like the others.
+            let parent = tree_parent(paths, evidence)?;
+            let parent: Vec<&str> = parent.iter().map(String::as_str).collect();
+            let (session, _crashed) =
+                crash_behind_running(paths, evidence, &["b1", "b2", "b3"], &parent)?;
             let _daemon = Daemon::start(paths, evidence, "final")?;
             recovered_unknown(paths, &session)?;
             cancelled_behind_unknown(paths, &session, 3)?;
-            cancelled_behind_unknown(paths, &session, 2)
+            cancelled_behind_unknown(paths, &session, 2)?;
+            let mut notices = notices_of(paths, &session)?;
+            notices.sort();
+            check(
+                notices == firsts(&[(1, "unknown"), (2, "cancelled"), (3, "cancelled")]),
+                || format!("notices after recovery: {notices:?}"),
+            )
         },
     )
 }
@@ -1425,7 +1701,8 @@ fn s1_recovery_corrupt_row_keeps_the_unknown_barrier_across_a_restart() -> TestR
         "s1_recovery_corrupt_barrier_restart",
         &fixture,
         |paths, evidence| {
-            let (session, _crashed) = crash_behind_running(paths, evidence, &["x1", "x2", "x3"])?;
+            let (session, _crashed) =
+                crash_behind_running(paths, evidence, &["x1", "x2", "x3"], &[])?;
             let point = "store.read.queued_turn";
             paths.failpoints.arm(point, 2, "pause").map_err(infra)?;
             let mut interrupted = Daemon::spawn(paths, evidence, "interrupted", &[])?;
@@ -1567,7 +1844,8 @@ fn s1_recovery_corrupt_row_behind_a_pending_unknown_progresses_once_settled() ->
         "s1_recovery_pending_unknown",
         &fixture,
         |paths, evidence| {
-            let (session, _crashed) = crash_behind_running(paths, evidence, &["p1", "p2", "p3"])?;
+            let (session, _crashed) =
+                crash_behind_running(paths, evidence, &["p1", "p2", "p3"], &[])?;
             let point = "store.read.queued_turn";
             paths.failpoints.arm(point, 1, "pause").map_err(infra)?;
             let mut held = Daemon::spawn(paths, evidence, "held", &[])?;

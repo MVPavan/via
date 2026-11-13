@@ -142,12 +142,18 @@ switch them off. When they exist, the result of each turn served by OpenCode
   `cancel` and `close` on a session. `via spawn` generates one and prints it
   once, in the spawn receipt (`handle`). The daemon stores only its hash and
   can never show it again, so keep it. Read verbs (`status`, `wait`, `result`,
-  `list`, `events`, `logs`) need no handle.
+  `list`, `events`, `logs`, `mailbox`) need no handle.
 
   The CLI reads the handle from, in this order: `--handle-file F`,
   `--handle-stdin`, the `VIA_HANDLE` environment variable, then
   `--handle h_…` (visible to other processes in the argument list, so prefer
   the others). `via spawn` also accepts one of these to use your own handle.
+- **Root**: an owner for sessions you spawn as its children, ID `r_` + 12
+  characters. It has its own handle, which also authorizes `resume`,
+  `steer`, `cancel` and `close` on every child, and a **mailbox** that
+  receives one notice each time a child's turn ends. A root runs no agent.
+  See [`root open`](#root-open-a-root-that-owns-children) and
+  [`mailbox`](#mailbox-completion-notices).
 
 Results go to stdout and errors to stderr. On a terminal they are readable
 text: aligned fields, tables for `list`, `models` and `events`, and an error
@@ -355,6 +361,12 @@ Main flags:
 - `-- ARGS…`: raw arguments appended to the vendor's command line for every
   launch of the session. Unverified by VIA; adds the `vendor_passthrough`
   warning. Refused on OpenCode.
+- `--parent r_… --parent-handle-file F`: spawn the session as a child of a
+  root. The root's handle is read from the file, or from `VIA_PARENT_HANDLE`
+  when the flag is absent, never from the command line. The child still
+  gets its own handle. The receipt adds `parent`, `root` and `depth`. A
+  root holds at most its `max_children` open children; a spawn past that is
+  refused `tree_limit` (close finished children to free their places).
 
 ### `resume`: add a turn
 
@@ -509,7 +521,18 @@ Abbreviated:
 ```
 
 Poll `status` to watch a running turn. `--after-step N` and `--limit N`
-(default 100, max 1000) page the step history.
+(default 100, max 1000) page the step history. A child's status adds
+`parent`, `root`, `depth`, `children` and `mailbox`.
+
+`via status r_…` shows a root instead: its `limits`, open `children`, the
+tree's open sessions and live turns, and its mailbox cursor:
+
+```json
+{"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
+ "limits":{"max_children":32,"max_depth":1},"ceiling":null,"deadline_at":null,"created_at":"…",
+ "children":{"open":3,"active":2},"tree":{"open_sessions":3,"queued_turns":1,"running_turns":2},
+ "operation":null,"mailbox":{"head":9,"acked_through":6}}
+```
 
 ### `wait`: block until a turn ends
 
@@ -547,7 +570,9 @@ Pass `next_cursor` back as `--cursor` for the next page. `--since` matches
 `last_active_at` and takes any RFC 3339 timestamp: `2026-10-01T00:00:00Z`,
 with fractional seconds (`2026-10-01T00:00:00.000Z`, as VIA prints them) or
 with an offset (`2026-10-01T02:00:00+02:00`). Session states are `idle`,
-`active` and `closed`.
+`active` and `closed`. `--root r_…` lists every child of a root, closed ones
+included; `--parent ID` lists the direct children of a root or session.
+Each summary also has `parent` and `depth`.
 
 ### `events`: durable lifecycle events
 
@@ -614,6 +639,66 @@ via models --harness claude
            {"model":"haiku","harness":"claude","aliases":[],"source":"bundled"}]}
 ```
 
+### `root open`: a root that owns children
+
+```bash
+via root open --label auth-fixes --max-children 8 --handle-file root.handle
+```
+
+```json
+{"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
+ "limits":{"max_children":8,"max_depth":1},"deadline_at":null,"ceiling":null,
+ "created_at":"…","handle":"h_…"}
+```
+
+`--max-children N` (1 to 32, default 32) caps the root's open children.
+Children are direct children of the root (`--max-depth 1`, the default and,
+in this release, the only value). Like `spawn`, it generates a handle when
+none is given and prints it once; `--idempotency-key K` makes a retry
+return the original receipt. Keep the root's handle: it is what lets you
+manage the children and acknowledge the mailbox.
+
+### `mailbox`: completion notices
+
+```bash
+via mailbox r_9c2kq7m1zt4a --wait-ms 30000
+```
+
+```json
+{"parent":"r_9c2kq7m1zt4a","notices":[
+  {"seq":7,"child":"s_7f3k9q2mzr4c","turn":"s_7f3k9q2mzr4c/2","label":"fix-login",
+   "state":"completed","revision":0,"failure_class":null,"stop_reason":"end_turn",
+   "cleanup":null,"ended_at":"…","auto_declined_requests_total":0,"warnings":[]}],
+ "next_after":7,"head":7,"acked_through":6,"more":false}
+```
+
+Each time a child's turn ends, however it ends (completed, failed,
+cancelled, including by `close`, or `unknown` after a daemon restart), the root's mailbox
+gets one notice. A notice says only that the turn ended and how; read the
+result with `via result <turn>`. If an `unknown` turn is later revised, a
+second notice with `revision: 1` follows. Without `--after`, `mailbox`
+returns the notices not yet acknowledged, so the same notices come back
+until you acknowledge them. `--wait-ms N` (max 30,000) waits for a notice;
+if the daemon's store cannot answer even the first read in that time, the
+page is empty with `"more":true` and `head` `null` (nothing was read): read
+again. A slower later read just ends the wait with the last page read.
+`--follow` keeps waiting and prints each new page until Ctrl-C (exit 130).
+`--limit N` (default 100, max 1000) and `--after SEQ` page through them.
+
+### `mailbox ack`: acknowledge notices
+
+```bash
+via mailbox ack r_9c2kq7m1zt4a --through 7 --handle-file root.handle
+```
+
+```json
+{"parent":"r_9c2kq7m1zt4a","acked_through":7,"head":7,"pending":0}
+```
+
+Marks every notice up to `--through` as handled, so a bare `mailbox` no
+longer returns it. Repeating it, or a lower number, changes nothing. A
+number above `head` is refused (`invalid_params`).
+
 ## The result envelope
 
 `wait` and `result` print the envelope; a foreground `spawn` prints it as its
@@ -676,7 +761,7 @@ printed, and a credential-state failure can name the provider integrations.
 | 2 | request error: a JSON-RPC error object on stderr (`{code, message, data: {kind, …}}`; readable text on a terminal), including CLI argument errors (`invalid_params` with `data.field`; on a terminal, the argument parser's own message) |
 | 3 | foreground `spawn`, `wait` or `result`: the turn ended `failed`, `cancelled` or `unknown` (the envelope is still printed) |
 | 4 | daemon unreachable: it could not be started or reached (`data.kind: daemon_unreachable`) |
-| 130 | interrupted while a foreground `spawn`, `wait` or `events --follow` was waiting; the turn keeps running |
+| 130 | interrupted while a foreground `spawn`, `wait`, `events --follow` or `mailbox --follow` was waiting; the turn keeps running |
 
 Exit 3 from `wait` and `result` applies from this release; earlier builds
 exited 0 for those envelopes. `--help` and `--version` exit 0. Bare `via`
@@ -692,8 +777,10 @@ Common errors (`data.kind`) and what to do:
 | `bound_unsupported` | choose a bound the route accepts ([Bounds](#bounds)) |
 | `missing_capability` | a `--require` verb is not supported on that route |
 | `unsupported_verb` | the route does not support the verb (`steer` where [Capabilities per route](#capabilities-per-route) says unsupported) |
-| `invalid_handle` | pass the handle printed in the spawn receipt for this session |
+| `invalid_handle` | pass the handle printed in the spawn receipt for this session, or its root's handle; for `--parent`, the root's handle (`data.field: parent_handle`) |
 | `session_not_found`, `turn_not_found` | check the ID; `via list` |
+| `root_not_found` | check the `r_` ID from `via root open` |
+| `tree_limit` | the root already has `max_children` open children (`data.limit`, `data.max`); close finished children, then spawn again |
 | `session_closed` | the session is closed or closing; spawn a new one |
 | `queue_full` | 8 turns already queued in the session; wait or cancel some |
 | `wait_timeout` | the turn is still running; call `wait` again or raise `--timeout-ms` |

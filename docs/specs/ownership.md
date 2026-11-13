@@ -55,6 +55,10 @@ themselves, with a fixed scan bound (§3.11), not from closed history.
 
 ## 2. Authority
 
+> **Moved to C1 (O2, via-dz3.2):** the root handle's authority over its
+> children, `parent_handle` and the credential-sensitive retry identity
+> (C1 §2, §3.2). Ancestor sessions' handles land with session parents (O3).
+
 - **Own handle.** As today, a session's handle authorizes `resume`, `steer`,
   `cancel` and `close` of that session.
 - **Ancestor handles.** A node's handle also authorizes those mutations, and
@@ -111,6 +115,10 @@ of `session` and `root`; both or neither is `invalid_params`.
 
 ### 3.2 `root/open`
 
+> **Moved to C1 §3.15 (O2, via-dz3.2)** with `label`, `limits` and the key.
+> Still here until they land: `deadline_ms` (O5), `ceiling` and `max_depth`
+> above 1 (O3); C1 refuses them as `invalid_params`.
+
 CLI: `via root open [--label L] [--max-children N] [--max-depth N]
 [--deadline-ms N] [--ceiling-bound B [--ceiling-allow-dir D]…
 [--ceiling-network]] [--idempotency-key K] [--handle-file F|--handle-stdin]`
@@ -147,6 +155,10 @@ hash, key) before the reply. Errors: `invalid_params`, `store_error`,
 `admission_refused` (disk floor, WAL limit, as other receipts).
 
 ### 3.3 `spawn` with a parent
+
+> **Moved to C1 §3.2 (O2, via-dz3.2)** for a root `parent`: checks 1 and
+> 4, the receipt members. Still here: a session `parent` (O3, refused in
+> C1), the deadline check (O5), depth above 1 and bounds (O3).
 
 New params: `parent?` (`s_…` or `r_…`) and `parent_handle?` (required with
 `parent`, else `invalid_params`; CLI `--parent-handle-file F` or
@@ -190,6 +202,8 @@ The receipt gains `parent`, `root` and `depth`; `effective` gains
 
 ### 3.5 `mailbox`
 
+> **Moved to C1 §3.16 (O2, via-dz3.2).**
+
 CLI: `via mailbox ID [--after N] [--limit N] [--wait-ms N] [--follow]`
 
 Params: `parent` (`s_…` or `r_…`), `after?` (default: the current
@@ -216,6 +230,8 @@ Params: `parent` (`s_…` or `r_…`), `after?` (default: the current
 - Reading changes nothing. A closed parent's mailbox stays readable.
 
 ### 3.6 `mailbox/ack`
+
+> **Moved to C1 §3.17 (O2, via-dz3.2).** Ancestor handles land with O3.
 
 CLI: `via mailbox ack ID --through N [--handle-file F]`
 
@@ -437,6 +453,10 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 ### 3.11 `status` and `list`
 
+> **Moved to C1 §3.7 and §3.10 (O2, via-dz3.2):** the session ownership
+> fields, root `status` and the `list` filters. Still here: outstanding
+> cleanup evidence (O4).
+
 - Session `status` adds `parent` (nullable), `root` (nullable), `depth` (0
   outside a tree), `children: {open, active}` and `mailbox: {head,
   acked_through}`.
@@ -472,6 +492,10 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
   Paging is unchanged (C1 §3.10: each page examines at most 1000 sessions).
 
 ### 3.12 New error kinds
+
+> **Moved to C1 §8.1 (O2, via-dz3.2):** `root_not_found`, `tree_limit`,
+> `tree_deadline_passed` (reserved) and the reused kinds. Still here:
+> `bound_exceeds_parent` (O3), `children_open` (O3), `deadline_tree` (O5).
 
 | Code | `kind` | When |
 |---|---|---|
@@ -544,6 +568,8 @@ admit only `full`, a child under a restrictive governing bound cannot run.
 ## 5. Mailbox semantics
 
 ### 5.1 What is delivered
+
+> **Moved to C1 §3.16 (O2, via-dz3.2).**
 
 Each direct child's turn produces exactly one notice when it reaches a
 terminal state, whatever the state and whatever ended it (vendor terminal,

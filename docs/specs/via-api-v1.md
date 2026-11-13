@@ -12,7 +12,10 @@ callers and VIA; implemented by L1 (`via-cli`, server half) over L2
 probes P1–P5 (summaries in `docs/workstreams/rust-foundation/session-handoff.md` §6; single runs on cheap models: evidence,
 not guarantees), `.repo-context/coding-style.md` §3, §5–§7. Companion:
 `docs/specs/adapter-contract.md` (C2). Labels: **decided** = owner
-decision; **Proposed** = drafted here, listed in §10.
+decision; **Proposed** = drafted here, listed in §10. Ownership slice O2
+(bead via-dz3.2, 2026-11-13; design `docs/specs/ownership.md`) adds roots,
+their direct children, completion notices and the mailbox: §2, §3.2, §3.7,
+§3.10, §3.15–§3.17 and §8.1.
 
 ## Summary for review
 
@@ -40,6 +43,8 @@ approved; vendor-dependent decisions remain recorded in the tables below.
 | `status`, `wait`, `result`, `list` | same names | no | read-only | status, envelope, envelope, page |
 | `events`, `logs` | same names | no | read-only | durable events (page), evidence locations |
 | `models`, `daemon/status`, `daemon/stop` | `via models`, `via daemon …` | no | read-only / idempotent | catalog, daemon state |
+| `root/open` | `via root open` | caller-supplied | `idempotency_key` + same handle | root receipt |
+| `mailbox`, `mailbox/ack` | `via mailbox`, `via mailbox ack` | no / the root's | read-only / monotonic | notices page, cursor |
 
 | Entity | States |
 |---|---|
@@ -165,6 +170,7 @@ decided in the slice that needs them, after re-probing.
 | Turn address | `<session id>/<N>`, N ≥ 1, dense | Core |
 | Vendor session id | opaque, scoped to `(harness, adapter_version)` | vendor |
 | Caller handle | `h_` + 43 base64url chars (256 random bits) | **caller** (P2) |
+| Root id | `r_` + 12 lowercase Crockford base32 (60 random bits) | Core, at `root/open` (§3.15) |
 
 **Handle (decided, D5; P2).** Bearer authority for `resume`, `steer`,
 `cancel`, `close`. The caller generates it, sends it in `spawn.params.handle`,
@@ -174,6 +180,12 @@ methods need none (P3). Trust boundary: it stops one same-user caller from
 mutating another's session by accident or guessing; it is no defence
 against same-user processes that read the caller's memory or files. A
 handle never appears in tracing, events or envelopes.
+
+**Root handle (ownership §2).** A root's handle (§3.15) authorizes the same
+mutations on every child of the root, and `mailbox/ack` of the root's
+mailbox. A child's own handle still authorizes the child; it never
+authorizes its root or a sibling. The handle is checked against the
+target's hash, then the root's; a mismatch stays `invalid_handle`.
 
 **CLI callers (P2).** Sources in order: `--handle-file F`, `--handle-stdin`,
 `VIA_HANDLE`, `--handle <h>` (explicit opt-in to argv exposure). `via spawn`
@@ -218,7 +230,7 @@ only checked versions and refuses any other (P13's exception). Errors: `unknown_
 
 ### 3.2 `spawn` — new session and turn 1
 
-CLI: `via spawn --harness H --model M --prompt "…" [--prompt-file F|-] [--instructions F] [--bound B] [--allow-dir D]… [--network] [--cwd D] [--effort E] [--output-schema F] [--wall-ms N] [--idle-ms N] [--max-steps N] [--require V,…] [--allow-untested] [--vendor h.k=v]… [--label L] [--idempotency-key K] [--handle-file F|--handle-stdin] [--background] [-- VENDOR_ARG…]`
+CLI: `via spawn --harness H --model M --prompt "…" [--prompt-file F|-] [--instructions F] [--bound B] [--allow-dir D]… [--network] [--cwd D] [--effort E] [--output-schema F] [--wall-ms N] [--idle-ms N] [--max-steps N] [--require V,…] [--allow-untested] [--vendor h.k=v]… [--label L] [--idempotency-key K] [--handle-file F|--handle-stdin] [--parent r_… [--parent-handle-file F]] [--background] [-- VENDOR_ARG…]`
 
 `--prompt-file F` sends `prompt_file` with `F` made absolute; `-` reads
 stdin into `prompt`. Every argument after `--` is sent unchanged as
@@ -252,6 +264,26 @@ params → `invalid_params` with `kind: idempotency_conflict`.
 `allow_untested` is included in that exact retry identity. It is accepted,
 stored and has no effect: every version is supported unless refused for
 breakage, which it cannot waive (P13).
+
+**Child spawn (ownership §3.3).** `parent?` (a root id) and
+`parent_handle?` (that root's handle) make the new session a child of the
+root; each needs the other (`invalid_params`, `data.field:
+"parent_handle"`). The CLI reads the parent's handle from
+`--parent-handle-file F`, else `VIA_PARENT_HANDLE`, never from argv. A
+session id as `parent` is `invalid_params` (`data.field: "parent"`) until
+session parents land. Checks run in this order: params; the root exists
+(`root_not_found`); `parent_handle` is the root's handle (`invalid_handle`,
+`data.field: "parent_handle"`); key replay; then, inside the receipt
+transaction, so that concurrent spawns cannot both pass: the root is open
+(`session_closed`, `data.field: "parent"`) and its open children are fewer
+than its `max_children` (`tree_limit`, `data.limit: "max_children"`), and
+the tree has fewer than 256 open sessions (`"tree_sessions"`). A keyed
+retry therefore returns its original receipt even after the fan-out
+filled. The retry identity replaces `parent_handle` by its hash, as
+`handle`: a retry that presents another valid handle is
+`idempotency_conflict`. The child keeps its own `handle`. Its receipt adds
+`parent` and `root` (the root id), `depth` (1) and
+`effective.tree_deadline_at` (`null`). Nothing is inherited from the root.
 
 ### 3.3 `resume` — add a turn
 
@@ -450,10 +482,12 @@ session are unfinished replies `admission_refused` ([Task 3 design](../workstrea
 
 ### 3.7 `status`
 
-`via status <session> [--turn N] [--after-step N] [--limit N]`
+`via status <session|root> [--turn N] [--after-step N] [--limit N]`
 
-Params: `session`, `turn?` (default the running turn, else the latest),
-`after_step?` (default 0), `limit?` (default 100, max 1000).
+Params: `session` or `root`, exactly one; `turn?` (default the running
+turn, else the latest), `after_step?` (default 0), `limit?` (default 100,
+max 1000), the last three with `session` only. The CLI sends an `r_` id as
+`root`.
 
 ```json
 {"session_id":"s_7f3k9q2mzr4c","state":"active","admission":"open","harness":"codex","model":"gpt-6-sol",
@@ -527,6 +561,24 @@ whatever it contains; VIA never claims a suppression it has not verified. `warni
 differs from the verified requested state, and `vendor_passthrough` while
 the session has `vendor_args` (§4).
 
+Ownership fields (ownership §3.11): `parent` and `root` (the root id, or
+`null` outside every tree), `depth` (0 outside a tree, 1 for a child of a
+root), `children: {open, active}` (the session's open children; 0 until
+session parents land) and `mailbox: {head, acked_through}`.
+
+With `root`, the result is the root's:
+
+```json
+{"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
+ "limits":{"max_children":32,"max_depth":1},"ceiling":null,"deadline_at":null,
+ "created_at":"…","children":{"open":3,"active":2},
+ "tree":{"open_sessions":3,"queued_turns":1,"running_turns":2},
+ "operation":null,"mailbox":{"head":9,"acked_through":6}}
+```
+
+Every count reads open sessions only, so it stays bounded however many
+children were closed. `operation` is `null` until tree operations land.
+
 `vendor_session_id` is nullable and contains only the last confirmed vendor
 ID. `vendor_identity_verified` is false until the current connection
 generation is confirmed. A first Claude logical open may return with an
@@ -554,13 +606,17 @@ waiter.
 
 ### 3.10 `list`
 
-`via list [--state S] [--harness H] [--label L] [--since T] [--limit N] [--cursor C]`.
+`via list [--state S] [--harness H] [--label L] [--since T] [--parent ID | --root R] [--limit N] [--cursor C]`.
 Ordered by creation, newest first. `cursor` is opaque; each session that
 existed when the first page was read is examined once and returned if it
 matches the filters then; sessions created later are not returned. A page
 examines at most 1000 sessions, so it can be short or empty while
 `next_cursor` is not `null`. Each summary is `{session_id, state,
-admission, harness, model, label, created_at, last_active_at}`;
+admission, harness, model, label, created_at, last_active_at, parent,
+depth}`; `parent` is the root id of a child (`null` outside a tree) and
+`depth` as in `status`. `parent` filters on direct children of a root or
+session, `root` on every session of the tree, closed ones included; both
+together are `invalid_params`.
 `last_active_at` is the time of the session's latest durable event, and
 `since` matches `last_active_at ≥ since`. Result
 `{sessions: [summary], next_cursor}`. The page stops at both requested item
@@ -702,6 +758,102 @@ daemon exited. A session closed by `force` commits `session.closed` with
 existing deadlines; force and an idle stop then share one final 10 s shutdown deadline. The daemon exits 0
 only after positive cleanup, joins and durable records, otherwise 4
 (runtime contract §6.2).
+
+### 3.15 `root/open` — a root that owns children
+
+CLI: `via root open [--label L] [--max-children N] [--max-depth N] [--idempotency-key K] [--handle-file F|--handle-stdin]`
+
+Params: `handle` (required; §2's form and CLI sources: without a source the
+CLI generates one and prints it once in the receipt), `label?` (at most 120
+bytes), `limits?: {max_children?, max_depth?}` (`max_children` 1–32,
+default 32; `max_depth` 1, the default; deeper trees come with session
+parents), `idempotency_key?` (the `spawn` key rule, in a namespace of its
+own, kept for the root's lifetime). `deadline_ms` and `ceiling` are
+refused `invalid_params` until the aggregate deadline and the bound
+ceiling land; out-of-range limits are `invalid_params` naming
+`limits.max_children` or `limits.max_depth`.
+
+```json
+{"root_id":"r_9c2kq7m1zt4a","state":"open","label":"auth-fixes",
+ "limits":{"max_children":32,"max_depth":1},"deadline_at":null,"ceiling":null,
+ "created_at":"…"}
+```
+
+A root is not a session: it has no agent, turns or events. Its row, handle
+hash and key commit in one transaction before the reply. Same key, same
+handle hash and byte-identical params replay the stored receipt; anything
+else under the key is `idempotency_conflict`. Errors: `invalid_params`
+(including `idempotency_conflict`), `invalid_handle` (a `handle` not in
+§2's form), `admission_refused` (disk floor, WAL limit),
+`daemon_stopping`, `store_error` (after the Store latch, without data; or
+the root's own write failed, with `commit_outcome` as a `spawn` receipt's,
+§8.1).
+
+### 3.16 `mailbox` — completion notices
+
+CLI: `via mailbox <root> [--after N] [--limit N] [--wait-ms N] [--follow]`
+
+Params: `parent` (a root id; a session id reads that session's mailbox,
+empty until session parents land), `after?` (default the mailbox's
+`acked_through`, so a bare read returns what is not yet acknowledged),
+`limit?` (default 100, max 1000), `wait_ms?` (default 0, max 30,000).
+
+```json
+{"parent":"r_9c2kq7m1zt4a","notices":[
+  {"seq":7,"child":"s_7f3k9q2mzr4c","turn":"s_7f3k9q2mzr4c/2","label":"fix-login",
+   "state":"completed","revision":0,"failure_class":null,"stop_reason":"end_turn",
+   "cleanup":null,"ended_at":"…","auto_declined_requests_total":0,"warnings":[]}],
+ "next_after":7,"head":9,"acked_through":6,"more":true}
+```
+
+Every turn of a child that reaches a terminal state, whatever ended it (the
+vendor's terminal, a cancel, a close, a deadline, a dropped queued turn, a
+Store failure or restart recovery), commits exactly one notice in its
+parent's mailbox, in the transaction of its terminal: the terminal and its
+notice exist together or not at all. A late revision of an `unknown` turn
+(§7.6) commits one more notice with its `revision`, pending even after the
+`unknown` one was acknowledged. A notice is metadata only, at most 4 KiB:
+`state`, `revision`, `failure_class`, `stop_reason`, `cancel.cleanup` (or
+`null`), the envelope's distinct warning codes, its count of auto-declined
+requests and the child's `label`; the envelope stays with `result <turn>`.
+`seq` is dense from 1 per mailbox. A notice is returned by every read after
+`acked_through` until acknowledged (at least once): consumers deduplicate
+by `(turn, revision)`.
+
+Paging and long-poll follow `events` (§3.11): the page stops at `limit`
+and 1 MiB; `next_after` is its last `seq`, or `after` when empty; `more` is
+true while `head` is past `next_after`. With `wait_ms` above 0, an empty
+page is read again as notices commit, and at least every 5 s, until one has
+notices or `wait_ms` passes; then the empty page is the normal reply.
+`wait_ms` bounds the Store reads too: a re-read still pending at the bound
+is cut and the last empty page is the reply; if the first read is still
+pending, the reply is the empty page with `more: true`, `next_after` the
+given `after` (`null` when it was omitted) and `head` and `acked_through`
+`null`, since the cursor was not read; the caller reads again. Final
+shutdown ends a long-poll that found nothing `daemon_stopping`.
+`via mailbox --follow` long-polls from each `next_after` (from the
+default when it is `null`) until Ctrl-C. Reading changes nothing; a closed
+root's mailbox stays readable. Errors: `invalid_params`,
+`root_not_found`, `session_not_found`, `admission_refused` (the Store's
+read lane is full), `store_error` (a Store read failed), `daemon_stopping` (final shutdown, as above).
+
+### 3.17 `mailbox/ack` — acknowledge notices
+
+CLI: `via mailbox ack <root> --through N [--handle-file F|--handle-stdin]`
+
+Params: `parent`, `handle` (the parent's, §2), `through` (integer ≥ 0).
+Effect: `acked_through := max(acked_through, through)`; `through` above
+`head` is `invalid_params` (`data.field: "through"`). Result `{parent,
+acked_through, head, pending}`. Monotonic, so a lost reply is retried
+unchanged and a lower `through` returns the cursor unchanged. It works on a
+closing or closed parent and survives restarts. Errors: `invalid_params`,
+`invalid_handle`, `root_not_found`, `session_not_found`, `admission_refused`
+(WAL limit, or the Store's read lane is full), `store_error`: a Store read
+failed; after the Store latch, without data; or this
+ack's own write failed, with `commit_outcome` `not_committed` (scoped to
+the request: nothing changed, retry) or `unknown` (the write may have
+committed and the daemon latches, runtime §7; the ack is monotonic, so a
+retry after restart is safe).
 
 ## 4. Canonical parameters
 
@@ -1097,6 +1249,14 @@ queued cancellation whose retry commits stays `cancelled`.
 | -32019 | `history_pruned` | `data.earliest_seq` |
 | -32020 | `request_too_large` | request line over 1 MiB; `data.max_bytes`; the connection closes |
 | -32021 | `steer_failed` | steer input refused, not acknowledged, or delivered without a record (§3.4): `data.reason` `not_steerable` (nothing was applied, `data.delivery:"none"`), `not_delivered` (writing began, in part or whole, without the vendor's acknowledgement; or, for a keyed steer, the daemon-generated outcome of a durable intent whose owner ended without recording an outcome, so the delivery outcome was not durably recorded, §3.4; whether it was applied is unknown, `data.delivery:"uncertain"`) or `not_recorded` (the vendor took it, `data.delivery` as on success, but no `steer.delivered` event records it) |
+| -32022 | `root_not_found` | an `r_` id that does not exist (§3.2, §3.7, §3.16, §3.17) |
+| -32024 | `tree_limit` | a child spawn at a tree cap (§3.2); `data: {limit, max}`, `limit` ∈ `max_children`, `max_depth`, `tree_sessions` |
+| -32025 | `tree_deadline_passed` | a receipt in a tree whose `deadline_at` has passed; `data.deadline_at` (reserved until the aggregate deadline lands) |
+
+Ownership reuses `invalid_handle` (`data.field: "parent_handle"`),
+`session_closed` (`data.field: "parent"`, also for a closing or closed
+root) and `admission_refused` (`data.reason` `tree_operation` or
+`parent_changed`, reached once tree operations and session parents land).
 
 A receipt whose commit outcome is `unknown` latches Store failure (runtime
 §7). Restart recovery settles it; a keyed retry after restart learns its

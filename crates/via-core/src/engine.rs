@@ -43,6 +43,7 @@ mod stop;
 mod terminal;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 pub use batch::FailureBatches;
 #[cfg(feature = "test-support")]

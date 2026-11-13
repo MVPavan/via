@@ -9,8 +9,8 @@
 use rusqlite::{Connection, StatementStatus, ToSql};
 
 use super::{
-    CHILDREN_OPEN, EVIDENCE_ROWS, LIVE_TURNS, OPEN_OPERATION, OPEN_OPS_PAGE, SUBTREE_OPEN,
-    TREE_HAS_OPEN, TREE_OPEN, read_cleanup_evidence,
+    CHILD_COUNTS, CHILDREN_OPEN, EVIDENCE_ROWS, LIVE_TURNS, OPEN_OPERATION, OPEN_OPS_PAGE,
+    SUBTREE_OPEN, TREE_HAS_OPEN, TREE_OPEN, TREE_TURNS, read_cleanup_evidence,
 };
 use crate::{
     EVIDENCE_SCAN, EvidenceScope, Node, RootId, STATUS_QUEUE,
@@ -140,14 +140,41 @@ struct Read {
     index: &'static str,
 }
 
-fn reads() -> Vec<Read> {
-    let read = |name, sql: &str, params: Vec<Box<dyn ToSql>>, index| Read {
+fn read(name: &'static str, sql: &str, params: Vec<Box<dyn ToSql>>, index: &'static str) -> Read {
+    Read {
         name,
         sql: sql.to_owned(),
         params,
         index,
-    };
+    }
+}
+
+/// O2: the `status` counts read live rows only (ownership §3.11).
+fn status_reads() -> Vec<Read> {
     vec![
+        read(
+            "status children of the root",
+            CHILD_COUNTS,
+            vec![Box::new(ROOT), Box::new(None::<&str>)],
+            "sessions_children",
+        ),
+        read(
+            "status children of a session",
+            CHILD_COUNTS,
+            vec![Box::new(ROOT), Box::new(PARENT)],
+            "sessions_children",
+        ),
+        read(
+            "status tree turns",
+            TREE_TURNS,
+            vec![Box::new(ROOT)],
+            "sessions_tree",
+        ),
+    ]
+}
+
+fn reads() -> Vec<Read> {
+    let mut reads = vec![
         read(
             "fan-out of the root",
             CHILDREN_OPEN,
@@ -241,7 +268,9 @@ fn reads() -> Vec<Read> {
             vec![Box::new(PARENT), Box::new(STATUS_QUEUE)],
             "turns_live",
         ),
-    ]
+    ];
+    reads.extend(status_reads());
+    reads
 }
 
 fn params(read: &Read) -> Vec<&dyn ToSql> {

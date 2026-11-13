@@ -196,7 +196,7 @@ impl Engine {
 
     /// What may settle a pending read, subscribed now: subscribe before
     /// the read.
-    fn wakes(&self) -> Wakes {
+    pub(super) fn wakes(&self) -> Wakes {
         Wakes {
             commits: Some(self.store.subscribe_commits()),
             failures: self.unresolved.subscribe(),
@@ -303,6 +303,8 @@ impl Engine {
                     "label": summary.label,
                     "created_at": unix_ms(summary.created_ms),
                     "last_active_at": unix_ms(summary.last_active_ms),
+                    "parent": summary.parent,
+                    "depth": summary.depth,
                 })
             })
             .collect();
@@ -379,6 +381,19 @@ impl Engine {
     /// are reported (C1 §3.7), with the described turn's vendor version
     /// from its envelope once it is terminal.
     pub async fn status(&self, params: StatusParams) -> Result<Value, ApiError> {
+        // Ownership §3.1, §3.11: exactly one of `session` and `root`; a
+        // root has no turns or steps.
+        let session = match (params.session, params.root.clone()) {
+            (Some(session), None) => session,
+            (None, Some(root))
+                if params.turn.is_none()
+                    && params.after_step.is_none()
+                    && params.limit.is_none() =>
+            {
+                return self.root_status(&root).await;
+            }
+            _ => return Err(ApiError::INVALID_PARAMS),
+        };
         let limit = params.limit.unwrap_or(STATUS_DEFAULT_LIMIT);
         if limit == 0 || limit > via_store::STATUS_STEPS {
             return Err(ApiError::INVALID_PARAMS);
@@ -387,7 +402,7 @@ impl Engine {
         let status = self
             .store
             .public()
-            .session_status(&params.session, params.turn, after_step, limit)
+            .session_status(&session, params.turn, after_step, limit)
             .await
             .map_err(|error| ApiError::read(&error))?
             .ok_or(ApiError::SESSION_NOT_FOUND)?;
@@ -399,12 +414,12 @@ impl Engine {
             .selected
             .as_ref()
             .filter(|(_, state)| !terminal(state))
-            .and_then(|(turn, _)| self.slot(&params.session)?.progress(*turn))
+            .and_then(|(turn, _)| self.slot(&session)?.progress(*turn))
             .map(|progress| progress.to_value(frozen.token_scope()));
         // x.3.2 X4 D7: the running turn's acknowledgement, kept in memory.
         let acknowledged = status.active.as_ref().is_some_and(|active| {
             TurnNumber::try_from(active.turn).is_ok_and(|turn| {
-                self.slot(&params.session).is_some_and(|slot| {
+                self.slot(&session).is_some_and(|slot| {
                     matches!(
                         slot.cancel_shown(turn),
                         Some(super::queue::Ack::Acknowledged(_))
@@ -415,17 +430,17 @@ impl Engine {
         let alive = self.adapter.live_armed(&status.unproven_anchors);
         // Decision H3: verified once this daemon committed the open of the
         // lane's current connection generation.
-        let verified = self
-            .kept_lane(&params.session)
-            .is_some_and(|lane| lane.verified());
-        let value = status_value(
-            &params.session,
+        let verified = self.kept_lane(&session).is_some_and(|lane| lane.verified());
+        let ownership = status.ownership.clone();
+        let mut value = status_value(
+            &session,
             status,
             after_step,
             (progress.as_ref(), &frozen),
             (alive, verified),
             acknowledged,
         );
+        add_ownership(&mut value, &ownership);
         debug_assert!(
             serde_json::to_vec(&value).is_ok_and(|bytes| bytes.len() <= STATUS_MAX),
             "status exceeds STATUS_MAX"
@@ -548,6 +563,26 @@ fn status_value(
     })
 }
 
+/// Ownership §3.11: a session's place in its tree, its open children and
+/// its mailbox, added to its `status`.
+fn add_ownership(value: &mut Value, ownership: &via_store::SessionTreeStatus) {
+    let (parent, root, depth) = match &ownership.tree {
+        via_store::SessionTree::Outside => (None, None, 0),
+        via_store::SessionTree::Member(edge) => (
+            Some(edge.parent.as_str().to_owned()),
+            Some(edge.root.as_str().to_owned()),
+            edge.depth,
+        ),
+    };
+    value["parent"] = json!(parent);
+    value["root"] = json!(root);
+    value["depth"] = json!(depth);
+    value["children"] =
+        json!({"open": ownership.children.open, "active": ownership.children.active});
+    value["mailbox"] =
+        json!({"head": ownership.mail.head, "acked_through": ownership.mail.acked_through});
+}
+
 /// The basename of the structured-output file a committed envelope names
 /// (C1 §5): `structured_output.json`, or a revision's own
 /// `structured_output.r…json`; else `None`.
@@ -596,7 +631,7 @@ fn page_reply(page: &EventsPage) -> Result<Box<RawValue>, ApiError> {
 /// (design §4.1): a Store commit, a turn Core records unpersisted (no
 /// Store commit), or final shutdown. A change carries no fact; the waiter
 /// re-reads.
-struct Wakes {
+pub(super) struct Wakes {
     /// `None` once the Store's writer ended: the read that its close woke
     /// surfaced the Store's error, and a closed channel would wake at once
     /// forever.
@@ -608,7 +643,7 @@ struct Wakes {
 impl Wakes {
     /// Returns at the next change, after [`RECHECK`] without one, or at
     /// `deadline`, whichever is first: the caller re-reads in each case.
-    async fn next(&mut self, deadline: Option<tokio::time::Instant>) {
+    pub(super) async fn next(&mut self, deadline: Option<tokio::time::Instant>) {
         let recheck = tokio::time::Instant::now() + RECHECK;
         let until = deadline.map_or(recheck, |deadline| deadline.min(recheck));
         // Safe to ignore: expiry is a recheck or the caller's deadline, and

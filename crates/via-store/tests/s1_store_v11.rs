@@ -483,6 +483,8 @@ fn s1_store_v11_migration_of_a_live_wal_keeps_every_row() {
                 label: None,
                 since_ms: None,
                 limit: 10,
+                parent: None,
+                root: None,
             })
             .await
             .unwrap();

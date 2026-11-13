@@ -33,11 +33,13 @@ impl Engine {
             .map_err(|_| ApiError::STORE)?
             .ok_or(ApiError::SESSION_NOT_FOUND)?;
         let hash = hash_handle(handle.ok_or(ApiError::INVALID_HANDLE)?)?;
-        if !self
+        // Ownership §2: the session's own handle or an ancestor's.
+        if self
             .store
-            .authenticate(session, &hash)
+            .authenticate_node(&via_store::Node::Session(session.clone()), &hash)
             .await
             .map_err(|_| ApiError::STORE)?
+            != Some(true)
         {
             return Err(ApiError::INVALID_HANDLE);
         }

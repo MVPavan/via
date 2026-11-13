@@ -91,6 +91,7 @@ POINTS = [
     "core.wait.registered",
     # via-2lp: an `events` long-poll after its first empty read.
     "core.events.registered",
+    "core.mailbox.registered",
     "core.submit.before_commit",
     "core.run.settling",
     "core.run.returned",
@@ -223,6 +224,7 @@ POINTS = [
     "store.read.corrupt.mail",
     "store.read.corrupt.open_tree_ops",
     "store.read.corrupt.root",
+    "store.read.corrupt.root_status",
     "store.read.corrupt.root_key",
     "store.read.corrupt.session_tree",
     "store.read.corrupt.tree_op",

@@ -466,6 +466,8 @@ pub(super) async fn commit_submit_failed(
         (None, None, &queueing.plan),
     );
     let envelope = serde_json::to_value(&envelope).map_err(|_| SubmitFailed::Encode)?;
+    // Ownership §5.1: a tree session's `failed(store)` carries its notice.
+    let notice = super::tree::notice(&queueing.plan.frozen, &envelope);
     let committed = store
         .commit_submit_failed(SubmitFailedRecord {
             session_id: session.clone(),
@@ -473,7 +475,7 @@ pub(super) async fn commit_submit_failed(
             submitted,
             ended,
             envelope,
-            notice: None,
+            notice,
         })
         .await;
     match committed {
