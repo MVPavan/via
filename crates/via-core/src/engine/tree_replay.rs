@@ -9,7 +9,8 @@ use via_store::{CancelCause, Node, RootId, TreeOpRow, TreeTargets};
 
 use super::Engine;
 use super::queue::CLOSE_ALLOWANCE;
-use super::tree_op::{Ended, LiveOp, instant_at};
+use super::tree_op::{LiveOp, instant_at};
+use super::tree_owner::Ended;
 use crate::api::rfc3339;
 use crate::{SessionId, TurnNumber};
 

@@ -47,6 +47,7 @@ mod terminal;
 mod tests;
 mod tree;
 mod tree_op;
+mod tree_owner;
 mod tree_replay;
 mod tree_result;
 mod tree_wait;

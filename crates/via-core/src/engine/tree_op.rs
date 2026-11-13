@@ -1,8 +1,9 @@
 //! Tree operations in Core (ownership §3.8–§3.10, §8.4, §8.5): subtree
-//! `cancel` and `close`, their acceptance under `admission`, and each open
-//! operation's supervised owner task. Tree `wait` is
-//! [`super::tree_wait`]'s, results [`super::tree_result`]'s and restart
-//! replay [`super::tree_replay`]'s.
+//! `cancel` and `close`, their acceptance under `admission`, joins and
+//! the fences of an open operation. Each open operation's supervised owner
+//! task is [`super::tree_owner`]'s, tree `wait` [`super::tree_wait`]'s,
+//! results [`super::tree_result`]'s and restart replay
+//! [`super::tree_replay`]'s.
 //!
 //! The Store's submission gate is what keeps a covered queued turn from
 //! running (§3.8): acceptance commits the intent and starts the owner, and
@@ -19,56 +20,51 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 use via_store::{
-    CancelCause, Node, RootClosure, RootId, RootState, SessionTree, StoreError, TreeOpId,
-    TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeTargets,
+    Node, RootId, RootState, SessionTree, StoreError, TreeOpId, TreeOpIntent, TreeOpKey,
+    TreeOpKind, TreeOpLookup, TreeOpRow, TreeTargets,
 };
 
-use super::drive::Cancelled;
-use super::latch::{FailureScope, FailureSite, WriteOutcome};
-use super::queue::{CancelStep, CloseOrder, Owner, StopSpec};
 use super::stop::StopMode;
 use super::tree::unix_ms;
-use super::tree_result::{split, terminal};
 use super::{Admission, Engine, lock};
-use crate::api::{DEFAULT_CLOSE_DEADLINE_MS, DEFAULT_FORCE_AFTER_MS, Named, retry_key, rfc3339};
+use crate::api::{DEFAULT_CLOSE_DEADLINE_MS, DEFAULT_FORCE_AFTER_MS, Named, retry_key};
 use crate::{
-    ApiError, CloseMode, SessionId, TreeCancelParams, TreeCloseParams, TurnNumber, hash_handle,
-    retry_identity,
+    ApiError, CloseMode, SessionId, TreeCancelParams, TreeCloseParams, hash_handle, retry_identity,
 };
 
 /// The reply every waiter and join of one operation gets.
-type OpReply = Result<Value, ApiError>;
+pub(super) type OpReply = Result<Value, ApiError>;
 
 /// A close operation's parameters a join may escalate (ownership §3.8),
 /// and the session whose close order the owner published last. Changed
 /// and read under `admission`.
-struct Control {
-    mode: CloseMode,
-    deadline: tokio::time::Instant,
+pub(super) struct Control {
+    pub(super) mode: CloseMode,
+    pub(super) deadline: tokio::time::Instant,
     deadline_ms: i64,
-    current: Option<SessionId>,
+    pub(super) current: Option<SessionId>,
 }
 
 /// One tree operation of this daemon (ownership §3.8): open with its owner
 /// task, or ended in this daemon without `done` (errored, or stopped by a
 /// force), which a join answers from `reply`.
 pub(super) struct LiveOp {
-    id: TreeOpId,
-    root: RootId,
-    node: Node,
-    close: bool,
+    pub(super) id: TreeOpId,
+    pub(super) root: RootId,
+    pub(super) node: Node,
+    pub(super) close: bool,
     /// A close's sessions in the durable closing set while it is open: its
     /// target sessions and a session node. Empty for a cancel.
-    closing: HashSet<SessionId>,
-    control: StdMutex<Control>,
+    pub(super) closing: HashSet<SessionId>,
+    pub(super) control: StdMutex<Control>,
     /// The final reply, retained for later subscribers.
-    reply: watch::Sender<Option<OpReply>>,
+    pub(super) reply: watch::Sender<Option<OpReply>>,
     /// A cancel's early reply, once its queued targets are cancelled and
     /// its orders sent (§3.8).
-    sent: watch::Sender<Option<Value>>,
+    pub(super) sent: watch::Sender<Option<Value>>,
     /// Stopped on a Store failure (§3.8): root `status` reports
     /// `operation.error: "store"`.
-    errored: AtomicBool,
+    pub(super) errored: AtomicBool,
 }
 
 impl LiveOp {
@@ -111,18 +107,6 @@ impl LiveOp {
         self.errored.store(true, Ordering::Release);
         self.reply.send_replace(Some(Err(errored(self.id))));
     }
-}
-
-/// What an owner task ended with.
-pub(super) enum Ended {
-    /// The result committed with `done`.
-    Done(Value),
-    /// A Store failure stopped the task (§3.8): the intent, its fences and
-    /// `closing` marks stay for the next start's replay.
-    Errored,
-    /// A force stop, the latch or a refused close stopped the task, with
-    /// the reply its waiters get.
-    Stopped(ApiError),
 }
 
 /// What acceptance decided (§3.8).
@@ -543,384 +527,6 @@ impl Engine {
             slot.escalate_close_to(mode, Some(deadline));
         }
         Ok(Accepted::Live(op))
-    }
-
-    /// Registers `op` and starts its supervised owner task (ownership
-    /// §3.8), under `admission`: a close's sessions join the durable
-    /// closing set, which a plain stop and idle exit count. `recovered`
-    /// marks a task restart replay started.
-    #[expect(
-        clippy::expect_used,
-        reason = "every Engine is made in its Arc (Engine::open_with), which a borrowed Engine keeps alive"
-    )]
-    pub(super) fn start_owner(
-        &self,
-        op: &Arc<LiveOp>,
-        row: &TreeOpRow,
-        recovered: bool,
-        _admission: &Admission<'_>,
-    ) {
-        if op.close {
-            lock(&self.closing).extend(op.closing.iter().cloned());
-        }
-        lock(&self.tree_ops).insert(op.root.clone(), Arc::clone(op));
-        self.tree_owners.send_modify(|owners| *owners += 1);
-        let engine = self.me.upgrade().expect("the Engine's own Arc");
-        let op = Arc::clone(op);
-        let targets = row.targets.clone();
-        self.tracker.spawn(async move {
-            let ended = engine.own(&op, &targets, recovered).await;
-            engine.end_owner(&op, ended).await;
-        });
-    }
-
-    /// Publishes an owner task's end (ownership §3.8), under `admission`,
-    /// which a join holds from its read of the open row to its answer: a
-    /// committed result retires the operation; an errored one stays open,
-    /// for joins in this daemon and the next start's replay, and with its
-    /// closing marks stays unfinished work for idle exit and `--drain`
-    /// (§8.5), as does one a refused close stopped; one a force or the
-    /// latch stopped leaves the count.
-    async fn end_owner(&self, op: &Arc<LiveOp>, ended: Ended) {
-        let _admission = self.admission.lock().await;
-        let reply = match ended {
-            Ended::Done(result) => {
-                let mut ops = lock(&self.tree_ops);
-                if ops.get(&op.root).is_some_and(|live| Arc::ptr_eq(live, op)) {
-                    ops.remove(&op.root);
-                }
-                Ok(result)
-            }
-            Ended::Errored => {
-                op.errored.store(true, Ordering::Release);
-                op.reply.send_replace(Some(Err(errored(op.id))));
-                return;
-            }
-            // A refused close leaves its intent open: unfinished work, as
-            // an errored one is.
-            Ended::Stopped(error) if !self.forced() && !self.store_failed() => {
-                op.reply.send_replace(Some(Err(error)));
-                return;
-            }
-            Ended::Stopped(error) => {
-                if op.close {
-                    let mut closing = lock(&self.closing);
-                    for session in &op.closing {
-                        closing.remove(session);
-                    }
-                }
-                Err(error)
-            }
-        };
-        op.reply.send_replace(Some(reply));
-        self.tree_owners
-            .send_modify(|owners| *owners = owners.saturating_sub(1));
-    }
-
-    /// The owner task's body. A force stop or the latch is honoured only
-    /// between its steps and in its pure waits: a step that owns a turn's
-    /// cancellation or writes the operation runs to its reconciled end.
-    async fn own(&self, op: &LiveOp, targets: &TreeTargets, recovered: bool) -> Ended {
-        match targets {
-            TreeTargets::Turns(turns) => self.own_cancel(op, turns, recovered).await,
-            TreeTargets::Sessions(sessions) => self.own_close(op, sessions, recovered).await,
-        }
-    }
-
-    /// Whether a force stop or the latch asks the owner to stop.
-    fn forced(&self) -> bool {
-        self.signal.force.borrow().is_some()
-    }
-
-    /// `wait` unless a force stop or the latch comes first: for a wait
-    /// that owns nothing, so dropping it loses nothing.
-    async fn unless_forced<T>(&self, wait: impl Future<Output = T>) -> Result<T, Ended> {
-        let mut force = self.signal.force.subscribe();
-        tokio::select! {
-            biased;
-            _ = force.wait_for(Option::is_some) => Err(Ended::Stopped(self.stopped())),
-            done = wait => Ok(done),
-        }
-    }
-
-    /// The reply of an owner a force or the latch stopped.
-    fn stopped(&self) -> ApiError {
-        if self.store_failed() {
-            ApiError::STORE
-        } else {
-            ApiError::DAEMON_STOPPING
-        }
-    }
-
-    /// An owner's end on a Store error: a stop after the latch, else the
-    /// operation errors (§3.8).
-    fn failed_on_store(&self) -> Ended {
-        if self.store_failed() {
-            Ended::Stopped(ApiError::STORE)
-        } else {
-            Ended::Errored
-        }
-    }
-
-    /// A cancel's owner (ownership §3.9): each queued target is cancelled
-    /// through its cancellation owner (this task, or the dispatcher whose
-    /// claim the gate refused, or whose rolled-back claim it refuses), each
-    /// running target gets the cancel order with the operation's absolute
-    /// `force_at`; once every queued target is terminal, the early reply;
-    /// once every target is terminal, the result and `done`.
-    async fn own_cancel(
-        &self,
-        op: &LiveOp,
-        targets: &[(SessionId, TurnNumber)],
-        recovered: bool,
-    ) -> Ended {
-        let force_at = lock(&op.control).deadline;
-        for (session, turn) in targets {
-            if self.forced() {
-                return Ended::Stopped(self.stopped());
-            }
-            let Some(slot) = self.slot(session) else {
-                continue;
-            };
-            if let CancelStep::Queued = slot.cancel_step(*turn, StopSpec::CancelAt { force_at }) {
-                // Owns the turn's cancellation: runs to its outcome.
-                let cause = Some((CancelCause::Cancel, rfc3339(SystemTime::now())));
-                let cancelled = self
-                    .cancel_queued(&slot, session, (*turn, Owner::Request), false, cause)
-                    .await;
-                if !matches!(cancelled, Cancelled::Committed(_)) {
-                    // Rolled back to `Waiting`: the gate refuses its
-                    // submission and the dispatcher cancels it.
-                    slot.cancel_failed(*turn, cancelled.published());
-                }
-            }
-            // A joined owner's rollback, a plain cancel's or the tree
-            // deadline's expiry Store refuses under this operation (§6.3:
-            // the stop wins), leaves the turn `Waiting` the same way: the
-            // gate's stop check settles it with this operation's cause.
-        }
-        // The early reply waits for every queued target's cancellation
-        // owner: this task's, a joined one's, or the dispatcher's whose
-        // claim or rolled-back turn the gate refuses.
-        let Ok(rows) = self.store.target_turns(targets.to_vec()).await else {
-            return self.failed_on_store();
-        };
-        for row in rows.iter().filter(|row| !row.submitted && !terminal(row)) {
-            #[cfg(test)]
-            self.faults.tree_cancel_settling.notify_one();
-            match self
-                .unless_forced(self.await_terminal(&row.session, row.turn))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Ended::Stopped(error),
-                Err(ended) => return ended,
-            }
-        }
-        match self.store.target_turns(targets.to_vec()).await {
-            Ok(rows) if rows.iter().any(|row| !terminal(row)) => {
-                let (queued, running) = split(&rows);
-                op.sent.send_replace(Some(json!({
-                    "operation": op.id.0,
-                    "node": op.node.as_str(),
-                    "state": "running",
-                    "targets": {"queued": queued, "running": running},
-                    "cleanup": "pending",
-                })));
-            }
-            Ok(_) => {}
-            Err(_) => return self.failed_on_store(),
-        }
-        for (session, turn) in targets {
-            match self
-                .unless_forced(self.await_terminal(session, *turn))
-                .await
-            {
-                Ok(Ok(_)) => {}
-                Ok(Err(error)) => return Ended::Stopped(error),
-                Err(ended) => return ended,
-            }
-        }
-        let Ok(result) = self
-            .cancel_result(op.id, &op.node, targets, recovered)
-            .await
-        else {
-            return self.failed_on_store();
-        };
-        self.before_done().await;
-        let done_ms = unix_ms(SystemTime::now());
-        match self
-            .metadata_write(|| {
-                self.store
-                    .commit_tree_op_done(op.id, result.clone(), done_ms)
-            })
-            .await
-        {
-            Ok(()) => Ended::Done(result),
-            Err(ended) => ended,
-        }
-    }
-
-    /// A close's owner (ownership §3.10): the target sessions deepest
-    /// first, each through [`Self::close_target`], then a session node
-    /// only while it is open; then the result: a root's `closed`, its
-    /// `close_result`, the result and `done` in one transaction, a session
-    /// node's result and `done`.
-    async fn own_close(&self, op: &LiveOp, targets: &[SessionId], recovered: bool) -> Ended {
-        let node = match &op.node {
-            Node::Session(session) => Some(session),
-            Node::Root(_) => None,
-        };
-        for session in targets.iter().chain(node) {
-            if self.forced() {
-                return Ended::Stopped(self.stopped());
-            }
-            if let Err(ended) = self.close_target(op, session).await {
-                return ended;
-            }
-        }
-        let Ok(result) = self.close_result(op.id, &op.node, targets, recovered).await else {
-            return self.failed_on_store();
-        };
-        self.before_done().await;
-        match self.finish_close_op(op.id, &op.node, &result).await {
-            Ok(()) => Ended::Done(result),
-            Err(ended) => ended,
-        }
-    }
-
-    /// Test seams before an owner's result and `done` write: an open
-    /// operation with nothing else left to do.
-    #[cfg_attr(
-        not(any(test, feature = "test-failpoints")),
-        expect(
-            clippy::unused_async,
-            reason = "async in test builds, where the seams await"
-        )
-    )]
-    async fn before_done(&self) {
-        #[cfg(test)]
-        self.hold(&self.faults.hold_before_done).await;
-        #[cfg(feature = "test-failpoints")]
-        let _ = via_store::failpoint::hit_async("core.tree_op.before_done").await;
-    }
-
-    /// Commits a close operation's end: a root's closure in one
-    /// transaction, or a session node's result and `done`.
-    pub(super) async fn finish_close_op(
-        &self,
-        op: TreeOpId,
-        node: &Node,
-        result: &Value,
-    ) -> Result<(), Ended> {
-        let done_ms = unix_ms(SystemTime::now());
-        match node {
-            Node::Root(_) => {
-                self.metadata_write(|| {
-                    self.store.commit_root_closed(RootClosure {
-                        op,
-                        close_result: result.clone(),
-                        result: result.clone(),
-                        done_ms,
-                    })
-                })
-                .await
-            }
-            Node::Session(_) => {
-                self.metadata_write(|| self.store.commit_tree_op_done(op, result.clone(), done_ms))
-                    .await
-            }
-        }
-    }
-
-    /// One target's close (ownership §3.10), under `admission` until its
-    /// order is published: a closed session is skipped; otherwise its close
-    /// order is published with the operation's mode and remaining deadline,
-    /// the `closing` mark being that close's admission step, and the close
-    /// path runs as for a C1 `close`. A plain close already in progress is
-    /// joined and escalated instead. The close is the slot's: the wait for
-    /// it owns nothing and a force ends it.
-    async fn close_target(&self, op: &LiveOp, session: &SessionId) -> Result<(), Ended> {
-        // The owner between targets, holding no lock: a test seam for an
-        // open operation with no running work.
-        #[cfg(feature = "test-failpoints")]
-        let _ = via_store::failpoint::hit_async("core.tree_op.before_target").await;
-        #[cfg(test)]
-        if self.faults.hold_before_target.fetch_update(
-            Ordering::AcqRel,
-            Ordering::Acquire,
-            |left| left.checked_sub(1),
-        ) == Ok(1)
-        {
-            self.faults.granted.notify_one();
-            self.faults.release.notified().await;
-        }
-        let admission = self.admission.lock().await;
-        if self.store_failed() {
-            return Err(Ended::Stopped(ApiError::STORE));
-        }
-        let Ok(Some(snapshot)) = self.store.session_snapshot(session).await else {
-            return Err(self.failed_on_store());
-        };
-        if snapshot.closed {
-            lock(&self.closing).remove(session);
-            return Ok(());
-        }
-        if self.final_shutdown() || *lock(&self.signal.stop) == Some(StopMode::Force) {
-            return Err(Ended::Stopped(ApiError::DAEMON_STOPPING));
-        }
-        let (mode, deadline) = {
-            let mut control = lock(&op.control);
-            control.current = Some(session.clone());
-            (control.mode, control.deadline)
-        };
-        let slot = self.slot_for(session);
-        let watch = if let Some(watch) = slot.close_watch() {
-            slot.escalate_close_to(mode, Some(deadline));
-            watch
-        } else {
-            lock(&self.closing).insert(session.clone());
-            let (watch, start) = slot.set_close(CloseOrder::new(mode, deadline, None));
-            if start {
-                self.request_start(session.clone());
-            }
-            watch
-        };
-        drop(slot);
-        match self
-            .unless_forced(self.await_close(watch, admission))
-            .await?
-        {
-            Ok(_) => Ok(()),
-            Err(error) if error.kind == ApiError::STORE.kind => Err(self.failed_on_store()),
-            Err(error) => Err(Ended::Stopped(error)),
-        }
-    }
-
-    /// An operation metadata write (ownership §3.8): one known not
-    /// committed is retried once, and a second failure errors the
-    /// operation; an uncertain one latches. Each failure reaches the hook.
-    pub(super) async fn metadata_write<F, W>(&self, write: W) -> Result<(), Ended>
-    where
-        W: Fn() -> F,
-        F: Future<Output = Result<(), StoreError>>,
-    {
-        for retry in [false, true] {
-            let Err(error) = write().await else {
-                return Ok(());
-            };
-            let outcome = WriteOutcome::of(&error);
-            let latching = self.store_failure(FailureSite::TreeOp, outcome, FailureScope::Daemon);
-            let latches = latching.latches();
-            latching.finish().await;
-            if latches {
-                return Err(Ended::Stopped(ApiError::STORE));
-            }
-            if retry {
-                break;
-            }
-        }
-        Err(Ended::Errored)
     }
 
     /// Whether an open tree operation refuses a `steer` of `session`, or
