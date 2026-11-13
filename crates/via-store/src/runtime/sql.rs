@@ -2105,23 +2105,53 @@ fn derive_close_result(conn: &Connection, session: &SessionId) -> Result<Value, 
         })
         .collect::<Result<Vec<_>, _>>()?;
     let unproven = session_cleanup_uncertain(conn, session.as_str())?;
-    let mail = session_mail(conn, session)?;
-    Ok(serde_json::json!({
+    let mut result = serde_json::json!({
         "session_id": session.as_str(),
         "state": "closed",
         "cancelled_turns": cancelled,
         "cleanup": if unproven { "uncertain" } else { "quiescent" },
         // No close here reports a stopped server yet (via-jm4.28).
         "leftovers": Value::Null,
-        "mailbox": {
-            "head": mail.head,
-            "acked_through": mail.acked_through,
-            "pending": mail.head - mail.acked_through,
-        },
-        "open_children": open_children(conn, session)?,
-    }))
+    });
+    add_ownership_members(conn, session, &mut result)?;
+    Ok(result)
 }
 
+/// Adds the close result's ownership members (ownership §3.4), read now,
+/// where `result` lacks them: the session's mailbox cursor and its open
+/// children. A result cached before O3 has neither.
+fn add_ownership_members(
+    conn: &Connection,
+    session: &SessionId,
+    result: &mut Value,
+) -> Result<(), StoreError> {
+    let Some(members) = result.as_object_mut() else {
+        return Err(StoreError::CorruptEvidence);
+    };
+    if !members.contains_key("mailbox") {
+        let mail = session_mail(conn, session)?;
+        members.insert(
+            "mailbox".to_owned(),
+            serde_json::json!({
+                "head": mail.head,
+                "acked_through": mail.acked_through,
+                "pending": mail.head - mail.acked_through,
+            }),
+        );
+    }
+    if !members.contains_key("open_children") {
+        members.insert(
+            "open_children".to_owned(),
+            Value::from(open_children(conn, session)?),
+        );
+    }
+    Ok(())
+}
+
+/// A closed session's close result: the cached one, with the ownership
+/// members added now where it was stored without them (before O3); else,
+/// after a forced close, derived now. Keyed replays read
+/// `operations.result`, never this.
 fn read_close_result(conn: &Connection, session: &SessionId) -> Result<Option<Value>, StoreError> {
     let row: Option<(String, Option<String>)> = conn
         .query_row(
@@ -2132,9 +2162,12 @@ fn read_close_result(conn: &Connection, session: &SessionId) -> Result<Option<Va
         .optional()
         .map_err(sql_error)?;
     match row {
-        Some((state, Some(result))) if state == "closed" => serde_json::from_str(&result)
-            .map(Some)
-            .map_err(|_| StoreError::CorruptEvidence),
+        Some((state, Some(result))) if state == "closed" => {
+            let mut result: Value =
+                serde_json::from_str(&result).map_err(|_| StoreError::CorruptEvidence)?;
+            add_ownership_members(conn, session, &mut result)?;
+            Ok(Some(result))
+        }
         Some((state, None)) if state == "closed" => derive_close_result(conn, session).map(Some),
         Some(_) | None => Ok(None),
     }

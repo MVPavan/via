@@ -483,7 +483,10 @@ exception (§3.14). Result `{session_id, state: "closed", cancelled_turns,
 cleanup, leftovers, mailbox, open_children}`; `mailbox` is the session's
 own mailbox cursor `{head, acked_through, pending}`; `open_children` is 0
 except after a forced daemon stop closed a parent over its open children,
-and is read live, so it falls as they close. `cleanup` is `uncertain` while any process group the session owns
+and is read live, so it falls as they close. A result stored before these
+two members existed (a session closed before the upgrade) gains them, read
+at that moment, whenever a close returns it; a keyed replay returns its
+stored result unchanged (the `op_key` rule, §3). `cleanup` is `uncertain` while any process group the session owns
 lacks a proof of absence or, on a shared server, while a turn of the session
 runs or ended without its own cleanup proved quiescent (whether or not it was
 cancelled) and the server group it ran on lacks a proof of absence; otherwise
