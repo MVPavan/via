@@ -677,6 +677,7 @@ impl Engine {
                 event,
                 steps: Vec::new(),
                 link_released,
+                notice: None,
             },
             None,
         )

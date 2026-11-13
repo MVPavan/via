@@ -304,6 +304,7 @@ async fn end_turn(engine: &Engine, session: &SessionId, n: u32, state: Option<&s
                 ),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             })
             .await
             .unwrap();
@@ -3283,6 +3284,7 @@ async fn end_unknown(
                 ),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             },
             via_store::TerminalExtras {
                 cancel_cause: cause,
@@ -9004,6 +9006,7 @@ fn shared_close_cleanup_from_turn_facts() {
                         event,
                         steps: Vec::new(),
                         link_released,
+                        notice: None,
                     })
                     .await
                     .unwrap();

@@ -1151,26 +1151,36 @@ transaction with its `user_version` bump. No automatic repair/downgrade.
 Newer-version refusal must leave database bytes untouched: first inspect an
 existing database through a read-only connection, close it, then open the
 sole writable connection only for a supported version. Avoid journal-mode
-changes before that inspection. Before the first release no Store format is
-supported across schema versions: a Store whose `user_version` is older than
-the build's is an unreleased development format, is never migrated, and is
-refused at open with a named error telling the user to recreate the dev Store
-(remove `store.sqlite3` from the State directory); its bytes are left
+changes before that inspection. The one migration is v10 → v11 (ownership
+§7.2, owner decision D1): one transaction that applies v11's additive delta
+(the ownership tables, the session edge and mailbox columns, and their
+indexes) with the `user_version` bump, run only after the read-only version
+inspection. Existing rows are untouched and every session starts outside any
+tree. It is one-way: once committed, a v10 build refuses the Store as newer,
+and no downgrade exists; rollback means restoring a consistent pre-upgrade
+copy of the whole State directory taken with the daemon stopped (the Store
+with its WAL, and the evidence folders it names). A failure or crash before
+its commit leaves the v10 Store intact, and the next open migrates it. A new
+Store runs the v10 DDL and then the same delta, in one transaction, so a new
+and a migrated Store have the same schema. A Store whose `user_version` is
+older than v10 is an unreleased development format, is never migrated, and
+is refused at open with a named error telling the user to recreate the dev
+Store (remove `store.sqlite3` from the State directory); its bytes are left
 untouched. `user_version = 0` is initialized only in a database file that
 open itself creates (exclusively); an existing file at version 0, empty or
-not, gets the same refusal before any writable open. Migrations as described
-above start with the first released schema. Schema v10 (v1 was the unreleased
-single-turn format; v2 lacked the unproven-anchor index; v3 lacked frozen
-per-turn values; v4 lacked the close admission state and cancel cause; v5
-lacked step rows, event columns, list order and evidence folders; v6 lacked
-the session's persisted adapter version; v7 lacked the turn's recorded
-instance version; v8 lacked server anchors and the turn → server-anchor link;
-v9 lacked keyed steer operation rows and the partial index on the open ones)
-is exactly:
+not, gets the same refusal before any writable open. Schema v11 (v1 was the
+unreleased single-turn format; v2 lacked the unproven-anchor index; v3
+lacked frozen per-turn values; v4 lacked the close admission state and
+cancel cause; v5 lacked step rows, event columns, list order and evidence
+folders; v6 lacked the session's persisted adapter version; v7 lacked the
+turn's recorded instance version; v8 lacked server anchors and the turn →
+server-anchor link; v9 lacked keyed steer operation rows and the partial
+index on the open ones; v10 lacked the ownership tables and columns) is
+exactly:
 
 | Table | Implemented columns and constraints |
 |---|---|
-| `sessions` | PK `id`; `handle_hash` BLOB, 32 bytes checked; `receipt` (the spawn receipt: route plan, capabilities, turn 1's `effective`); `params` (the frozen session values: harness, model, cwd, `allow_untested`, instructions text, session vendor options, the session's `vendor_args` (C1 §4, C2 §6.3; omitted when empty, reused by every launch, after a restart too), and the requested inherited-configuration settings with their effective states, C2 §6.2; the receipt keeps the public fields); `state` `active`, `idle` or `closed`; `next_seq` ≥ 2; `admission` `open` or `closing`; `close_result`; `created_ms`, `updated_ms` (the `at` of the transaction's highest-`seq` event: `last_active_at`); `harness`; `label`; `ord INTEGER NOT NULL UNIQUE` (its index serves `list`); nullable `vendor_session_id` and `transcript_hint`; nullable `adapter_version` (the session's persisted adapter version, C2 §1 rule 2: written in the `turn.started` commit of each started turn; null until a turn starts; while the column is null, readers use the receipt's version) |
+| `sessions` | PK `id`; `handle_hash` BLOB, 32 bytes checked; `receipt` (the spawn receipt: route plan, capabilities, turn 1's `effective`); `params` (the frozen session values: harness, model, cwd, `allow_untested`, instructions text, session vendor options, the session's `vendor_args` (C1 §4, C2 §6.3; omitted when empty, reused by every launch, after a restart too), and the requested inherited-configuration settings with their effective states, C2 §6.2; the receipt keeps the public fields); `state` `active`, `idle` or `closed`; `next_seq` ≥ 2; `admission` `open` or `closing`; `close_result`; `created_ms`, `updated_ms` (the `at` of the transaction's highest-`seq` event: `last_active_at`); `harness`; `label`; `ord INTEGER NOT NULL UNIQUE` (its index serves `list`); nullable `vendor_session_id` and `transcript_hint`; nullable `adapter_version` (the session's persisted adapter version, C2 §1 rule 2: written in the `turn.started` commit of each started turn; null until a turn starts; while the column is null, readers use the receipt's version); v11 ownership columns (ownership §7.1), added by the v10 → v11 migration: nullable `tree_root` FK root and `parent_session` FK session, `depth` 0 to 4 (default 0), `mail_head` and `mail_acked` (default 0). A session spawned without a parent has `tree_root` null and depth 0; a child's root and depth are derived by the Store from its parent in the spawn receipt transaction (`parent_session` null for a child of the root, depth 1; else a session of the same tree at depth − 1). Partial indexes `sessions_tree` (`tree_root`, `state`) and `sessions_children` (`tree_root`, `parent_session`, `state`), both where `tree_root IS NOT NULL` |
 | `session_ord` | one row, `only INTEGER PRIMARY KEY CHECK(only = 1)`, `next INTEGER NOT NULL`, created as `(1, 0)`; a spawn's receipt transaction increments `next` and stores it as `sessions.ord`; never decremented or reused |
 | `turns` | PK (`session_id`, `number`), FK session; `prompt` or `prompt_blob`, exactly one non-null; `effective` (the turn's frozen per-turn values: the receipt's public `effective` plus internal frozen values such as the requested bound and vendor options; written once at receipt commit); `state` `queued`, `running`, `completed`, `failed`, `cancelled` or `unknown`; `queued_at`, `queued_seq`; `submitted_at`; `accepted_at`, `correlation` (vendor acceptance evidence, tagged `v:<vendor turn id>` or `t:<acceptance token>`); `envelope` (terminal); `cancel_cause` `cancel` or `close`; `ended_seq`, non-null exactly when the state is terminal; `evidence_dir` (relative to the state directory, written with `turn.submitted`); nullable `vendor_version` and `version_status` `tested` or `untested` (the accepted turn's instance handshake, written in the `turn.started` commit, C2 `turn.accepted`; status reads them until the envelope exists). Partial unique index `turns_one_running` on `session_id` where `state='running'` |
 | `steps` | PK (`session_id`, `turn`, `step`), `WITHOUT ROWID`; FK (`session_id`, `turn`) to turns; `step` ≥ 1; `started_ms`, `ended_ms`; nullable `tokens` ≥ 0; one row per completed model step |
@@ -1179,6 +1189,10 @@ is exactly:
 | `events` | PK (`session_id`, `seq`), FK session; `turn` (deferred composite FK to `turns`); `type`; `event` (canonical JSON; late and time live inside it); index (`session_id`, `turn`, `seq`); `seq` allocated by Core and checked transactionally |
 | `anchors` | PK `anchor_id`; `generation`, `marker`, `socket_path`; owner: either (`owner_session`, `owner_turn`) FK turn, or `owner_server` (exactly one, checked; unique where present); `uid`, `boot_id`, `pid_namespace`; `phase` `intent`, `identified` or `arm_intent`; `record_version`; nullable identity `pid`, `pgid`, `start_ticks`; `vendor_pid`; `absence_time`. Partial index `anchors_unproven` on `anchor_id` where `absence_time IS NULL` |
 | `server_turns` | PK (`session_id`, `turn`) FK turn; `anchor_id` FK anchor (a server-owned anchor, checked at insert, for a `running` turn); `WITHOUT ROWID`; index on `anchor_id`. Written by Host before the turn's first vendor byte; deleted in the transaction that commits the turn's terminal when the turn's cleanup is `quiescent`, so a remaining link means the turn runs or may have left work on that server; read by restart recovery, final shutdown, and the close and status cleanup predicate |
+| `roots` | PK `id` (`r_` + 12 Crockford); `handle_hash` 32 bytes checked; `receipt` (the `root/open` result); `state` `open`, `closing` or `closed`; `max_children` 1–32; `max_depth` 1–4; nullable `deadline_ms` (absolute Unix ms) and `ceiling` (C1 bound JSON); `mail_head`, `mail_acked` (checked `0 ≤ mail_acked ≤ mail_head`); `close_result`; `label`; `created_ms`, `updated_ms`. Committed by the `root/open` receipt batch with its key. `closed`, its `close_result` and the root close operation's result and `done` commit in one transaction, only once no session of the tree is open, and `closed` never changes back (ownership §3.10) |
+| `root_keys` | PK `key`; FK `root_id`; `identity_len`, `identity_sha256` (32 bytes checked); `receipt`; a namespace of its own, kept for the root's lifetime |
+| `mail` | PK (`owner`, `seq`), `WITHOUT ROWID`; `seq` ≥ 1, dense per owner; `child`, `turn` with FK (`child`, `turn`) to turns; `revision` ≥ 0; `notice` (Core's notice JSON, at most 4 KiB); `at_ms`; `UNIQUE(child, turn, revision)`. Each notice commits in the transaction of its turn's terminal or revision; its `owner` is derived by the Store from the child's row (`parent_session`, else `tree_root`), whose `mail_head` advances by one. A terminal or revision batch of a tree session must carry its notice and one of a session outside every tree must not; a mismatch is a constraint failure. The ack batch moves `mail_acked` to `max(mail_acked, through)` and refuses `through` above `mail_head` |
+| `tree_ops` | PK `id`; FK `root`; nullable `node_session` FK session (null: the root itself); `kind` `cancel` or `close`; `op_key` with nullable `identity_len`, `identity_sha256` (`op_key` null exactly when the hash is); `mode` `graceful` or `force` (close only, escalates only to `force`); absolute `deadline_ms`; `targets` (captured at acceptance by the intent batch: turn addresses for cancel, session ids deepest first for close); `created_ms`, `done_ms`, `result`, `error`. Partial unique indexes `tree_ops_key` (`root`, `op_key`) where `op_key IS NOT NULL` and `tree_ops_open` (`root`) where `done_ms IS NULL`: one open operation per tree. A close intent marks its node and every target session admission `closing` (a root: state `closing`) in its own transaction |
 
 Target columns and tables not implemented yet, with their owners:
 

@@ -84,9 +84,10 @@ impl Wal {
 
     /// Before a mutation: while `wal_full` is set, a write at least 1 s
     /// after the last attempt retries `TRUNCATE`, which clears the flag
-    /// below `wal.max`. Then a `spawn` or `resume` receipt still meeting
-    /// the flag is refused before `BEGIN` ([`StoreError::WalFull`], known
-    /// not committed); every other write is returned to be served.
+    /// below `wal.max`. Then a `spawn`, `resume` or `root/open` receipt
+    /// still meeting the flag is refused before `BEGIN`
+    /// ([`StoreError::WalFull`], known not committed); every other write is
+    /// returned to be served.
     pub(super) fn admit(&mut self, conn: &Connection, command: Command) -> Option<Command> {
         if self.full.load(Ordering::Acquire)
             && self
@@ -98,11 +99,16 @@ impl Wal {
         if !self.full.load(Ordering::Acquire) {
             return Some(command);
         }
-        if let Command::Spawn(_, _, reply) = command {
+        if let Command::Spawn(_, _, _, reply) = command {
             let _ = reply.send(Err(StoreError::WalFull));
             return None;
         }
-        if let Command::Resume(_, reply) = command {
+        if let Command::Resume(_, _, reply) = command {
+            let _ = reply.send(Err(StoreError::WalFull));
+            return None;
+        }
+        // A `root/open` receipt is new work too (ownership §3.2).
+        if let Command::RootOpen(_, _, reply) = command {
             let _ = reply.send(Err(StoreError::WalFull));
             return None;
         }

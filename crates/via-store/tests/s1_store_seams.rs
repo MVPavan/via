@@ -173,6 +173,7 @@ fn persistent_fail_io_fails_every_later_commit() {
                 event: event("turn.ended", 3),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             })
             .await;
         assert!(
@@ -230,6 +231,7 @@ fn rider_seam_rolls_back_the_cancellation_and_the_close() {
             event: event("turn.ended", 2),
             steps: Vec::new(),
             link_released: false,
+            notice: None,
         };
         let failed = client
             .commit_closing_terminal(cancelled(), event("session.closed", 3))
@@ -295,6 +297,7 @@ fn rider_seam_is_not_reached_when_another_turn_prevents_the_close() {
                     event: event("turn.ended", 3),
                     steps: Vec::new(),
                     link_released: false,
+                    notice: None,
                 },
                 event("session.closed", 4),
             )

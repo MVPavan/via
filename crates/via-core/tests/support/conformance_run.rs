@@ -750,6 +750,7 @@ impl<'a> Run<'a> {
                         event: json!({"seq": seq, "type": "turn.ended", "turn": number - 1, "at": at}),
                         steps: Vec::new(),
                         link_released: true,
+                        notice: None,
                     })
                     .await
                     .map_err(|e| format!("end turn {}: {e}", number - 1))?;

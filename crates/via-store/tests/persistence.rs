@@ -95,6 +95,7 @@ fn spawn_submission_and_terminal_survive_reopen_without_leaking_handle() {
                         event: ended(4),
                         steps: Vec::new(),
                         link_released: false,
+                        notice: None,
                     })
                     .await
                     .is_err()
@@ -113,6 +114,7 @@ fn spawn_submission_and_terminal_survive_reopen_without_leaking_handle() {
                         event: ended(3),
                         steps: Vec::new(),
                         link_released: false,
+                        notice: None,
                     })
                     .await
                     .is_err()
@@ -126,6 +128,7 @@ fn spawn_submission_and_terminal_survive_reopen_without_leaking_handle() {
                     event: ended(4),
                     steps: Vec::new(),
                     link_released: false,
+                    notice: None,
                 })
                 .await
                 .unwrap();
@@ -182,6 +185,7 @@ fn failure_before_vendor_acceptance_is_still_durable() {
                 event: ended(3),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             })
             .await
             .unwrap();
@@ -481,6 +485,7 @@ fn frozen_turn_values_are_stored_and_the_latest_turn_supplies_inheritance() {
         event: ended(3),
         steps: Vec::new(),
         link_released: false,
+        notice: None,
     }))
     .unwrap();
     let snapshot = rt

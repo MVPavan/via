@@ -757,6 +757,7 @@ fn duplicate(record: &TerminalRecord) -> TerminalRecord {
         event: record.event.clone(),
         steps: record.steps.clone(),
         link_released: record.link_released,
+        notice: None,
     }
 }
 

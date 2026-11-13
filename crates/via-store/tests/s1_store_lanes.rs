@@ -438,6 +438,7 @@ fn s1_store_latch_batch_with_largest_cwd_fits_its_lane() {
                 event: event("turn.ended", 11),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             },
             cancellations: (2..=9)
                 .map(|number| TerminalRecord {
@@ -447,6 +448,7 @@ fn s1_store_latch_batch_with_largest_cwd_fits_its_lane() {
                     event: event("turn.ended", u64::from(number) + 10),
                     steps: Vec::new(),
                     link_released: false,
+                    notice: None,
                 })
                 .collect(),
         };
@@ -525,6 +527,7 @@ fn s1_store_full_disk_rolls_back_known() {
                 event: event("turn.ended", 3),
                 steps: Vec::new(),
                 link_released: false,
+                notice: None,
             })
             .await;
         assert!(

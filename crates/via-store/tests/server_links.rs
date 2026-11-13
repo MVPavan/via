@@ -141,6 +141,7 @@ fn ended(id: &SessionId, seq: u64, state: &str, link_released: bool) -> Terminal
         event: event("turn.ended", seq),
         steps: Vec::new(),
         link_released,
+        notice: None,
     }
 }
 

@@ -83,6 +83,7 @@ fn ended(number: u32, seq: u64, state: &str) -> TerminalRecord {
         event: event("turn.ended", seq),
         steps: Vec::new(),
         link_released: false,
+        notice: None,
     }
 }
 
@@ -96,17 +97,18 @@ fn read_db(root: &TempDir) -> rusqlite::Connection {
     rusqlite::Connection::open(root.path().join("store.sqlite3")).unwrap()
 }
 
-/// Task 4 design §6.6, runtime §6: a fresh Store is schema v10; a v9 Store,
-/// older than the build, is an unreleased format refused with the named
-/// recreate instruction, bytes untouched.
+/// Task 4 design §6.6, runtime §6, ownership §7.2: a fresh Store is schema
+/// v11; a v9 Store, older than the one migrated version (v10), is an
+/// unreleased format refused with the named recreate instruction, bytes
+/// untouched.
 #[test]
-fn fresh_store_is_v10_and_a_v9_store_is_refused() {
+fn fresh_store_is_v11_and_a_v9_store_is_refused() {
     let root = private_dir();
     drop(Store::open(root.path()).unwrap());
     let version: i64 = read_db(&root)
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .unwrap();
-    assert_eq!(version, 10);
+    assert_eq!(version, 11);
 
     // A full Store stamped v9, as a v9 build left it but for the columns.
     let old = private_dir();
@@ -386,6 +388,7 @@ fn submit_failed_commits_submission_and_terminal_atomically() {
             submitted: event("turn.submitted", 2),
             ended: event("turn.ended", 3),
             envelope: json!({"state":"failed","failure":{"class":"store"}}),
+            notice: None,
         };
         client.commit_submit_failed(record()).await.unwrap();
         let result = client
@@ -447,6 +450,7 @@ fn every_terminal_records_its_ended_seq() {
                 submitted: event("turn.submitted", 2),
                 ended: event("turn.ended", 3),
                 envelope: json!({"state":"failed","failure":{"class":"store"}}),
+                notice: None,
             })
             .await
             .unwrap();

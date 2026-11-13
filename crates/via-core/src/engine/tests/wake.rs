@@ -142,6 +142,7 @@ async fn end(engine: &Engine, session: &SessionId, seq: u64) {
             event: event(session, seq, ended),
             steps: Vec::new(),
             link_released: false,
+            notice: None,
         })
         .await
         .unwrap();

@@ -17,13 +17,18 @@ use serde_json::{Value, value::RawValue};
 use tokio::sync::{oneshot, watch};
 
 use crate::{
-    CommitOutcome, EvidenceRoot, Identity, ProcessOwner, SessionId, StoreFailureKind, TurnNumber,
+    CommitOutcome, EvidenceRoot, Identity, Node, ProcessOwner, RootId, SessionId, StoreFailureKind,
+    TurnNumber,
     blob::{BlobReader, BlobRef, BlobTasks, BlobWriter, Blobs, PromptFileError},
     evidence::sync_dir,
     lanes::{Lane, Lanes},
 };
 
-const SCHEMA_VERSION: i64 = 10;
+const SCHEMA_VERSION: i64 = 11;
+
+/// The one older schema this build migrates, to [`SCHEMA_VERSION`] (ownership
+/// §7.2, decision D1).
+const MIGRATABLE_VERSION: i64 = 10;
 
 /// Largest terminal envelope, encoded (C1 §5): at most one rides outside a
 /// transaction's payload cap (design §6.4).
@@ -46,14 +51,15 @@ const REQUEST_OVERHEAD: usize = 512;
 /// transaction (C1 P6, runtime §6); Core also checks it to answer `queue_full`.
 pub const SESSION_QUEUE_LIMIT: u32 = 8;
 
-/// Refuses a Store whose schema this build neither creates nor reads. Older
-/// versions are unreleased dev formats with no migration (runtime §6).
-/// Version 0 is a new Store only in a file VIA itself `created`.
+/// Refuses a Store whose schema this build neither creates, migrates nor
+/// reads. v10 is migrated to v11 (ownership §7.2); older versions are
+/// unreleased dev formats with no migration (runtime §6). Version 0 is a new
+/// Store only in a file VIA itself `created`.
 fn check_schema_version(version: i64, created: bool) -> Result<(), StoreError> {
     if version > SCHEMA_VERSION {
         return Err(StoreError::Open("newer Store schema".to_owned()));
     }
-    if version < SCHEMA_VERSION && !(version == 0 && created) {
+    if version < SCHEMA_VERSION && version != MIGRATABLE_VERSION && !(version == 0 && created) {
         return Err(StoreError::Open(format!(
             "Store schema v{version} is an unreleased development format with no migration; \
              stop the daemon and recreate the Store by removing store.sqlite3 from the State directory"
@@ -458,6 +464,10 @@ pub struct TerminalRecord {
     /// `server_turns`). False keeps the link, so a remaining link means the
     /// turn runs or may have left work on its server.
     pub link_released: bool,
+    /// The turn's completion notice (ownership §3.5, §5.1), committed in
+    /// the same transaction to its owner's mailbox: required for a session
+    /// in a tree, refused for one outside every tree (§7.1).
+    pub notice: Option<Value>,
 }
 
 /// An `unknown` turn a late vendor terminal may revise (C1 §7.6): one
@@ -490,13 +500,17 @@ pub struct RevisionRecord {
     pub envelope: Value,
     /// `turn.revised` at the session's next sequence.
     pub event: Value,
+    /// The revision's notice (ownership §5.4), as [`TerminalRecord::notice`].
+    pub notice: Option<Value>,
 }
 
 impl RevisionRecord {
     /// Payload bytes besides its envelope, and the envelope's.
     fn sizes(&self) -> (usize, usize) {
         (
-            self.session_id.as_str().len() + encoded(&self.event),
+            self.session_id.as_str().len()
+                + encoded(&self.event)
+                + self.notice.as_ref().map_or(0, encoded),
             encoded(&self.envelope),
         )
     }
@@ -751,6 +765,8 @@ pub struct SubmitFailedRecord {
     pub ended: Value,
     /// The `failed` terminal envelope.
     pub envelope: Value,
+    /// The turn's notice, as [`TerminalRecord::notice`].
+    pub notice: Option<Value>,
 }
 
 /// Most queued cancellations one latch batch carries (design §7.4).
@@ -1144,13 +1160,18 @@ pub(crate) enum Command {
     Spawn(
         SpawnRecord,
         Option<SpawnKey>,
-        oneshot::Sender<Result<ReceiptRecord, StoreError>>,
+        Option<ChildSpawn>,
+        oneshot::Sender<Result<TreeReceipt<ReceiptRecord>, StoreError>>,
     ),
     SpawnKey(
         String,
         oneshot::Sender<Result<Option<StoredSpawnKey>, StoreError>>,
     ),
-    Resume(ResumeRecord, oneshot::Sender<Result<(), StoreError>>),
+    Resume(
+        ResumeRecord,
+        Option<TreeGuard>,
+        oneshot::Sender<Result<TreeReceipt<()>, StoreError>>,
+    ),
     Operation(
         SessionId,
         String,
@@ -1310,6 +1331,58 @@ pub(crate) enum Command {
     SessionAnchorsUnproven(SessionId, oneshot::Sender<Result<bool, StoreFailureKind>>),
     VerifyBlobs(oneshot::Sender<Result<(), StoreError>>),
     SweepBlobs(oneshot::Sender<Result<u64, StoreError>>),
+    RootOpen(
+        RootRecord,
+        Option<RootKey>,
+        oneshot::Sender<Result<ReceiptRecord, StoreError>>,
+    ),
+    RootKey(
+        String,
+        oneshot::Sender<Result<Option<StoredRootKey>, StoreError>>,
+    ),
+    Root(RootId, oneshot::Sender<Result<Option<RootRow>, StoreError>>),
+    AuthenticateNode(
+        Node,
+        [u8; 32],
+        oneshot::Sender<Result<Option<bool>, StoreError>>,
+    ),
+    SessionTree(
+        SessionId,
+        oneshot::Sender<Result<Option<SessionTree>, StoreError>>,
+    ),
+    MailPage(
+        MailQuery,
+        oneshot::Sender<Result<Option<MailPage>, StoreError>>,
+    ),
+    MailAck(Node, u64, oneshot::Sender<Result<MailCursor, StoreError>>),
+    TreeOp(TreeOpIntent, oneshot::Sender<Result<TreeOpRow, StoreError>>),
+    TreeOpEscalation(
+        TreeOpId,
+        CloseMode,
+        i64,
+        oneshot::Sender<Result<TreeOpRow, StoreError>>,
+    ),
+    TreeOpDone(
+        TreeOpId,
+        Value,
+        i64,
+        oneshot::Sender<Result<(), StoreError>>,
+    ),
+    RootClosed(RootClosure, oneshot::Sender<Result<(), StoreError>>),
+    TreeOpRead(
+        TreeOpLookup,
+        oneshot::Sender<Result<Option<TreeOpRow>, StoreError>>,
+    ),
+    OpenTreeOps(
+        Option<TreeOpId>,
+        u32,
+        oneshot::Sender<Result<Vec<TreeOpRow>, StoreError>>,
+    ),
+    CleanupEvidence(
+        Node,
+        EvidenceScope,
+        oneshot::Sender<Result<CleanupEvidence, StoreError>>,
+    ),
 }
 
 /// A `session_status` request: the session, the turn param, and the step
@@ -1367,7 +1440,9 @@ impl TerminalRecord {
     /// Payload bytes besides its envelope, and the envelope's.
     fn sizes(&self) -> (usize, usize) {
         (
-            self.session_id.as_str().len() + encoded(&self.event),
+            self.session_id.as_str().len()
+                + encoded(&self.event)
+                + self.notice.as_ref().map_or(0, encoded),
             encoded(&self.envelope),
         )
     }
@@ -1395,20 +1470,22 @@ impl Command {
     )]
     fn size(&self) -> Size {
         let (payload, envelope, events) = match self {
-            Self::Spawn(record, key, _) => (
+            Self::Spawn(record, key, child, _) => (
                 record.session_id.as_str().len()
                     + encoded(&record.receipt)
                     + encoded(&record.params)
                     + record.prompt.bytes()
                     + encoded(&record.effective)
                     + encoded(&record.initial_event)
-                    + key.as_ref().map_or(0, |key| key.key.len()),
+                    + key.as_ref().map_or(0, |key| key.key.len())
+                    + child.as_ref().map_or(0, ChildSpawn::bytes),
                 0,
                 1,
             ),
-            Self::SpawnKey(key, _) => (key.len(), 0, 0),
-            Self::Resume(record, _) => (
+            Self::SpawnKey(key, _) | Self::RootKey(key, _) => (key.len(), 0, 0),
+            Self::Resume(record, guard, _) => (
                 record.session_id.as_str().len()
+                    + guard.as_ref().map_or(0, TreeGuard::bytes)
                     + record.prompt.bytes()
                     + encoded(&record.effective)
                     + encoded(&record.event)
@@ -1432,7 +1509,8 @@ impl Command {
             | Self::Events(session, _, _, _)
             | Self::EvidenceRefs(session, _, _)
             | Self::Authenticate(session, _, _)
-            | Self::SessionAnchorsUnproven(session, _) => (session.as_str().len(), 0, 0),
+            | Self::SessionAnchorsUnproven(session, _)
+            | Self::SessionTree(session, _) => (session.as_str().len(), 0, 0),
             Self::Status(query, _) => (query.session.as_str().len(), 0, 0),
             Self::EventsPage(query, _) => (
                 query.session.as_str().len() + query.types.iter().map(String::len).sum::<usize>(),
@@ -1492,7 +1570,9 @@ impl Command {
             Self::SteerOutcome(session, outcome, _) => {
                 (session.as_str().len() + outcome.size(), 0, 0)
             }
-            Self::SteerIntentsResolved(result, _) => (encoded(result), 0, 0),
+            Self::SteerIntentsResolved(result, _) | Self::TreeOpDone(_, result, _, _) => {
+                (encoded(result), 0, 0)
+            }
             Self::Terminal(record, _, _) => {
                 let (payload, envelope) = record.sizes();
                 (payload, envelope, 1)
@@ -1526,7 +1606,8 @@ impl Command {
             Self::SubmitFailed(record, _) => (
                 record.session_id.as_str().len()
                     + encoded(&record.submitted)
-                    + encoded(&record.ended),
+                    + encoded(&record.ended)
+                    + record.notice.as_ref().map_or(0, encoded),
                 encoded(&record.envelope),
                 2,
             ),
@@ -1574,7 +1655,9 @@ impl Command {
             Self::Unfinished(_)
             | Self::AnchorCohort(_)
             | Self::VerifyBlobs(_)
-            | Self::SweepBlobs(_) => (0, 0, 0),
+            | Self::SweepBlobs(_)
+            | Self::TreeOpEscalation(..)
+            | Self::OpenTreeOps(..) => (0, 0, 0),
             Self::AnchorIntent(intent, _) => (
                 intent.anchor_id.len()
                     + intent.generation.len()
@@ -1622,6 +1705,19 @@ impl Command {
                 0,
                 0,
             ),
+            Self::RootOpen(record, key, _) => (
+                record.bytes() + key.as_ref().map_or(0, |key| key.key.len()),
+                0,
+                0,
+            ),
+            Self::Root(root, _) => (root.as_str().len(), 0, 0),
+            Self::AuthenticateNode(node, _, _)
+            | Self::MailAck(node, _, _)
+            | Self::CleanupEvidence(node, _, _) => (node.as_str().len(), 0, 0),
+            Self::MailPage(query, _) => (query.owner.as_str().len(), 0, 0),
+            Self::TreeOp(intent, _) => (intent.bytes(), 0, 0),
+            Self::RootClosed(closure, _) => (closure.bytes(), 0, 0),
+            Self::TreeOpRead(lookup, _) => (lookup.bytes(), 0, 0),
         };
         Size {
             bytes: payload + envelope + REQUEST_OVERHEAD,
@@ -2109,8 +2205,8 @@ impl StoreClient {
         key: Option<SpawnKey>,
     ) -> Result<ReceiptRecord, StoreError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Spawn(record, key, reply))?;
-        receive.await.map_err(|_| StoreError::WriterLost)?
+        self.send(Command::Spawn(record, key, None, reply))?;
+        untreed(receive.await.map_err(|_| StoreError::WriterLost)??)
     }
 
     /// Reads a committed spawn key.
@@ -2124,8 +2220,8 @@ impl StoreClient {
     /// `op_key` result. Refuses a closed session or a turn that is not the next.
     pub async fn commit_resume(&self, record: ResumeRecord) -> Result<(), StoreError> {
         let (reply, receive) = oneshot::channel();
-        self.send(Command::Resume(record, reply))?;
-        receive.await.map_err(|_| StoreError::WriterLost)?
+        self.send(Command::Resume(record, None, reply))?;
+        untreed(receive.await.map_err(|_| StoreError::WriterLost)??)
     }
 
     /// Reads a session's committed `op_key` result.
@@ -2698,6 +2794,17 @@ impl StoreClient {
     }
 }
 
+/// A receipt batch without a tree part is never refused for a tree reason:
+/// its rule (ownership §7.1) is a constraint failure instead.
+fn untreed<T>(receipt: TreeReceipt<T>) -> Result<T, StoreError> {
+    match receipt {
+        TreeReceipt::Committed(value) => Ok(value),
+        TreeReceipt::Refused(_) => Err(StoreError::Constraint(
+            "a receipt outside any tree met a tree rule",
+        )),
+    }
+}
+
 /// Pushes one request onto `lane` without blocking (design §6.1, §6.4): a
 /// request over the transaction cap is refused before it is queued, and a
 /// lifecycle batch is never split. The test-only
@@ -2917,8 +3024,17 @@ mod anchor;
 mod disk;
 mod sql;
 mod steer;
+mod tree;
+mod tree_sql;
 
 pub use disk::{PAGE_BYTES, WalLimits};
+pub use tree::{
+    ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope,
+    MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey,
+    RootRecord, RootRow, RootState, SessionEdge, SessionTree, StoredRootKey, TREE_SESSIONS,
+    TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
+    TreeReceipt, TreeRefusal, TreeTargets,
+};
 
 use anchor::{
     commit_anchor_identified, commit_anchor_intent, commit_arm_intent, commit_group_absence,

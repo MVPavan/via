@@ -170,6 +170,7 @@ fn step_rows_commit_while_running_and_ride_in_the_terminal() {
                 event: event("turn.ended", 3, 1),
                 steps: vec![row(2), row(3)],
                 link_released: false,
+                notice: None,
             })
             .await
             .unwrap();

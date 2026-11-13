@@ -2171,6 +2171,7 @@ fn host_server_owner_outlives_turns() {
                 event: serde_json::json!({"seq":3,"turn":1,"type":"turn.ended","at":"2026-01-01T00:00:00.000Z"}),
                 steps: Vec::new(),
                 link_released: true,
+                notice: None,
             })
             .await
             .unwrap();
