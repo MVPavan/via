@@ -143,7 +143,9 @@ pub(crate) fn read_parent_handle(file: Option<&Path>) -> anyhow::Result<String> 
             )
         })?,
     };
-    Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+    // C1 §2's canonical form, checked locally as for `handle` (C1 §1).
+    canonical_handle(&value)
+        .map_err(|error| RequestError::invalid_params("parent_handle", error.to_string()).into())
 }
 
 fn read_handle_value(
@@ -173,6 +175,12 @@ fn read_handle_value(
     } else {
         bail!("a session handle is required");
     };
+    canonical_handle(&value)
+}
+
+/// `value` without its trailing line end, if it is a handle in C1 §2's
+/// canonical form: `h_` and 43 base64url digits encoding 256 bits.
+fn canonical_handle(value: &str) -> anyhow::Result<String> {
     let value = value.trim_end_matches(['\r', '\n']).to_owned();
     let Some(body) = value.strip_prefix("h_") else {
         bail!("invalid handle format");

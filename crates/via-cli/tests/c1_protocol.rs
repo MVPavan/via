@@ -746,6 +746,72 @@ fn c1_cli_parser_errors_are_invalid_params() -> TestResult {
     Ok(())
 }
 
+/// Ownership O2 fix round 1 #8, #9: refused by the CLI before any request,
+/// exit 2, naming the field, with no daemon started. A root's `status` takes
+/// no `--turn`, `--after-step` or `--limit`; a parent handle not in C1 §2's
+/// canonical form, read from `--parent-handle-file` or `VIA_PARENT_HANDLE`,
+/// is `invalid_params` naming `parent_handle`, as a malformed `handle` is.
+#[test]
+fn o2_cli_refuses_root_status_options_and_malformed_parent_handles() -> TestResult {
+    let sandbox = Sandbox::new()?;
+    let root = "r_9c2kq7m1zt4a";
+    let bad = sandbox.root.path().join("bad.handle");
+    std::fs::write(&bad, "h_short\n")?;
+    let bad = bad.to_str().ok_or("temporary path is not UTF-8")?;
+    let spawn = [
+        "spawn",
+        "--harness",
+        "claude",
+        "--model",
+        "haiku",
+        "--prompt",
+        "p",
+        "--handle",
+        HANDLE,
+        "--parent",
+        root,
+    ];
+    let from_file: Vec<&str> = spawn
+        .iter()
+        .copied()
+        .chain(["--parent-handle-file", bad])
+        .collect();
+    let cases: Vec<(Vec<&str>, Option<&str>, &str)> = vec![
+        (vec!["status", root, "--turn", "1"], None, "turn"),
+        (
+            vec!["status", root, "--after-step", "0"],
+            None,
+            "after_step",
+        ),
+        (vec!["status", root, "--limit", "0"], None, "limit"),
+        (from_file, None, "parent_handle"),
+        (spawn.to_vec(), Some("h_short"), "parent_handle"),
+        (
+            spawn.to_vec(),
+            Some(HANDLE.trim_end_matches('A')),
+            "parent_handle",
+        ),
+    ];
+    for (args, env, field) in cases {
+        let mut command = sandbox.command();
+        if let Some(value) = env {
+            command.env("VIA_PARENT_HANDLE", value);
+        }
+        let output = command.args(&args).output()?;
+        let stderr: Value = serde_json::from_slice(&output.stderr)
+            .map_err(|error| format!("{args:?}: stderr is not JSON ({error})"))?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+        assert_eq!(
+            (&stderr["data"]["kind"], &stderr["data"]["field"]),
+            (&json!("invalid_params"), &json!(field)),
+            "{args:?} {env:?}: {stderr}"
+        );
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    assert!(!sandbox.socket().exists(), "a daemon was started");
+    Ok(())
+}
+
 /// Bead via-7c6: a request the CLI refuses before sending it is a request
 /// error (C1 §1: exit 2), never `daemon_unreachable` (exit 4). `via cancel`
 /// with no handle anywhere, or a malformed one, is `invalid_params` naming

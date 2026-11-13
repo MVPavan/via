@@ -263,13 +263,14 @@ impl Engine {
                 "parent_handle does not authorize the parent",
             )
         };
-        let hash = hash_handle(handle).map_err(|_| invalid_handle())?;
+        // C1 §3.2 order: the root exists before its handle is examined.
         let row = self
             .store
             .root(&root)
             .await
             .map_err(|error| ApiError::read(&error))?
             .ok_or(ApiError::ROOT_NOT_FOUND)?;
+        let hash = hash_handle(handle).map_err(|_| invalid_handle())?;
         let authorized = self
             .store
             .authenticate_node(&Node::Root(root), &hash)
@@ -321,9 +322,12 @@ impl Engine {
     /// `after` (the owner's `acked_through` by default). With `wait_ms`, a
     /// page with no notice is read again after the next commit or the 5 s
     /// recheck until one has notices or the bound passes, then the empty
-    /// page is the reply, as `events` (C1 §3.11). Final shutdown ends a
-    /// long-poll that found nothing `daemon_stopping`. Reading changes
-    /// nothing.
+    /// page is the reply, as `events` (C1 §3.11). `wait_ms` bounds the
+    /// reads too: a re-read pending at the bound is cut and the last empty
+    /// page is the reply; a first read pending at the bound gives the
+    /// empty page at `after` with `more: true` and an unknown cursor
+    /// ([`cut_reply`]). Final shutdown ends a long-poll that found nothing
+    /// `daemon_stopping`. Reading changes nothing.
     pub async fn mailbox(&self, params: MailboxParams) -> Result<Value, ApiError> {
         let wait = params.wait()?;
         let mut query = params.query()?;
@@ -335,9 +339,11 @@ impl Engine {
             .ok_or(ApiError::INVALID_PARAMS)?;
         let mut wakes = self.wakes();
         let mut last = None;
+        let mut registered = false;
         loop {
             let finalized = *self.finalized.borrow();
-            // Dropping a read at the bound only drops its reply receiver.
+            // Dropping a read at the bound only drops its reply receiver;
+            // Store keeps ownership of a read it admitted.
             let Ok(read) = tokio::time::timeout_at(deadline, self.mail_read(&query)).await else {
                 break;
             };
@@ -351,16 +357,21 @@ impl Engine {
             if finalized {
                 return Err(ApiError::DAEMON_STOPPING);
             }
+            if !registered {
+                registered = true;
+                // The first read found nothing; the long-poll is registered.
+                #[cfg(feature = "test-failpoints")]
+                let _ = via_store::failpoint::hit_async("core.mailbox.registered").await;
+            }
             wakes.next(Some(deadline)).await;
             if tokio::time::Instant::now() >= deadline {
                 break;
             }
         }
-        match last {
-            Some(page) => Ok(mail_reply(&query.owner, &page)),
-            // The bound cut the first read: read once more, unbounded by it.
-            None => Ok(mail_reply(&query.owner, &self.mail_read(&query).await?)),
-        }
+        Ok(match last {
+            Some(page) => mail_reply(&query.owner, &page),
+            None => cut_reply(&query),
+        })
     }
 
     /// One mailbox page on the Public lane; an absent owner is
@@ -471,6 +482,21 @@ fn not_found(node: &Node) -> ApiError {
         Node::Root(_) => ApiError::ROOT_NOT_FOUND,
         Node::Session(_) => ApiError::SESSION_NOT_FOUND,
     }
+}
+
+/// The reply of a long-poll whose first Store read `wait_ms` cut, as
+/// `events`' (C1 §3.11): the empty page at `after` with `more: true`. The
+/// cursor was not read, so `head` and `acked_through` are `null`, as is
+/// `next_after` when `after` was omitted; the caller reads again.
+fn cut_reply(query: &via_store::MailQuery) -> Value {
+    json!({
+        "parent": query.owner.as_str(),
+        "notices": [],
+        "next_after": query.after,
+        "head": null,
+        "acked_through": null,
+        "more": true,
+    })
 }
 
 /// The ownership §3.5 page: each stored notice with its `seq`, the cursor

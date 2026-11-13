@@ -590,16 +590,13 @@ fn o2_one_notice_per_terminal_state() -> TestResult {
 }
 
 /// Roadmap O2, mailbox: paging; notices read but not acknowledged come back
-/// after a daemon restart; the ack is monotonic, refuses `through` above the
-/// head and survives a restart; a long-poll wakes on a commit and returns
-/// the empty page at its bound.
+/// after a controlled daemon restart (the SIGKILL case is
+/// `s1_recovery::o2_read_but_unacked_notices_survive_a_crash`); the ack is
+/// monotonic, refuses `through` above the head and survives a restart; a
+/// long-poll returns the empty page at its bound.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one mailbox history across two restarts"
-)]
 fn o2_mailbox_pages_acks_and_long_polls() -> TestResult {
-    let scripts = [completes(1, "m1"), completes(1, "m2"), held(1, "m3")];
+    let scripts = [completes(1, "m1"), completes(1, "m2")];
     scenario("o2_mailbox", &fixture(&scripts), |sandbox, evidence| {
         let daemon = Daemon::start(sandbox, evidence)?;
         let root = text(&root_open(sandbox, evidence, &[])?, "root_id")?;
@@ -623,7 +620,7 @@ fn o2_mailbox_pages_acks_and_long_polls() -> TestResult {
             notices(&rest)?.len() == 1 && rest["next_after"] == 2 && rest["more"] == false,
             || format!("unexpected second page: {rest}"),
         )?;
-        // Read, not acknowledged, then a restart: both come back.
+        // Read, not acknowledged, then a controlled restart: both come back.
         daemon.shutdown()?;
         let daemon = Daemon::start(sandbox, evidence)?;
         let again = mailbox(sandbox, evidence, "after_restart", &root, &[])?;
@@ -663,7 +660,11 @@ fn o2_mailbox_pages_acks_and_long_polls() -> TestResult {
                 && notices(&kept)? == [(second.clone(), 1, "completed".to_owned(), 0)],
             || format!("the ack did not survive the restart: {kept}"),
         )?;
-        // The empty page at the bound.
+        // The empty page at the bound, through the CLI and the daemon's
+        // watched long-poll: not before it, and within a process start and
+        // a connection's allowance after it. The precise wake and bound
+        // latencies, synchronized at the poll's registration, are the
+        // Engine's `ownership::long_poll` tests.
         let started = Instant::now();
         let bounded = mailbox(
             sandbox,
@@ -676,37 +677,9 @@ fn o2_mailbox_pages_acks_and_long_polls() -> TestResult {
         check(
             bounded["notices"] == json!([])
                 && bounded["next_after"] == 2
-                && waited >= Duration::from_millis(400),
+                && waited >= Duration::from_millis(400)
+                && waited < Duration::from_millis(400) + Duration::from_secs(3),
             || format!("unexpected bounded wait ({waited:?}): {bounded}"),
-        )?;
-        // A long-poll that a commit wakes, well before the 5 s recheck.
-        let third = text(
-            &spawn_child(sandbox, evidence, (&root, "m3", A_HANDLE))?,
-            "session_id",
-        )?;
-        sandbox.await_gate("m3")?;
-        let line = request(
-            1,
-            "mailbox",
-            &json!({"parent":root,"after":2,"wait_ms":20000}),
-        );
-        let runtime = sandbox.runtime.clone();
-        let poll = thread::spawn(move || {
-            let reply = Raw::open_at(&runtime)?.exchange(&line)?;
-            Ok::<_, ScenarioError>((reply, Instant::now()))
-        });
-        // The poll is parked before the commit it waits for.
-        thread::sleep(Duration::from_millis(300));
-        let released = Instant::now();
-        sandbox.release_gate("m3").map_err(infra)?;
-        let (woken, at) = poll
-            .join()
-            .map_err(|_| infra("the long-poll thread panicked"))??;
-        let latency = at.saturating_duration_since(released);
-        check(
-            notices(&woken["result"])? == [(third.clone(), 1, "completed".to_owned(), 0)]
-                && latency < Duration::from_secs(4),
-            || format!("the long-poll did not wake on the commit ({latency:?}): {woken}"),
         )?;
         notices_match_terminals(sandbox)
     })
@@ -978,8 +951,13 @@ fn o2_root_handle_authority() -> TestResult {
 
 /// Ownership O2 scope: `deadline_ms`, `ceiling` and `max_depth` above 1 are
 /// refused until O5 and O3, as is a session `parent`; a parent is checked
-/// before anything is written (§2 order: parse, parent exists, handle).
+/// before anything is written or read (§2 order: parse, parent exists,
+/// handle, then the instructions file).
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of refusals, each checked against the same root"
+)]
 fn o2_refusals_until_their_slice() -> TestResult {
     scenario_with("o2_refusals", &fixture(&[]), false, |sandbox, evidence| {
         let _daemon = Daemon::start(sandbox, evidence)?;
@@ -1042,6 +1020,32 @@ fn o2_refusals_until_their_slice() -> TestResult {
             (
                 "spawn",
                 spawn(&root, Some(B_HANDLE)),
+                "invalid_handle",
+                "parent_handle",
+            ),
+            // Fix round 1 #7: the root's existence is checked before its
+            // handle, even a malformed one.
+            (
+                "spawn",
+                spawn("r_000000000000", Some("h_short")),
+                "root_not_found",
+                "",
+            ),
+            (
+                "spawn",
+                spawn(&root, Some("h_short")),
+                "invalid_handle",
+                "parent_handle",
+            ),
+            // Fix round 1 #2: the parent's authentication comes before the
+            // instructions file is read; an unreadable one does not win.
+            (
+                "spawn",
+                {
+                    let mut params = spawn(&root, Some(B_HANDLE));
+                    params["instructions"] = json!({"path":"/nonexistent/via-o2/instructions.txt"});
+                    params
+                },
                 "invalid_handle",
                 "parent_handle",
             ),

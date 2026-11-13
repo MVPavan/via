@@ -1055,7 +1055,16 @@ fn mailbox_follow(mut params: Value, wait_ms: Option<u64>, json: bool) -> anyhow
             }
             io::Write::flush(&mut stdout)?;
         }
-        params["after"] = page["next_after"].clone();
+        // A page whose first read the bound cut has no cursor: read again
+        // from the default.
+        let next = &page["next_after"];
+        if next.is_null() {
+            if let Some(params) = params.as_object_mut() {
+                params.remove("after");
+            }
+        } else {
+            params["after"] = next.clone();
+        }
     }
 }
 
@@ -1209,8 +1218,22 @@ fn envelope_exit_code(envelope: &Value) -> i32 {
 
 /// `via status` (C1 §3.7): the omitted members take the daemon's defaults.
 fn status(args: &StatusArgs) -> anyhow::Result<i32> {
-    // Ownership §3.1: an `r_` id is a root's status.
+    // Ownership §3.1: an `r_` id is a root's status, which has no turns
+    // or steps: their options are refused here, naming the option.
     if args.session.starts_with("r_") {
+        for (field, given) in [
+            ("turn", args.turn.is_some()),
+            ("after_step", args.after_step.is_some()),
+            ("limit", args.limit.is_some()),
+        ] {
+            if given {
+                return Err(client::RequestError::invalid_params(
+                    field,
+                    "a root's status takes no turn, step or limit options",
+                )
+                .into());
+            }
+        }
         return client::call(
             "status",
             &json!({"root": args.session}),

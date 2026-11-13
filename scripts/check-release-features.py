@@ -91,6 +91,7 @@ POINTS = [
     "core.wait.registered",
     # via-2lp: an `events` long-poll after its first empty read.
     "core.events.registered",
+    "core.mailbox.registered",
     "core.submit.before_commit",
     "core.run.settling",
     "core.run.returned",

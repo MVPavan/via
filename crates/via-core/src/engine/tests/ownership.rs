@@ -281,3 +281,225 @@ fn a_thousand_closed_children_page_and_count_bounded() {
         assert!(churn < Duration::from_secs(60), "churn took {churn:?}");
     });
 }
+
+/// Ownership §3.5 long-poll (C1 §3.16), §2 check order, with the failpoint
+/// controller: each latency case starts its change only after the poll
+/// acknowledged `core.mailbox.registered` (its first read found nothing
+/// and it is about to wait), and measures from the change's durable
+/// commit. The prompt bound is far below the 5 s recheck, so the recheck
+/// cannot mask a broken wake.
+#[cfg(feature = "test-failpoints")]
+mod long_poll {
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use via_store::SubmissionRecord;
+
+    use super::super::wake::{PROMPTLY, counted, hit};
+    use super::super::{FAILPOINT_TOKEN, child, end_turn_one, end_unknown, open, run, turn};
+    use super::{ROOT_HANDLE, open_root, spawn_child};
+    use crate::api::{Event, EventBody, rfc3339};
+    use crate::engine::Engine;
+    use crate::{ApiError, SessionId};
+
+    const REGISTERED: &str = "core.mailbox.registered";
+
+    /// Starts `mailbox` with `params` on its own task.
+    fn poller(
+        engine: &Arc<Engine>,
+        params: Value,
+    ) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+        let engine = Arc::clone(engine);
+        tokio::spawn(async move {
+            engine
+                .mailbox(serde_json::from_value(params).unwrap())
+                .await
+        })
+    }
+
+    /// Commits `session`'s turn 1 `turn.submitted` at seq 2 directly: a
+    /// commit that writes no notice, with no Store read.
+    async fn submit(engine: &Engine, session: &SessionId) {
+        let event = Event {
+            seq: 2,
+            session_id: session,
+            turn: Some(1),
+            late: false,
+            at: &rfc3339(std::time::SystemTime::now()),
+            body: EventBody::TurnSubmitted { attempt: 1 },
+        }
+        .to_value()
+        .unwrap();
+        engine
+            .store
+            .commit_submission(SubmissionRecord {
+                session_id: session.clone(),
+                turn: turn(1),
+                event,
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A pending long-poll returns as soon as a child's terminal and its
+    /// notice commit; the acceptance committed first wakes it into an
+    /// empty re-read, which it survives.
+    #[test]
+    fn a_mailbox_long_poll_returns_as_soon_as_a_notice_commits() {
+        let Some(root_dir) =
+            child("ownership::long_poll::a_mailbox_long_poll_returns_as_soon_as_a_notice_commits")
+        else {
+            return;
+        };
+        let points = counted(&root_dir, &[REGISTERED]);
+        run(async {
+            let engine = open(&root_dir);
+            let root = open_root(&engine, 4).await;
+            let session = spawn_child(&engine, &root).await;
+            end_turn_one(&engine, &session, None).await;
+            let polling = poller(&engine, json!({"parent":root,"wait_ms":20_000}));
+            hit(&points, REGISTERED, 1).await;
+            end_unknown(&engine, (&session, 1), (Value::Null, None), json!({})).await;
+            let committed = Instant::now();
+            let page = polling.await.unwrap().unwrap();
+            let seen = committed.elapsed();
+            assert_eq!(page["notices"][0]["turn"], format!("{session}/1"), "{page}");
+            assert_eq!((&page["head"], &page["next_after"]), (&json!(1), &json!(1)));
+            assert!(
+                seen < PROMPTLY,
+                "the notice was seen {seen:?} after its commit"
+            );
+        });
+    }
+
+    /// A long-poll that finds nothing by `wait_ms` returns the empty page
+    /// at its bound, not before it and not at the recheck.
+    #[test]
+    fn a_mailbox_long_poll_ends_at_its_bound_with_the_empty_page() {
+        let Some(root_dir) = child(
+            "ownership::long_poll::a_mailbox_long_poll_ends_at_its_bound_with_the_empty_page",
+        ) else {
+            return;
+        };
+        let points = counted(&root_dir, &[REGISTERED]);
+        run(async {
+            let engine = open(&root_dir);
+            let root = open_root(&engine, 4).await;
+            let started = Instant::now();
+            let page = poller(&engine, json!({"parent":root,"wait_ms":300}))
+                .await
+                .unwrap()
+                .unwrap();
+            let took = started.elapsed();
+            hit(&points, REGISTERED, 1).await;
+            assert_eq!(
+                page,
+                json!({"parent":root,"notices":[],"next_after":0,"head":0,
+                       "acked_through":0,"more":false})
+            );
+            assert!(
+                took >= Duration::from_millis(300) && took < Duration::from_millis(300) + PROMPTLY,
+                "a 300 ms long-poll took {took:?}"
+            );
+        });
+    }
+
+    /// Fix round 1 #1: `wait_ms` bounds the long-poll's Store reads
+    /// (`store.read.delay_ms` holds each read 800 ms). A re-read pending
+    /// at the bound is cut and the last empty page is the reply; a first
+    /// read pending at the bound gives the empty page at `after` with
+    /// `more: true` and no cursor. Before the fix the cut first read was
+    /// followed by an unbounded read.
+    #[test]
+    fn mailbox_wait_ms_bounds_its_store_reads() {
+        let Some(root_dir) = child("ownership::long_poll::mailbox_wait_ms_bounds_its_store_reads")
+        else {
+            return;
+        };
+        let points = counted(&root_dir, &[REGISTERED]);
+        run(async {
+            let engine = open(&root_dir);
+            let root = open_root(&engine, 4).await;
+            let session = spawn_child(&engine, &root).await;
+            let started = Instant::now();
+            let polling = poller(&engine, json!({"parent":root,"wait_ms":400}));
+            hit(&points, REGISTERED, 1).await;
+            let delay = json!({"token":FAILPOINT_TOKEN,"occurrence":1,"action":"delay",
+                "value":800,"persist":true});
+            std::fs::write(points.join("store.read.delay_ms.json"), delay.to_string()).unwrap();
+            // Wakes the poll into a re-read the delay holds past the bound.
+            submit(&engine, &session).await;
+            let page = polling.await.unwrap().unwrap();
+            let took = started.elapsed();
+            assert_eq!(
+                page,
+                json!({"parent":root,"notices":[],"next_after":0,"head":0,
+                       "acked_through":0,"more":false})
+            );
+            assert!(
+                took < Duration::from_millis(400) + PROMPTLY,
+                "a 400 ms long-poll took {took:?}"
+            );
+            for (params, next_after) in [
+                (json!({"parent":root,"wait_ms":100}), Value::Null),
+                (json!({"parent":root,"after":0,"wait_ms":100}), json!(0)),
+            ] {
+                let started = Instant::now();
+                let page = poller(&engine, params).await.unwrap().unwrap();
+                let took = started.elapsed();
+                assert_eq!(
+                    page,
+                    json!({"parent":root,"notices":[],"next_after":next_after,"head":null,
+                           "acked_through":null,"more":true})
+                );
+                assert!(
+                    took < Duration::from_millis(100) + PROMPTLY,
+                    "a 100 ms long-poll took {took:?}"
+                );
+            }
+        });
+    }
+
+    /// Fix round 1 #2 (ownership §2 order): a child spawn whose
+    /// `parent_handle` is not the root's is refused `invalid_handle` before
+    /// its instructions file is read: an unreadable path does not win, and
+    /// a readable one is never copied into a blob.
+    #[test]
+    fn a_wrong_parent_handle_is_refused_before_the_instructions_file() {
+        let Some(root_dir) = child(
+            "ownership::long_poll::a_wrong_parent_handle_is_refused_before_the_instructions_file",
+        ) else {
+            return;
+        };
+        run(async {
+            let engine = open(&root_dir);
+            let root = open_root(&engine, 4).await;
+            let readable = root_dir.join("instructions.txt");
+            std::fs::write(&readable, "be brief").unwrap();
+            let unreadable = root_dir.join("absent").join("instructions.txt");
+            let wrong = "h_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+            assert_ne!(wrong, ROOT_HANDLE);
+            let before = engine.store.blob_writes();
+            for path in [unreadable, readable] {
+                let raw = json!({"harness":"fake","model":"fake","prompt":"p",
+                    "handle":"h_CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCA",
+                    "parent":root,"parent_handle":wrong,
+                    "instructions":{"path":path.to_str().unwrap()}});
+                let params = serde_json::from_value(raw.clone()).unwrap();
+                let error = engine.spawn(params, &raw.to_string()).await.err().unwrap();
+                assert_eq!(
+                    (error.kind, &error.data()["field"]),
+                    ("invalid_handle", &json!("parent_handle")),
+                    "{path:?}: {:?}",
+                    error.data()
+                );
+            }
+            assert_eq!(
+                engine.store.blob_writes(),
+                before,
+                "a refused spawn wrote a blob"
+            );
+        });
+    }
+}

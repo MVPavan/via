@@ -2046,6 +2046,12 @@ impl Drop for Store {
 }
 
 impl StoreClient {
+    /// Test builds: how many blob files this client's Store created.
+    #[cfg(feature = "test-failpoints")]
+    pub fn blob_writes(&self) -> u64 {
+        self.blobs.writes()
+    }
+
     fn on(&self, lane: Lane) -> Self {
         Self {
             lane,

@@ -267,6 +267,14 @@ impl Engine {
     ) -> Result<Receipted, ApiError> {
         let source = params.take_prompt()?;
         let mut members = params.session_members()?;
+        // Fix round 1 #1: the schema compiles off the executor, no lock held.
+        self.check_schema(params.per_turn().overrides()?.schema())
+            .await?;
+        let hash = hash_handle(&params.handle)?;
+        let key = retry_key(params.idempotency_key.as_deref())?.map(str::to_owned);
+        // Ownership §2: the parent exists and its handle authenticates
+        // before the key is looked up and before any file I/O or blob.
+        let parent = self.spawn_parent(&params).await?;
         // Sol r1 #4: an `instructions {path}` is read when the request is received.
         let instructions = match members.instructions_path.take() {
             Some(path) => {
@@ -276,14 +284,6 @@ impl Engine {
             }
             None => None,
         };
-        // Fix round 1 #1: the schema compiles off the executor, no lock held.
-        self.check_schema(params.per_turn().overrides()?.schema())
-            .await?;
-        let hash = hash_handle(&params.handle)?;
-        let key = retry_key(params.idempotency_key.as_deref())?.map(str::to_owned);
-        // Ownership §2: the parent exists and its handle authenticates
-        // before the key is looked up, with no prompt I/O.
-        let parent = self.spawn_parent(&params).await?;
         // Checked with no lock held, applied only to new work: a keyed
         // replay comes before any current-state check (runtime §6).
         let cwd = self.session_cwd(params.cwd.take()).await;

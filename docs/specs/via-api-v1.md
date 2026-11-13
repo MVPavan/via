@@ -782,9 +782,12 @@ ceiling land; out-of-range limits are `invalid_params` naming
 A root is not a session: it has no agent, turns or events. Its row, handle
 hash and key commit in one transaction before the reply. Same key, same
 handle hash and byte-identical params replay the stored receipt; anything
-else under the key is `idempotency_conflict`. Errors: `invalid_params`,
-`admission_refused` (disk floor, WAL limit), `daemon_stopping`,
-`store_error`.
+else under the key is `idempotency_conflict`. Errors: `invalid_params`
+(including `idempotency_conflict`), `invalid_handle` (a `handle` not in
+§2's form), `admission_refused` (disk floor, WAL limit),
+`daemon_stopping`, `store_error` (after the Store latch, without data; or
+the root's own write failed, with `commit_outcome` as a `spawn` receipt's,
+§8.1).
 
 ### 3.16 `mailbox` — completion notices
 
@@ -822,10 +825,18 @@ and 1 MiB; `next_after` is its last `seq`, or `after` when empty; `more` is
 true while `head` is past `next_after`. With `wait_ms` above 0, an empty
 page is read again as notices commit, and at least every 5 s, until one has
 notices or `wait_ms` passes; then the empty page is the normal reply.
-Final shutdown ends a long-poll that found nothing `daemon_stopping`.
-`via mailbox --follow` long-polls from each `next_after` until Ctrl-C.
-Reading changes nothing; a closed root's mailbox stays readable. Errors:
-`invalid_params`, `root_not_found`, `session_not_found`.
+`wait_ms` bounds the Store reads too: a re-read still pending at the bound
+is cut and the last empty page is the reply; if the first read is still
+pending, the reply is the empty page with `more: true`, `next_after` the
+given `after` (`null` when it was omitted) and `head` and `acked_through`
+`null`, since the cursor was not read; the caller reads again. Final
+shutdown ends a long-poll that found nothing `daemon_stopping`.
+`via mailbox --follow` long-polls from each `next_after` (from the
+default when it is `null`) until Ctrl-C. Reading changes nothing; a closed
+root's mailbox stays readable. Errors: `invalid_params`,
+`root_not_found`, `session_not_found`, `admission_refused` (the Store's
+read lane is full), `store_error` (a Store read failed, or after the
+Store latch), `daemon_stopping` (final shutdown, as above).
 
 ### 3.17 `mailbox/ack` — acknowledge notices
 
@@ -838,7 +849,12 @@ acked_through, head, pending}`. Monotonic, so a lost reply is retried
 unchanged and a lower `through` returns the cursor unchanged. It works on a
 closing or closed parent and survives restarts. Errors: `invalid_params`,
 `invalid_handle`, `root_not_found`, `session_not_found`, `admission_refused`
-(WAL limit), `store_error` (after the Store latch).
+(WAL limit, or the Store's read lane is full), `store_error`: a Store read
+failed; after the Store latch, without data; or this
+ack's own write failed, with `commit_outcome` `not_committed` (scoped to
+the request: nothing changed, retry) or `unknown` (the write may have
+committed and the daemon latches, runtime §7; the ack is monotonic, so a
+retry after restart is safe).
 
 ## 4. Canonical parameters
 

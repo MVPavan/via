@@ -1760,8 +1760,9 @@ fn s1_f12_force_rider_rollback_retries() -> TestResult {
 /// The root handle of the ownership scenarios.
 const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
 
-/// Opens a root and spawns one child of it running `prompt`: `(root, child)`.
-fn tree_child(sandbox: &Sandbox, prompt: &str) -> TestResult<(String, String)> {
+/// Opens a root and spawns one child of it running `prompt`: `(root,
+/// child, the child's own handle)`.
+fn tree_child(sandbox: &Sandbox, prompt: &str) -> TestResult<(String, String, String)> {
     let opened = sandbox.ok(&["root", "open", "--handle", ROOT_HANDLE, "--json"])?;
     let root = opened["root_id"].as_str().ok_or("no root id")?.to_owned();
     let file = sandbox.root.path().join("root.handle");
@@ -1772,7 +1773,8 @@ fn tree_child(sandbox: &Sandbox, prompt: &str) -> TestResult<(String, String)> {
         &["--parent", &root, "--parent-handle-file", file],
     ))?;
     let child = receipt["session_id"].as_str().ok_or("no session")?;
-    Ok((root, child.to_owned()))
+    let handle = receipt["handle"].as_str().ok_or("no handle")?;
+    Ok((root, child.to_owned(), handle.to_owned()))
 }
 
 /// The child's notices in the Store: `(turn, state, revision)` in `seq`
@@ -1802,7 +1804,7 @@ fn o2_terminal_and_notice_commit_together() -> TestResult {
         let daemon = sandbox.start()?;
         sandbox.arm("store.commit.terminal", 1, "fail_io")?;
         sandbox.arm("core.retry.before", 1, "pause")?;
-        let (root, child) = tree_child(&sandbox, "first")?;
+        let (root, child, _) = tree_child(&sandbox, "first")?;
         sandbox.ack(&daemon, "store.commit.terminal", 1, "fail_io")?;
         sandbox.ack(&daemon, "core.retry.before", 1, "pause")?;
         let state: String = sandbox.query(&format!(
@@ -1841,7 +1843,7 @@ fn o2_submit_failed_carries_a_notice() -> TestResult {
         sandbox.no_launch();
         let daemon = sandbox.start()?;
         sandbox.arm("store.commit.submission", 1, "fail_io")?;
-        let (root, child) = tree_child(&sandbox, "first")?;
+        let (root, child, _) = tree_child(&sandbox, "first")?;
         sandbox.ack(&daemon, "store.commit.submission", 1, "fail_io")?;
         let first = sandbox.wait(&format!("{child}/1"))?;
         check(
@@ -3093,16 +3095,24 @@ fn s1_f12_latch_cancel_and_close_return_store_error() -> TestResult {
 /// one transaction: `failure_batches: {committed: 1, skipped: 0}`. With
 /// every later commit failing (`store.commit.fail_persistent`), the batch
 /// is skipped and nothing retries it: `skipped: 1`, the turns keep their
-/// states. (Characterization of the batch built in 5c4eef9.)
+/// states. (Characterization of the batch built in 5c4eef9.) Ownership O2
+/// fix round 1 #6: for a root's child, the committed batch carries one
+/// notice per terminal, the failed turn's and each cancellation's; the
+/// skipped batch leaves none.
 #[test]
 fn s1_f12_latch_batch_commits_or_is_skipped() -> TestResult {
     evidenced(|| {
-        for skipped in [false, true] {
+        for (skipped, tree) in [(false, false), (false, true), (true, true)] {
             let sandbox = Sandbox::new(&script("first", 1, row_after_accepted("first")))?;
             sandbox.count("store.commit.reply_lost")?;
             sandbox.count("store.commit.fail_persistent")?;
             let daemon = sandbox.start()?;
-            let (session, handle) = sandbox.spawn("first")?;
+            let (session, handle) = if tree {
+                let (_, child, handle) = tree_child(&sandbox, "first")?;
+                (child, handle)
+            } else {
+                sandbox.spawn("first")?
+            };
             sandbox.await_file("accepted.entered")?;
             sandbox.await_accepted(&session, 1)?;
             sandbox.resume(&session, &handle, "second")?;
@@ -3132,6 +3142,21 @@ fn s1_f12_latch_batch_commits_or_is_skipped() -> TestResult {
                 "failed,cancelled,cancelled"
             };
             check(states == want, || format!("skipped {skipped}: {states}"))?;
+            if tree {
+                let notices = stored_notices(&sandbox, &session)?;
+                let expected: Vec<(i64, String, i64)> = if skipped {
+                    Vec::new()
+                } else {
+                    vec![
+                        (1, "failed".to_owned(), 0),
+                        (2, "cancelled".to_owned(), 0),
+                        (3, "cancelled".to_owned(), 0),
+                    ]
+                };
+                check(notices == expected, || {
+                    format!("skipped {skipped}: notices {notices:?}")
+                })?;
+            }
             if !skipped {
                 let envelope: String = sandbox.query(&format!(
                     "SELECT envelope FROM turns WHERE session_id='{session}' AND number=1"

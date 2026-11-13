@@ -30,7 +30,7 @@ use crate::{ApiError, EventsParams, SessionId, TurnState, WaitParams};
 
 /// A wake well inside the old one-second check and the 5 s recheck, with
 /// room for a loaded host.
-const PROMPTLY: Duration = Duration::from_millis(250);
+pub(super) const PROMPTLY: Duration = Duration::from_millis(250);
 
 /// A token other than the controller's: a command under it is refused at
 /// every hit, which leaves `<point>.<n>.refused` and acts on nothing.
@@ -51,7 +51,7 @@ fn events_params(params: &Value) -> EventsParams {
 
 /// In a child, activates the failpoint controller before the Engine opens,
 /// with `points` counted; returns its directory.
-fn counted(root: &Path, points: &[&str]) -> PathBuf {
+pub(super) fn counted(root: &Path, points: &[&str]) -> PathBuf {
     let dir = root.join("failpoints");
     std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
     for point in points {
@@ -63,7 +63,7 @@ fn counted(root: &Path, points: &[&str]) -> PathBuf {
 }
 
 /// Waits until `point` was hit `n` times: the reader acknowledged it.
-async fn hit(dir: &Path, point: &str, n: u64) {
+pub(super) async fn hit(dir: &Path, point: &str, n: u64) {
     let marker = dir.join(format!("{point}.{n}.refused"));
     let started = Instant::now();
     while !marker.exists() {
