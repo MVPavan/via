@@ -1,7 +1,7 @@
 # Ownership layer: roots, children, mailbox and tree operations
 
-Status: proposed design, round 4, 2026-11-13 (bead via-dz3, phase 1). Rounds
-1–3 were reviewed; this revision applies the third review. Boundary decision and the
+Status: accepted design, 2026-11-13 (bead via-dz3, phase 1), approved after
+four review rounds, with owner decisions D1–D3 taken as recommended. Boundary decision and the
 owner decisions it needs: `docs/brainstorms/ownership-decision.md`. Build
 plan: `docs/workstreams/ownership/roadmap.md`. Once a slice lands, its part
 of this design moves into C1 (`docs/specs/via-api-v1.md`) and the runtime
@@ -833,9 +833,10 @@ re-reads and re-checks once; a second conflict is `admission_refused`
      it, §8.6, or its close committed before the crash and before the
      operation's completion), N keeps its closed state and is not closed
      again, since the Store refuses closing a closed session and the helper
-     turns that refusal into a startup failure. If all targets and N are
-     closed, a root's `closed` state and `close_result`, the result and
-     `done` commit together; otherwise the
+     turns that refusal into a startup failure. Once all target sessions are
+     closed and, for a session node, N is closed, the operation is
+     finalized; for a root, its `closed` state and `close_result`, the
+     result and `done` commit together in one transaction. Otherwise the
      row stays open and its owner task resumes once admission opens, the
      `closing` marks still in place.
 3. **Aggregate deadlines:** for every tree whose `deadline_at` has passed,

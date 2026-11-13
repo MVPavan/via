@@ -91,7 +91,7 @@ Bearer authority for every mutation of its session: resume, queue, steer, cancel
 _Avoid_: public session id as authority
 
 **Role**:
-Caller policy for choosing explicit VIA parameters, not a VIA entity. VIA accepts harness/model, effort, instructions, permission bound, cwd, output schema and namespaced vendor options; a model catalog maps model to harness. Who delegates what to whom is caller policy too; which session owns which child is an ownership fact (proposed, `docs/brainstorms/ownership-decision.md`).
+Caller policy for choosing explicit VIA parameters, not a VIA entity. VIA accepts harness/model, effort, instructions, permission bound, cwd, output schema and namespaced vendor options; a model catalog maps model to harness. Who delegates what to whom is caller policy too; which session owns which child is an ownership fact (`docs/brainstorms/ownership-decision.md`).
 
 **Envelope**:
 The structured result for a turn: session id and turn number, adapter and version, route, vendor session id, model/effort, terminal state, exit code, stop reason, final text, usage, cost with provenance, timestamps, evidence locations, tree pins, denied actions and auto-declined requests.
@@ -169,7 +169,7 @@ Each adapter's per-verb mark: `native`, `partial` (with stated semantics), or `u
 The error VIA returns, naming the verb and adapter, when a verb is unsupported or a requested bound cannot be expressed.
 _Avoid_: fallback, emulation
 
-## Ownership (proposed)
+## Ownership
 
 **Root**:
 The caller-held top of an ownership tree. It has a caller handle, the tree's limits, an optional permission ceiling and a mailbox, but no agent and no turns.

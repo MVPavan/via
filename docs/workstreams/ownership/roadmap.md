@@ -2,8 +2,8 @@
 
 Bead via-dz3. Design: `docs/specs/ownership.md` (section numbers below refer
 to it). Decision and owner decisions D1–D3:
-`docs/brainstorms/ownership-decision.md`. No slice starts before the owner
-has answered D1–D3; D1 changes O1's scope.
+`docs/brainstorms/ownership-decision.md`. The owner decided D1–D3 on
+2026-11-13 as recommended; D1 (a), the one-way migration, is in O1's scope.
 
 Each slice is one implementer's work on its own branch, reviewed, then
 merged. Each merged slice is complete on its own: everything it exposes in
@@ -39,9 +39,8 @@ O1 Store v11 ──▶ O2 roots, children, notices, mailbox ──┬─▶ O3 s
 
 Scope (§7): the v11 tables, columns and indexes; Store batches and reads for
 roots, root keys, child edges, notices (owner derived from the child),
-the ack cursor and tree operations; the cross-row rules of §7.1. With D1
-accepted, the v10 → v11 migration (§7.2); declined, the version bump with
-today's refusal. No C1 surface.
+the ack cursor and tree operations; the cross-row rules of §7.1. The
+v10 → v11 migration (§7.2, D1). No C1 surface.
 
 Tests:
 - frozen-schema test at v11; a migrated Store's schema equals a fresh v11

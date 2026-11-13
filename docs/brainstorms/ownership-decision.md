@@ -1,7 +1,7 @@
 # Ownership in Core, policy with the caller
 
-Status: proposed 2026-11-13 (bead via-dz3, phase 1), round 2 after review;
-awaiting the owner decisions in §7. The owner approved the next-phase plan
+Status: accepted 2026-11-13 (bead via-dz3, phase 1). The design passed four
+review rounds; the owner decided D1–D3 in §7 as recommended. The owner approved the next-phase plan
 that asked for this record (plan §7.2 item 5, §7.3 decision 1). Design:
 `docs/specs/ownership.md`; build plan: `docs/workstreams/ownership/roadmap.md`.
 
@@ -146,7 +146,11 @@ MCP server exists. Rejected in favour of the root.
   per-tree concurrency or per-node limits.
 - **Trees grow past the fixed bound** of 256 open sessions per tree.
 
-## 7. Owner decisions needed
+## 7. Owner decisions
+
+Decided by the owner on 2026-11-13, all as recommended: D1 (a), the one-way
+migration; D2, accept the departure; D3, apply the wording, which is now in
+`AGENTS.md` and `.repo-context/invariants.md` invariant 14.
 
 **D1. One-way Store migration (v10 → v11).** Today a Store older than the
 build is refused and must be recreated, because no schema has been released
@@ -196,5 +200,4 @@ when the design is accepted.**
 >     parameters for a caller. Source:
 >     `docs/brainstorms/ownership-decision.md`.
 
-`.repo-context/CONTEXT.md` already carries the ownership terms, marked
-proposed, so the glossary can name the design under review.
+`.repo-context/CONTEXT.md` carries the ownership terms.
