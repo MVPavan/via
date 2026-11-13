@@ -11,11 +11,11 @@ use super::{
     TransactionBehavior, TurnNumber, Value, params,
     sql::{at_ms, before_commit, commit, identity_len, json, sql_error, stored_identity},
     tree::{
-        ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope,
-        MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey, RootRecord,
-        RootRow, RootState, RootStatus, SessionEdge, SessionTree, SessionTreeStatus, StoredRootKey,
-        TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind,
-        TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
+        Bounds, ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
+        EvidenceScope, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure,
+        RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
+        SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId,
+        TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
     },
 };
 use crate::{Node, RootId};
@@ -178,8 +178,9 @@ pub(super) const TREE_HAS_OPEN: &str = "SELECT EXISTS(SELECT 1 FROM sessions
      WHERE tree_root=?1 AND state IN ('active','idle'))";
 
 /// The tree checks of a child's spawn receipt, inside its transaction, in
-/// §3.3's order, then §8.1's ancestor versions: the edge to insert, or the
-/// refusal. `at` is the receipt's time, Unix ms.
+/// §3.3's order, then §8.1's ancestor versions, then Core's bound verdict
+/// (§3.3 check 5, applied only to a current read): the edge to insert, or
+/// the refusal. `at` is the receipt's time, Unix ms.
 pub(super) fn check_child_spawn(
     tx: &rusqlite::Transaction<'_>,
     child: &super::tree::ChildSpawn,
@@ -260,6 +261,9 @@ pub(super) fn check_child_spawn(
     if let Some(refusal) = check_ancestors(tx, &ancestors, &child.ancestors)? {
         return Ok(Err(refusal));
     }
+    if child.bounds == Bounds::Exceeded {
+        return Ok(Err(TreeRefusal::BoundExceeded));
+    }
     Ok(Ok(Edge {
         root,
         parent_session,
@@ -271,7 +275,8 @@ pub(super) fn check_child_spawn(
 /// a tree session's batch carries its guard and one outside a tree none;
 /// with it, a receipt covered by an open tree operation (§3.4, §3.8), at
 /// or after the tree's deadline, or after an ancestor accepted a newer
-/// turn, is refused. `at` is the receipt's time, Unix ms.
+/// turn, is refused, and then one whose bound Core found exceeded (§4).
+/// `at` is the receipt's time, Unix ms.
 pub(super) fn check_tree_resume(
     tx: &rusqlite::Transaction<'_>,
     session: &SessionId,
@@ -313,7 +318,10 @@ pub(super) fn check_tree_resume(
     if deadline.is_some_and(|deadline| at >= deadline) {
         return Ok(Some(TreeRefusal::DeadlinePassed));
     }
-    check_ancestors(tx, &ancestors, &guard.ancestors)
+    if let Some(refusal) = check_ancestors(tx, &ancestors, &guard.ancestors)? {
+        return Ok(Some(refusal));
+    }
+    Ok((guard.bounds == Bounds::Exceeded).then_some(TreeRefusal::BoundExceeded))
 }
 
 /// Appends a turn's notice with its terminal or revision (§5.1, §7.1),
@@ -680,6 +688,32 @@ fn child_counts(
             })
         })
         .map_err(sql_error)
+}
+
+/// A session's open direct children (§3.4, §3.11); none outside a tree.
+pub(super) fn open_children(conn: &Connection, session: &SessionId) -> Result<u32, StoreError> {
+    let root: Option<String> = conn
+        .query_row(
+            "SELECT tree_root FROM sessions WHERE id=?1",
+            [session.as_str()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or(StoreError::Constraint("session does not exist"))?;
+    match root {
+        None => Ok(0),
+        Some(root) => Ok(child_counts(conn, &root, Some(session.as_str()))?.open),
+    }
+}
+
+/// A session's mailbox cursor (§3.4 close result); the session exists.
+pub(super) fn session_mail(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<MailCursor, StoreError> {
+    read_cursor(conn, &Node::Session(session.clone()))?
+        .ok_or(StoreError::Constraint("session does not exist"))
 }
 
 /// A session's ownership facts for `status` (§3.11); the session exists.

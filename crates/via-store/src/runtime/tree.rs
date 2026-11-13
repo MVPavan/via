@@ -191,6 +191,9 @@ pub struct ChildSpawn {
     /// bound it checked (the parent, if a session, and every session above
     /// it): exactly those sessions, else a constraint failure.
     pub ancestors: Vec<(SessionId, TurnNumber)>,
+    /// Core's §4 verdict on the child's bound, against those turns and the
+    /// root's ceiling.
+    pub bounds: Bounds,
 }
 
 /// The tree part of a resume receipt batch for a tree session (ownership
@@ -199,6 +202,21 @@ pub struct TreeGuard {
     /// The latest turn number Core read for each ancestor session of the
     /// resumed session: exactly those sessions, else a constraint failure.
     pub ancestors: Vec<(SessionId, TurnNumber)>,
+    /// Core's §4 verdict on the turn's bound, against those turns and the
+    /// root's ceiling.
+    pub bounds: Bounds,
+}
+
+/// Core's verdict on a tree receipt's bound (ownership §4), computed from
+/// the ancestor turns the batch names. The Store applies it after its own
+/// checks and the version check (§3.3 order: bounds come last, and a
+/// verdict from a stale read is never applied).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bounds {
+    /// Within every governing bound.
+    Within,
+    /// A governing bound refuses it: [`TreeRefusal::BoundExceeded`].
+    Exceeded,
 }
 
 /// Why a tree receipt batch committed nothing (ownership §3.3, §3.12,
@@ -223,6 +241,9 @@ pub enum TreeRefusal {
     /// An ancestor session accepted a newer turn than the batch expected
     /// (§8.1: Core re-checks once, then `parent_changed`).
     AncestorChanged,
+    /// Every other check passed and Core's verdict is [`Bounds::Exceeded`]
+    /// (`bound_exceeds_parent`).
+    BoundExceeded,
 }
 
 /// A tree receipt batch's outcome.

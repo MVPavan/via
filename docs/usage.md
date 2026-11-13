@@ -150,8 +150,11 @@ switch them off. When they exist, the result of each turn served by OpenCode
   the others). `via spawn` also accepts one of these to use your own handle.
 - **Root**: an owner for sessions you spawn as its children, ID `r_` + 12
   characters. It has its own handle, which also authorizes `resume`,
-  `steer`, `cancel` and `close` on every child, and a **mailbox** that
-  receives one notice each time a child's turn ends. A root runs no agent.
+  `steer`, `cancel` and `close` on every session of its tree, and a
+  **mailbox** that receives one notice each time a child's turn ends. A
+  root runs no agent. A session of the tree can be a parent too (up to the
+  root's `--max-depth`): its handle covers its own subtree, never its
+  parent or siblings, and it has a mailbox for its own children.
   See [`root open`](#root-open-a-root-that-owns-children) and
   [`mailbox`](#mailbox-completion-notices).
 
@@ -298,6 +301,17 @@ automatically and reported in the envelope.
 bounds when you need containment. A bound set on `resume` applies to that
 turn and later ones; an omitted bound is inherited.
 
+In a tree (a session spawned with `--parent`), every new turn's bound must
+stay within each ancestor session's current bound and the root's ceiling
+(`via root open --ceiling-bound`). A wider one is refused
+`bound_exceeds_parent`; `data.dimension` says how it is wider (`mode`,
+`network`, `write_roots`, `unstated` for a turn with no bound, or
+`passthrough` for a session with `-- ARGS`) and `data.ancestor` which
+session or root refused. Nothing is narrowed for you: pass a narrower
+`--bound`. Under a restrictive ancestor, only Codex's limited bounds can
+run, since the other routes take `full --network` only. Turns accepted
+before an ancestor narrowed keep running.
+
 ## Background and foreground turns
 
 - **Background** (`via spawn --background`): prints the spawn receipt and
@@ -361,12 +375,15 @@ Main flags:
 - `-- ARGS…`: raw arguments appended to the vendor's command line for every
   launch of the session. Unverified by VIA; adds the `vendor_passthrough`
   warning. Refused on OpenCode.
-- `--parent r_… --parent-handle-file F`: spawn the session as a child of a
-  root. The root's handle is read from the file, or from `VIA_PARENT_HANDLE`
-  when the flag is absent, never from the command line. The child still
-  gets its own handle. The receipt adds `parent`, `root` and `depth`. A
-  root holds at most its `max_children` open children; a spawn past that is
-  refused `tree_limit` (close finished children to free their places).
+- `--parent r_…|s_… --parent-handle-file F`: spawn the session as a child
+  of a root, or of a session in a tree. The parent's handle (or an
+  ancestor's) is read from the file, or from `VIA_PARENT_HANDLE` when the
+  flag is absent, never from the command line. The child still gets its own
+  handle. The receipt adds `parent`, `root` and `depth`. A parent holds at
+  most the root's `max_children` open children, and a child deeper than the
+  root's `max_depth` is refused; both are `tree_limit` (close finished
+  children to free their places). Its bound must stay within its ancestors'
+  ([Bounds](#bounds)).
 
 ### `resume`: add a turn
 
@@ -495,11 +512,16 @@ via close s_7f3k9q2mzr4c --handle-file handle --mode graceful --deadline-ms 1000
 ```
 
 ```json
-{"session_id":"s_7f3k9q2mzr4c","state":"closed","cancelled_turns":["s_7f3k9q2mzr4c/3"],"cleanup":"quiescent","leftovers":null}
+{"session_id":"s_7f3k9q2mzr4c","state":"closed","cancelled_turns":["s_7f3k9q2mzr4c/3"],"cleanup":"quiescent","leftovers":null,
+ "mailbox":{"head":0,"acked_through":0,"pending":0},"open_children":0}
 ```
 
 Cancels the running turn, drops queued turns and closes the vendor session.
-`--mode force` stops running work at once. Repeating a close is safe.
+`--mode force` stops running work at once. Repeating a close is safe. A
+session with open children is not closed (`children_open`, with
+`data.open_children`): close its children first. `mailbox` is the
+session's own mailbox cursor; `open_children` is non-zero only for a
+parent that `via daemon stop --force` closed while its children were open.
 
 ### `status`: a session and one turn's progress
 
@@ -522,7 +544,8 @@ Abbreviated:
 
 Poll `status` to watch a running turn. `--after-step N` and `--limit N`
 (default 100, max 1000) page the step history. A child's status adds
-`parent`, `root`, `depth`, `children` and `mailbox`.
+`parent` (its immediate parent, the root or a session), `root`, `depth`,
+`children` (its own) and `mailbox` (its own, for its children's notices).
 
 `via status r_…` shows a root instead: its `limits`, open `children`, the
 tree's open sessions and live turns, and its mailbox cursor:
@@ -570,9 +593,10 @@ Pass `next_cursor` back as `--cursor` for the next page. `--since` matches
 `last_active_at` and takes any RFC 3339 timestamp: `2026-10-01T00:00:00Z`,
 with fractional seconds (`2026-10-01T00:00:00.000Z`, as VIA prints them) or
 with an offset (`2026-10-01T02:00:00+02:00`). Session states are `idle`,
-`active` and `closed`. `--root r_…` lists every child of a root, closed ones
-included; `--parent ID` lists the direct children of a root or session.
-Each summary also has `parent` and `depth`.
+`active` and `closed`. `--root r_…` lists every session of a root's tree, at every
+depth, closed ones included; `--parent ID` lists the direct children of a
+root or session. Each summary also has `parent` (the immediate parent) and
+`depth`.
 
 ### `events`: durable lifecycle events
 
@@ -651,9 +675,12 @@ via root open --label auth-fixes --max-children 8 --handle-file root.handle
  "created_at":"…","handle":"h_…"}
 ```
 
-`--max-children N` (1 to 32, default 32) caps the root's open children.
-Children are direct children of the root (`--max-depth 1`, the default and,
-in this release, the only value). Like `spawn`, it generates a handle when
+`--max-children N` (1 to 32, default 32) caps each parent's open children.
+`--max-depth N` (1 to 4, default 1) is how deep the tree may grow: 1 allows
+only direct children of the root. `--ceiling-bound B` (with
+`--ceiling-allow-dir D`, absolute and repeatable, and `--ceiling-network`)
+caps the bound of every session in the tree ([Bounds](#bounds)); without
+it the root sets no limit. Like `spawn`, it generates a handle when
 none is given and prints it once; `--idempotency-key K` makes a retry
 return the original receipt. Keep the root's handle: it is what lets you
 manage the children and acknowledge the mailbox.
@@ -673,7 +700,8 @@ via mailbox r_9c2kq7m1zt4a --wait-ms 30000
 ```
 
 Each time a child's turn ends, however it ends (completed, failed,
-cancelled, including by `close`, or `unknown` after a daemon restart), the root's mailbox
+cancelled, including by `close`, or `unknown` after a daemon restart), its
+parent's mailbox (the root's, or the parent session's: `via mailbox s_…`)
 gets one notice. A notice says only that the turn ended and how; read the
 result with `via result <turn>`. If an `unknown` turn is later revised, a
 second notice with `revision: 1` follows. Without `--after`, `mailbox`
@@ -777,15 +805,17 @@ Common errors (`data.kind`) and what to do:
 | `bound_unsupported` | choose a bound the route accepts ([Bounds](#bounds)) |
 | `missing_capability` | a `--require` verb is not supported on that route |
 | `unsupported_verb` | the route does not support the verb (`steer` where [Capabilities per route](#capabilities-per-route) says unsupported) |
-| `invalid_handle` | pass the handle printed in the spawn receipt for this session, or its root's handle; for `--parent`, the root's handle (`data.field: parent_handle`) |
+| `invalid_handle` | pass the handle printed in the spawn receipt for this session, or an ancestor's (its parent session's or its root's); for `--parent`, the parent's or an ancestor's handle (`data.field: parent_handle`) |
 | `session_not_found`, `turn_not_found` | check the ID; `via list` |
 | `root_not_found` | check the `r_` ID from `via root open` |
-| `tree_limit` | the root already has `max_children` open children (`data.limit`, `data.max`); close finished children, then spawn again |
+| `tree_limit` | the parent already has `max_children` open children, or the child would be deeper than `max_depth` (`data.limit`, `data.max`); close finished children, then spawn again |
+| `bound_exceeds_parent` | the turn's bound is wider than an ancestor's or the root's ceiling (`data.dimension`, `data.ancestor`); pass a narrower `--bound` ([Bounds](#bounds)) |
+| `children_open` | `close` of a session with open children (`data.open_children`); close the children first |
 | `session_closed` | the session is closed or closing; spawn a new one |
 | `queue_full` | 8 turns already queued in the session; wait or cancel some |
 | `wait_timeout` | the turn is still running; call `wait` again or raise `--timeout-ms` |
 | `turn_not_finished` | `result` on a running turn; use `wait` |
-| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help) |
+| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help). `data.reason: parent_changed`: an ancestor took new turns while this request was checked; retry |
 | `no_active_turn` | `steer` found no running turn; nothing was applied. Use `resume` to start a turn |
 | `turn_mismatch` | `steer --expect-turn N` named another turn than the running one; nothing was applied |
 | `steer_failed` | `data.reason: not_steerable`: the turn cannot take a steer now (nothing applied; retry later or `resume`). `not_delivered`: delivery uncertain, the agent may still act on it. `not_recorded`: delivered, but VIA could not record it. See [`steer`](#steer-input-into-the-running-turn) |

@@ -129,8 +129,10 @@ fn a_late_revision_appends_its_notice_after_the_unknown_one_was_acked() {
 }
 
 /// Roadmap O2: an ack racing a revision never skips the revision's notice.
-/// The ack names the head its caller read; the revision's notice commits
-/// after it in either order, so it stays pending.
+/// The ack names the head its caller read before the revision; the Store
+/// serializes the two commits, so each order is forced in turn: the ack
+/// first, then the revision first. Either way the revision's notice lands
+/// after the acknowledged head and stays pending.
 #[test]
 fn an_ack_racing_a_revision_never_skips_its_notice() {
     let Some(root_dir) = child("ownership::an_ack_racing_a_revision_never_skips_its_notice") else {
@@ -139,28 +141,29 @@ fn an_ack_racing_a_revision_never_skips_its_notice() {
     run(async {
         let engine = open(&root_dir);
         let root = open_root(&engine, 8).await;
-        for round in 0..4_u64 {
+        for ack_first in [true, false] {
             let session = unknown_child(&engine, &root).await;
             let read = mailbox(&engine, &root, None).await;
             let head = read["head"].as_u64().unwrap();
             let late = late_terminal(Completed, "late");
-            let (acked, ()) = if round % 2 == 0 {
-                tokio::join!(
-                    ack(&engine, &root, head),
-                    engine.revise(&session, turn(1), &late)
-                )
+            let acked = if ack_first {
+                let acked = ack(&engine, &root, head).await;
+                engine.revise(&session, turn(1), &late).await;
+                acked
             } else {
-                let revised = engine.revise(&session, turn(1), &late);
-                let (revised, acked) = tokio::join!(revised, ack(&engine, &root, head));
-                (acked, revised)
+                engine.revise(&session, turn(1), &late).await;
+                ack(&engine, &root, head).await
             };
-            assert_eq!(acked.unwrap()["acked_through"], head);
+            let acked = acked.unwrap();
+            assert_eq!(acked["acked_through"], head);
+            let pending = u64::from(!ack_first);
+            assert_eq!(acked["pending"], pending, "ack first: {ack_first}: {acked}");
             let pending = mailbox(&engine, &root, None).await;
             let address = format!("{session}/1");
             assert_eq!(
                 notices(&pending),
                 [(head + 1, address, "completed".to_owned(), 1)],
-                "round {round}: {pending}"
+                "ack first: {ack_first}: {pending}"
             );
             ack(&engine, &root, head + 1).await.unwrap();
         }

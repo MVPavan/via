@@ -23,6 +23,8 @@ mod ownership;
 #[cfg(test)]
 #[cfg(feature = "test-failpoints")]
 mod stop_ack;
+#[cfg(test)]
+mod tree_bounds;
 #[cfg(feature = "test-failpoints")]
 mod wake;
 use crate::{

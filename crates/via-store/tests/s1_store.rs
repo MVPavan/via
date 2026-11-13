@@ -275,6 +275,8 @@ async fn assert_closed_result(client: &StoreClient, result: &Value) {
         "cancelled_turns": [format!("{SESSION}/1"), format!("{SESSION}/2")],
         "cleanup": "quiescent",
         "leftovers": null,
+        "mailbox": {"head": 0, "acked_through": 0, "pending": 0},
+        "open_children": 0,
     });
     assert_eq!(*result, expected);
     assert_eq!(
@@ -367,6 +369,8 @@ fn close_cleanup_is_uncertain_with_an_unproven_group() {
                 "cancelled_turns": [],
                 "cleanup": "quiescent",
                 "leftovers": null,
+                "mailbox": {"head": 0, "acked_through": 0, "pending": 0},
+                "open_children": 0,
             }))
         );
     });
