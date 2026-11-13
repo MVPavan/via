@@ -779,8 +779,8 @@ expressible as `ALTER TABLE` column constraints):
 
 Current policy refuses an older Store and asks the user to recreate it
 (runtime §6), because no schema has been released. v11 is purely additive
-(four tables, five defaulted or nullable columns, four indexes). If the
-owner accepts decision D1, v10 → v11 is the first real migration: one
+(four tables, five defaulted or nullable columns, five indexes). The
+owner accepted decision D1, so v10 → v11 is the first real migration, one
 transaction with the `user_version` bump, run only after the read-only
 version inspection; existing rows are untouched and every session starts
 outside any tree. It is **one-way**: once committed, a v10 binary refuses
