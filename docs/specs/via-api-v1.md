@@ -12,10 +12,12 @@ callers and VIA; implemented by L1 (`via-cli`, server half) over L2
 probes P1–P5 (summaries in `docs/workstreams/rust-foundation/session-handoff.md` §6; single runs on cheap models: evidence,
 not guarantees), `.repo-context/coding-style.md` §3, §5–§7. Companion:
 `docs/specs/adapter-contract.md` (C2). Labels: **decided** = owner
-decision; **Proposed** = drafted here, listed in §10. Ownership slice O2
-(bead via-dz3.2, 2026-11-13; design `docs/specs/ownership.md`) adds roots,
-their direct children, completion notices and the mailbox: §2, §3.2, §3.7,
-§3.10, §3.15–§3.17 and §8.1.
+decision; **Proposed** = drafted here, listed in §10. Ownership slices
+O2–O5 (beads via-dz3.2–via-dz3.5, 2026-11-13; design
+`docs/specs/ownership.md`) add roots, their children, completion notices
+and the mailbox, session parents and bounds in a tree, tree `wait`,
+`cancel` and `close`, and the aggregate tree deadline: §2, §3.2–§3.8,
+§3.10, §3.15–§3.18, §4.3, §7 and §8.
 
 ## Summary for review
 
@@ -671,7 +673,8 @@ its subtree, so they never block its settled state.
 turn; closed sessions are history, read through `list --root` and the
 mailbox. It returns as soon as the commit that settles the subtree lands,
 otherwise re-reads every 5 s until `timeout_ms`, then `wait_timeout` with
-`data: {queued, running}` (the last read's counts). Exit 0 when settled,
+`data: {queued, running}` (the last read's counts, `null` when no read
+completed within the bound). Exit 0 when settled,
 whatever the outcomes. Settled is a snapshot: a later spawn unsettles it.
 Recovered `unknown` turns are settled. Waiting **from inside the parent's
 own turn** has no liveness guarantee: that turn holds a harness-process
@@ -891,8 +894,9 @@ extended. At or after it:
   (§7.6), class `deadline_tree`, `cancel` filled.
 
 A durable stop wins over expiry: a queued turn whose session is `closing`
-(a plain `close` committed first) is left to that close, which ends it
-`cancelled`. A deadline that passes while the daemon is down is applied at
+(a plain `close` committed first), or that an open tree cancel or close
+covers (§3.18), is left to that close or cancel, which ends it
+`cancelled`; at restart, open tree operations are replayed before expiry. A deadline that passes while the daemon is down is applied at
 the next start, before admission opens. `deadline_tree` tells the caller
 that more time on a resume will not help: a caller that needs more time
 opens a new root and spawns replacement sessions there.
@@ -1090,7 +1094,7 @@ own after acceptance counts under its own state. `turns` lists at most 64
 running targets; `total` counts them all. `cleanup` covers **this
 operation's running targets**: `pending` until each settled, then
 `quiescent` only if each settled `quiescent`; `quiescent` when there were
-none. A target's settlement is read from its durable evidence: its
+none; `uncertain` otherwise. A target's settlement is read from its durable evidence: its
 `cancel`'s `cleanup`, and the outstanding-cleanup-evidence predicate
 (below) for its own turn; a target with no `cancel` is never `quiescent` by
 that absence alone. `prior_uncertain` is the outstanding cleanup evidence (below) of N's

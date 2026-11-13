@@ -1,13 +1,22 @@
 ---
 name: via-coordinator
-description: Use when you coordinate other coding agents through the `via` CLI — delegating bounded tasks to workers or reviewers on Claude Code, Codex, OpenCode or Pi, running them in parallel, and verifying their results. Skip it for work small enough to do yourself, and when the user wants a different delegation tool.
+description: Use when you coordinate other coding agents through the `via` CLI — delegating bounded tasks to workers or reviewers on Claude Code, Codex, OpenCode or Pi, running them in parallel under one root, collecting their completions from its mailbox, and verifying their results. Skip it for work small enough to do yourself, and when the user wants a different delegation tool.
 ---
 
 # Coordinating agents with VIA
 
-You are the coordinator. Workers run as VIA sessions; you own the plan, the
-task table, integration and final verification. A worker's report is a claim
-until you check it.
+You are the coordinator. Workers run as VIA sessions, spawned as children of
+one **root** that you open per run. The split of duties is fixed:
+
+- **You own policy:** what to delegate, to which harness and model, the
+  briefs, bounds, deadlines per turn, review rounds, merging and final
+  verification. VIA never writes a prompt or picks a parameter for you.
+- **VIA owns the ownership facts:** which root owns each child, one
+  completion notice per ended turn in the root's mailbox, your
+  acknowledgement cursor, the tree's limits and deadline, and stopping or
+  closing the whole tree.
+
+A worker's report is a claim until you check it.
 
 ## 1. Decide what to delegate
 
@@ -35,36 +44,69 @@ the verbs you need. Bounds per route:
 `--effort` is optional. On OpenCode it must be a variant the chosen model
 offers, or the turn fails `submit_failed`; leave it out when unsure.
 
-## 3. Private run directory and task table
+## 3. Run directory, root and task table
 
-Receipts and handles are secrets. Keep them in a private directory outside
+Receipts and handles are secrets: every spawn and root receipt that the
+CLI prints contains its handle. Keep them in a private directory outside
 any checkout, never in a path Git can commit:
 
 ```bash
 BASE="${XDG_STATE_HOME:-$HOME/.local/state}/via-runs"
 mkdir -p "$BASE"
 RUN=$(mktemp -d "$BASE/run-XXXXXXXX")   # created new and private (0700)
-RUN_ID=$(basename "$RUN")               # unique; part of every spawn key
+RUN_ID=$(basename "$RUN")               # unique; part of every key
+umask 077
+new_handle() { printf 'h_%s\n' "$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')"; }
 ```
 
-After a restart, set `RUN` and `RUN_ID` back to the existing directory
-instead of creating a new one.
+Open **one root per run**. Create its handle file once and never overwrite
+it; a retried open with the same key and handle returns the same root:
+
+```bash
+[ -e "$RUN/root.handle" ] || new_handle > "$RUN/root.handle"
+via root open --label "$RUN_ID" --deadline-ms 14400000 \
+  --handle-file "$RUN/root.handle" --idempotency-key "$RUN_ID-root" \
+  --json > "$RUN/root.tmp" && mv "$RUN/root.tmp" "$RUN/root.json"
+ROOT=$(jq -r .root_id "$RUN/root.json")          # r_…
+```
+
+- `--deadline-ms` is the whole tree's deadline, fixed at open
+  (`deadline_at` in the receipt). It cannot be extended: size it to the
+  run. Leave it out for no tree deadline.
+- `--max-children N` (1–32, default 32) caps the root's open children at
+  once. Keep the default `--max-depth` (1): your workers do not spawn
+  children of their own.
+- `--ceiling-bound B` caps every worker's bound. Set it only if every
+  planned worker fits: Claude Code, OpenCode and Pi run only
+  `full --network`, so a narrower ceiling refuses them
+  (`bound_exceeds_parent`).
+
+The **root's handle** authorizes `resume`, `steer`, `cancel` and `close`
+of every child, the mailbox `ack`, and the tree `cancel` and `close`. Pass
+it only by file (`--handle-file`, `--parent-handle-file`), never on a
+command line.
 
 Keep a task table in `$RUN` with **one row per session**: task, harness,
 model, effort, cwd, session, current turn address, spawn key, last resume op
 key and round, state, outcome. A task that gets a replacement session gets a
 new row; mark the old row superseded and close that session (section 9).
 **Write the row as soon as a spawn or resume is accepted**, and again when
-the turn ends. After a restart or context loss you can then recover every
-running turn and retry any call with its original key.
+its notice is recorded. VIA keeps the facts (children, notices, cursor);
+the table keeps your policy (task, brief, round, review state).
+
+After a restart or context loss, set `RUN`, `RUN_ID` and `ROOT` back from
+the existing directory and rebuild from VIA: `via list --root "$ROOT"`
+(every child, closed ones included, paged by `--cursor`), a mailbox pass
+(section 6; unacknowledged notices come back) and `via status "$ROOT"`
+(open children, live turns, any open tree operation).
 
 ## 4. The worker brief
 
 A worker does not get your conversation, only its brief and its working
-directory. Its harness may still load its own configuration (instruction
-files, hooks, skills, MCP servers). If a receipt or envelope warns
-`config_switch_unverified`, that configuration may apply and may conflict
-with your brief.
+directory. Nothing is inherited from the root or from you. Its harness may
+still load its own configuration (instruction files, hooks, skills, MCP
+servers). If a receipt or envelope warns `config_switch_unverified`, that
+configuration may apply and may conflict with your brief.
 
 Write each brief as a file with:
 - **Outcome:** what done means, and the acceptance checks to run.
@@ -81,25 +123,22 @@ Write each brief as a file with:
     as their final answer, and you save it.
 - **Claude Code workers:** "Run long commands in the foreground." A Claude
   turn ends at its final message. VIA then stops Claude Code, and any
-  follow-up Claude would run for a background command never happens. Processes
-  that command started may survive as leftovers.
+  follow-up Claude would run for a background command never happens.
+  Processes that command started may survive as leftovers.
 
-## 5. Launch
+## 5. Spawn children under the root
 
-Inputs: `TASK` (a short name), `MODEL` (from `via models`), `WORKTREE` (the
-worker's checkout) and `BRIEF` (the brief file). Create the handle once, and
-never overwrite it, so a retried spawn can reuse it:
+Inputs: `TASK` (a short name), `MODEL`, `WORKTREE` and `BRIEF`. Each child
+has its own handle file, created once:
 
 ```bash
 TASK=fix-login WORKTREE=/path/to/worktree BRIEF=/path/to/brief.md
 KEY="$RUN_ID-$TASK"            # spawn key: at most 64 characters, so TASK at most 50
-umask 077
-[ -e "$RUN/$TASK.handle" ] || \
-  printf 'h_%s\n' "$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')" \
-  > "$RUN/$TASK.handle"
+[ -e "$RUN/$TASK.handle" ] || new_handle > "$RUN/$TASK.handle"
 
 via spawn --harness codex --model "$MODEL" --bound workspace_write \
   --cwd "$WORKTREE" --label "$TASK" --prompt-file "$BRIEF" \
+  --parent "$ROOT" --parent-handle-file "$RUN/root.handle" \
   --handle-file "$RUN/$TASK.handle" --idempotency-key "$KEY" \
   --wall-ms 7200000 --idle-ms 1200000 --background --json > "$RUN/$TASK.spawn.tmp" \
   && mv "$RUN/$TASK.spawn.tmp" "$RUN/$TASK.spawn.json"
@@ -113,37 +152,84 @@ instead. For a reviewer, use Codex with `--bound read_only` and no
 `--network`.
 
 - Record `SESSION`, `TURN` and `KEY` in the task table at once.
-- **Retry a spawn only with the same key, the same handle file and identical
-  parameters.** It then returns the original receipt instead of starting a
-  second agent. Any change is refused as `idempotency_conflict`. A new
-  logical spawn, such as a replacement session, needs a new task name and so
-  a new key and handle.
-- `resume`, `cancel` and `close` need the handle: pass
-  `--handle-file "$RUN/$TASK.handle"`. Never put a handle on a command line.
+- **Keep the child's handle file until its receipt is stored**
+  (`$TASK.spawn.json` exists). Until then a retry must send the same child
+  handle. After that the root's handle authorizes everything for the child.
+- **Retry a spawn only with the same key, the same two handle files and
+  identical parameters.** It then returns the original receipt instead of
+  starting a second agent, even after the tree filled or its deadline
+  passed. Any change, including another valid handle, is refused as
+  `idempotency_conflict`. A replacement session needs a new task name and
+  so a new key and handle.
 - Size `--wall-ms` and `--idle-ms` to the task. The defaults are 1 h wall
-  and 10 min idle; implementation tasks often need more.
+  and 10 min idle; implementation tasks often need more. A turn also stops
+  at the tree's deadline, whichever comes first.
 - By default the daemon runs at most 8 vendor processes at once. A Codex or
   OpenCode server counts once, however many sessions it serves; each Claude or
   Pi turn counts once. Spawns past the limit wait for a slot.
 
-## 6. Wait without polling
+Spawn refusals specific to the tree:
+
+| Error | Action |
+|---|---|
+| `tree_limit` (`data.limit: max_children`) | Close finished children (section 9), then spawn again. |
+| `tree_deadline_passed` | The run's deadline passed. Open a new root and spawn replacement sessions there. |
+| `bound_exceeds_parent` | The bound is wider than the root's ceiling; pass a narrower `--bound`. |
+| `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running (`data.operation`). `via wait "$ROOT" --tree`, then retry. |
+| `session_closed`, `data.field: parent` | The root is closing or closed; open a new root. |
+
+## 6. Collect completions: the mailbox
+
+Every turn of a child that ends, however it ends (completed, failed,
+cancelled, a deadline, `unknown` after a restart), puts exactly one notice
+in the root's mailbox. A later revision of an `unknown` turn adds one more
+notice with a higher `revision`. Notices come back on every read until you
+acknowledge them, so delivery is **at least once**: dedupe by
+**(turn address, revision)**. A notice is metadata only (`seq`, `child`,
+`turn`, `label`, `state`, `revision`, `failure_class`, `stop_reason`,
+`cleanup`, `ended_at`, `auto_declined_requests_total`, `warnings`); the envelope stays
+with `via result`.
+
+One pass of the loop: pull, record each new notice from its envelope, then
+acknowledge. Never acknowledge a notice before its outcome is recorded.
 
 ```bash
-rc=0
-via wait "$TURN" --timeout-ms 3600000 --json > "$RUN/$TASK.result.json" || rc=$?
+mkdir -p "$RUN/results"; touch "$RUN/seen"
+via mailbox "$ROOT" --wait-ms 30000 --json > "$RUN/mail.json"   # unacknowledged notices
+recorded=yes
+while read -r notice; do
+  T=$(jq -r .turn <<<"$notice"); R=$(jq -r .revision <<<"$notice")
+  grep -qxF "$T $R" "$RUN/seen" && continue        # already recorded
+  rc=0; via result "$T" --json > "$RUN/results/${T/\//-}.r$R.json" || rc=$?
+  # 0: completed; 3: failed, cancelled or unknown, envelope written; else stop
+  if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then recorded=no; break; fi
+  echo "$T $R" >> "$RUN/seen"                      # the saved envelope is the record
+done < <(jq -c '.notices[]' "$RUN/mail.json")
+if [ "$recorded" = yes ] && [ "$(jq '.notices | length' "$RUN/mail.json")" -gt 0 ]; then
+  via mailbox ack "$ROOT" --through "$(jq .next_after "$RUN/mail.json")" \
+    --handle-file "$RUN/root.handle" --json
+fi
 ```
 
-Then act on `rc`:
-- **0:** the turn completed. **3:** it ended `failed`,
-  `cancelled` or `unknown`. In both cases the envelope is on stdout; read it.
-- **2:** a request error, as JSON on stderr; stdout is empty. On
-  `wait_timeout` the turn is still running: run the same `wait` again. Never
-  resubmit the work.
-- **4:** the daemon is unreachable; its startup error is in the
-  message.
+Then update the task table from each new envelope in `$RUN/results`
+(section 7).
 
-Run each `wait` in a background shell if your host notifies you when it ends;
-otherwise wait on one turn at a time. `via status "$SESSION"` shows progress.
+- Repeat passes until every turn you are waiting for has a recorded
+  outcome. With nothing pending, `--wait-ms 30000` (the maximum) returns as
+  soon as a notice commits, or an empty page at the bound; run it again.
+- `more: true` means more notices are pending: run the next pass at once.
+- An empty page with `next_after: null` means the daemon could not read the
+  mailbox in time: read again; there is nothing to acknowledge.
+- `ack` is monotonic: a retry, or a lower `--through`, changes nothing. A
+  `--through` above `head` is `invalid_params`.
+- Exit codes: `mailbox` and `ack` exit 0 with their result, 2 on a request
+  error (JSON on stderr) and 4 when the daemon is unreachable.
+
+To block on one specific turn instead, `via wait "$TURN" --timeout-ms
+3600000 --json` prints its envelope (exit 0 completed, 3 failed, cancelled
+or unknown, 2 with `wait_timeout` while it still runs: wait again, never
+resubmit). Its notice still arrives in the mailbox; record and acknowledge
+it as above.
 
 ## 7. Read the envelope
 
@@ -152,11 +238,12 @@ otherwise wait on one turn at a time. `via status "$SESSION"` shows progress.
 | `completed` | Read `final_text`. Over 256 KiB it is in the file named by `final_text_file`; if that says `truncated: true`, the answer is incomplete, so ask the worker for the missing part. Then verify (section 8). |
 | `failed` | See the failure table below. |
 | `cancelled` | Check `cancel.cleanup` and `leftovers` (section 9). |
-| `unknown` | VIA could not tell how the turn ended, e.g. after a daemon restart. **Do not resend blindly:** the work may have happened. Inspect the workspace and the evidence first (below). Re-read the result later; `revision` > 0 means VIA revised it. |
+| `unknown` | VIA could not tell how the turn ended, e.g. after a daemon restart. **Do not resend blindly:** the work may have happened. Inspect the workspace and the evidence first (below). If VIA revises it later, a notice with a higher `revision` arrives. |
 
 | `failure.class` | Action |
 |---|---|
 | `deadline_wall`, `deadline_idle` | Check `cancel.cleanup` and the workspace, then resume with more time. |
+| `deadline_tree` | The run's tree deadline passed; more time on a resume will not help (`tree_deadline_passed`). Open a new root and spawn replacement sessions there. |
 | `auth`, `rate_limit` | Fix the login, or wait for the limit to reset, before another turn. |
 | `budget_exceeded` | Read `failure.vendor_code` and `failure.message`: an account quota needs the account fixed, while a turn or session budget (such as a step limit) needs a smaller task or a larger budget. |
 | `submit_failed` | The vendor never accepted this prompt. Read `failure.message`, `failure.vendor_code` and `failure.data` (it can be absent). `data.reason` names the cause: a request problem such as `invalid_param` (with `field`), an infrastructure one such as `handshake_refused` or `launch_failed`, a settings mismatch, or an earlier turn whose cleanup was not proven. In the last case check for leftover processes before retrying. |
@@ -165,6 +252,13 @@ otherwise wait on one turn at a time. `via status "$SESSION"` shows progress.
 | `structured_output_invalid` | Read `failure.data.reason`: `invalid` means the answer did not match `--output-schema` (resume and ask again, or relax the schema); `validation_limit` means VIA could not finish checking it. |
 | `daemon_restart`, `store` | Check `via daemon status` (`health`, `store_failure`) before anything else. Treat the work like `unknown`. |
 | anything else (`overflow`, `protocol`, `process_exited`, `server_lost`, `vendor_error`, …) | Read the evidence (below), check how much of the work exists in the workspace, then decide whether to resume. |
+
+**Declined requests.** Workers run never-ask: VIA declines every approval
+or question the vendor raises. A notice's `auto_declined_requests_total` is
+only a count. When it is above 0, read the envelope's
+`auto_declined_requests` (`vendor_method`, `summary`, `blocking`, `at`,
+`event_seq`) before you decide; to answer a blocking question, resume the
+worker with the answer in the prompt. Never try to grant an approval.
 
 **Reading evidence:** `via logs "$TURN"` prints file locations, not
 contents. Open the files: `stderr.log` (absent on shared-server routes), the
@@ -184,22 +278,26 @@ Warnings never stop a turn, but some change how you read it:
 
 1. Run the acceptance checks yourself on the worker's branch and read the
    diff.
-2. For a review, spawn a fresh read-only reviewer. Give it the diff and the
-   brief, not your conclusion, and ask for every instance of each issue.
-3. **Fix rounds resume the same session.** The worker keeps its context:
+2. For a review, spawn a fresh read-only reviewer under the same root. Give
+   it the diff and the brief, not your conclusion, and ask for every
+   instance of each issue.
+3. **Fix rounds resume the same session, with the root's handle.** The
+   worker keeps its context:
 
    ```bash
    ROUND=2                       # increment for each new round; keep it for retries
    FINDINGS=/path/to/findings-round-$ROUND.md
-   via resume "$SESSION" --handle-file "$RUN/$TASK.handle" --prompt-file "$FINDINGS" \
+   via resume "$SESSION" --handle-file "$RUN/root.handle" --prompt-file "$FINDINGS" \
      --op-key "round-$ROUND" --json > "$RUN/$TASK.resume-$ROUND.json"
    TURN=$(jq -r .turn "$RUN/$TASK.resume-$ROUND.json")
    ```
 
    Record `ROUND`, the op key and the new turn address in the task table at
-   once. A retry of the same round reuses its key and findings file unchanged;
-   a new round gets a new number. Ask the reviewer's session only "fixed?"
-   and "any new defects?".
+   once. A retry of the same round reuses its key, findings file and the
+   root's handle unchanged (another valid handle is `idempotency_conflict`);
+   a new round gets a new number. Its notice arrives in the mailbox like the
+   first turn's. Ask the reviewer's session only "fixed?" and "any new
+   defects?".
 4. Stop when no blocker or important finding remains. Minor findings never
    add a round.
 5. Rerun the acceptance checks after the last fix, and the full checks on
@@ -208,22 +306,74 @@ Warnings never stop a turn, but some change how you read it:
 `resume` returns once the turn is accepted. A resume sent while a turn runs
 is queued behind it (at most 8 per session). It is not mid-turn input; for
 that, `via steer` adds text to the running turn on Claude (only while a tool
-runs), Codex and Pi, and is `unsupported_verb` on OpenCode.
+runs), Codex and Pi, and is `unsupported_verb` on OpenCode. A resume after
+the tree's deadline is `tree_deadline_passed`.
 
-## 9. Close and clean up
+## 9. Stop, settle and close the tree
 
-1. Before you reuse or remove a workspace, check the last envelope's
-   `cancel.cleanup` and `leftovers`. A finished turn does not prove that
-   every process the agent started has stopped.
-2. `via close "$SESSION" --handle-file "$RUN/$TASK.handle" --json` each
-   session once no further rounds are planned, superseded sessions
-   included. Check the reply's `cleanup` and `leftovers` and record them.
-   Closing twice is safe.
-3. Check every session row in your task table with `via status "$SESSION"`.
-   `via list` is paginated, so one page does not prove that all of them are
-   closed.
-4. Remove merged worktrees and their build output. Delete `$RUN` when the
-   run is over.
+**Stop all running work** (sessions stay open for later rounds):
+
+```bash
+N=1                            # increment per new cancel; keep it for retries
+via cancel "$ROOT" --tree --handle-file "$RUN/root.handle" \
+  --op-key "$RUN_ID-cancel-$N" --wait --json > "$RUN/cancel-$N.json"
+```
+
+The targets are every queued and running child turn at acceptance. The
+reply (`state: done`) has `outcomes` (targets by final state; one that
+finished on its own counts under its own state) and `cleanup`
+(`quiescent` only if every running target was proved stopped).
+`prior_uncertain.sessions` names children whose earlier work was never
+proved stopped. Each cancelled turn still gets its notice: run a mailbox
+pass. To stop one worker's turn only, use
+`via cancel "$SESSION" --handle-file "$RUN/root.handle" --wait --json`.
+
+**Wait until nothing in the tree runs:**
+
+```bash
+via wait "$ROOT" --tree --timeout-ms 600000 --json
+```
+
+Exit 0 once settled, whatever the outcomes (`latest` counts the open
+children by their latest turn's state); exit 2 with `wait_timeout` (and
+`data: {queued, running}`) while work remains: run it again. Settled is a
+snapshot: a later spawn or resume unsettles it. It does not read notices
+for you; run a mailbox pass after it.
+
+**Close finished workers** during the run to free places under
+`max_children`: `via close "$SESSION" --handle-file "$RUN/root.handle"
+--json`. Check its `cleanup` and `leftovers`. Closing twice is safe.
+
+**Close the root** when the run is over. It closes every open child, then
+the root, and replies when all are closed:
+
+```bash
+via close "$ROOT" --handle-file "$RUN/root.handle" --op-key "$RUN_ID-close" \
+  --json > "$RUN/close.json"
+```
+
+- `--mode force` stops running work at once; the default `graceful` lets
+  agents stop within `--deadline-ms` (default 10000), one deadline for the
+  whole tree.
+- `closed_sessions` and `cancelled_turns` count what it closed and
+  stopped. `cleanup: quiescent` means no work anywhere in the tree is
+  unproven. `uncertain` names those children in `uncertain_sessions` (at
+  most 64; `uncertain_total`, a lower bound if `uncertain_incomplete`). For
+  each, `via status "$S"` shows `process.cleanup`, and `via close "$S"
+  --handle-file "$RUN/root.handle" --json` (safe on a closed session)
+  returns its own stored close result with `leftovers`; check for leftover
+  processes before you reuse its workspace.
+- `mailbox.pending` above 0 means unrecorded notices: the closed root's
+  mailbox stays readable; run a final mailbox pass and acknowledge.
+- A retry with the same `--op-key` returns the same result; closing a
+  closed root returns its stored result. If the daemon stopped mid-close,
+  its next start finishes it (`recovered: true`).
+
+Before you reuse or remove a workspace, a finished turn does not prove that
+every process the agent started has stopped: check the envelope's
+`cancel.cleanup` and `leftovers`, and the close's `cleanup`. Then remove
+merged worktrees and their build output, and delete `$RUN` when the run is
+over.
 
 ## Stop and ask the user
 

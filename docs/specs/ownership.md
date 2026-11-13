@@ -696,9 +696,10 @@ design.
 ### 6.3 Aggregate deadline
 
 > **Moved to C1 §3.15, §7.2, §7.6 and §8.2 and runtime §6, §8 (O5,
-> via-dz3.4).** Still here until they land: a covering tree cancel or close
-> winning over expiry, live and at restart (O4; the Store's expiry batch
-> already refuses under an open operation), and disarming at root close.
+> via-dz3.4);** a covering tree cancel or close winning over expiry, live
+> and at restart, to C1 §3.15, §3.18 and runtime §6.3 (O4, via-dz3.5). A
+> closed root's tree is settled, so its timer disarms as a settled tree's
+> does (runtime §8).
 
 `deadline_at` is absolute, stored on the root and immutable, so it survives
 retries, resumes, replacement sessions and restarts. It cannot be extended,
