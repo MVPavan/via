@@ -4307,6 +4307,9 @@ fn wide_dialog(escaped: usize) -> (Value, Value) {
 /// the tool, cannot start. The run settles: the steer is withdrawn and
 /// answered `no_active_turn` (nothing written), stdin closes, and the fake,
 /// reading again, finds the cancellation and then EOF, never a steer line.
+/// The fake reads again only once the Adapter delivered `agent_settled`,
+/// so Route has handled it (via-0zt): reading at once would make room for
+/// the steer before Route knew the run settled.
 #[test]
 fn pi_steer_withdrawn_at_settlement() {
     let (dialog, declined) = wide_dialog(670);
@@ -4320,8 +4323,11 @@ fn pi_steer_withdrawn_at_settlement() {
     let gate = steps.len();
     steps.extend(tool_end(false));
     steps.extend(finish("ok"));
-    // `finish` seals with EOF; the fake reads again just before it.
+    // `finish` seals with EOF; the fake reads again just before it, once
+    // Route handled `agent_settled`.
     let eof = steps.pop().unwrap_or_else(eof);
+    steps.push(json!({"await_signal": {"signal": "SIGUSR1"}}));
+    let settled = steps.len();
     steps.push(json!({"resume_input": {}}));
     steps.push(declined);
     steps.push(eof);
@@ -4335,7 +4341,10 @@ fn pi_steer_withdrawn_at_settlement() {
     wanted["observation_counts"]["vendor.request_declined"] = json!(1);
     let mut turn = turn(TOOL_PROMPT, wanted);
     turn["steer"] = json!([steer_attempt("tool_started", "WITHHELD", "no_active_turn")]);
-    turn["gates"] = json!([{"step": gate, "expect": {"terminal": null}}]);
+    turn["gates"] = json!([
+        {"step": gate, "expect": {"terminal": null}},
+        {"step": settled, "delivered": emitted_before(&replay, settled), "expect": {}},
+    ]);
     let expect = case("pi_steer_withdrawn_at_settlement", 1, vec![turn]);
     check_built(
         "pi_steer_withdrawn_at_settlement",
