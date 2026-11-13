@@ -1,7 +1,8 @@
 # VIA MCP server (`via mcp`)
 
-Status: proposed design, 2026-11-13 (bead via-o7k). Decision and owner
-questions: `docs/brainstorms/mcp-decision.md`; build plan:
+Status: proposed design, revision 1, 2026-11-13 (bead via-o7k). Revision 1
+applies the first review (`54c1d6ec`). Decision and owner questions:
+`docs/brainstorms/mcp-decision.md`; build plan:
 `docs/workstreams/mcp/roadmap.md`. Once a slice lands, its C1 parts move into
 `docs/specs/via-api-v1.md`, its runtime parts into
 `docs/specs/runtime-contracts.md` and its adapter parts into
@@ -9,115 +10,186 @@ questions: `docs/brainstorms/mcp-decision.md`; build plan:
 is the source.
 
 **Rule for every choice below: the smallest mechanism that lets an agent
-delegate through VIA without gaining authority or bounds.** Section numbers
-"C1 §n" refer to `docs/specs/via-api-v1.md`, "ownership §n" to
-`docs/specs/ownership.md`.
+delegate through VIA without gaining authority or bounds.** "C1 §n" refers
+to `docs/specs/via-api-v1.md`, "ownership §n" to `docs/specs/ownership.md`.
+
+Part A (standalone, §1–§5, §6.1, §6.3, §7) is ready to implement. Part B
+(injection, §6.2, §6.4–§6.5, §8) needs a focused design review of §6.2's
+authorization gate against each mutation path before M4 (roadmap, gate
+B-AUTH).
 
 ## 1. Model
 
 | Term | Meaning |
 |---|---|
 | **Server** | One `via mcp` process: an MCP server on stdio and a C1 client of the user's daemon. It serves one MCP client (one agent). |
-| **Node** | The root or session the server acts for, fixed at start. |
+| **Node** | The root or session the server acts for, fixed at start. It must be a root or a session in a tree: a session outside every tree has no subtree and cannot be a parent (C1 §3.2), so the server refuses every call with `not_authorized`, `data.reason: "not_in_tree"`. |
 | **Authority** | The secret the server presents to C1: in **standalone** mode a handle the user gave it (the node's or an ancestor's, C1 §2); in **injected** mode a delegation credential the daemon minted for the node (§6.2). |
-| **Scope** | What the server may address: reads of the node and its descendants; mutations of strict descendants; and three node operations: spawning a child under the node, acknowledging the node's mailbox, cancelling the node's subtree. Never a mutation of the node itself, its ancestors or anything outside its subtree. |
+| **Scope** | Reads of the node and its descendants (with `capabilities`' named exceptions, §6.3); mutations of strict descendants; and three node operations: spawning a child under the node, acknowledging the node's mailbox, cancelling the node's subtree. Never a mutation of the node itself, its ancestors or anything outside its subtree. |
 | **Standalone mode** | `via mcp --node <r_…\|s_…> [--handle-file F]`, configured by a person in an MCP client (part A). |
 | **Injected mode** | `via mcp --credential-file F`, started by a VIA-spawned agent from configuration VIA put in that agent's launch (part B). |
 
 ```text
-agent ──stdio MCP──▶ via mcp ──C1 over the user-only socket, one call at a time──▶ daemon
-                      (node, authority)                                              (Core checks authority at execution)
+agent ──stdio MCP──▶ via mcp ──C1 over the user-only socket, one request at a time──▶ daemon
+                      (node, authority)                                                 (Core checks authority)
 ```
 
 The server holds no durable state. Everything it reports is read from the
-daemon at call time; a restarted server loses nothing but in-flight calls.
+daemon at call time. Recovery after a lost response, an MCP cancellation or
+a server restart rests on caller-supplied keys (§4.3).
 
 ## 2. Transport and lifecycle
 
 ### 2.1 MCP framing and protocol
 
 - **Framing:** MCP stdio transport: newline-delimited JSON-RPC 2.0 on
-  stdin and stdout, UTF-8. stderr carries diagnostics only. A line over
-  1 MiB (C1's request bound) is read to its end and answered with
-  JSON-RPC `-32600` (`id: null`); the server keeps serving. JSON depth and
+  stdin and stdout, UTF-8. stderr carries diagnostics only. JSON depth and
   node limits follow C1 §1.
+- **Frame liveness.** A line must be complete within 10 s of its first
+  byte, and at most 1 MiB (C1's request bound). A longer line is discarded
+  up to its newline, still within those 10 s, and answered with JSON-RPC
+  `-32600` (`id: null`); serving continues. A line that is not complete by
+  then (stalled, or oversized with no newline in time) cannot be
+  resynchronized: the server writes one `-32600` (`id: null`), ends its
+  calls as at stdin EOF (§5.3) and exits 1.
 - **Protocol era:** the `initialize` handshake. Supported versions:
   `2025-11-25` and `2025-06-18`. The reply carries the client's requested
-  version when supported, else `2025-11-25`. `server/discover` (the
-  2026-07-28 revision's probe) is answered `-32601` so that dual-era
-  clients fall back to `initialize` (MCP versioning, backward compatibility
-  table). A modern-only client fails; that is the revisit condition in the
-  decision record §7.
-- **Capabilities:** `tools` (with `listChanged: false`) only. No resources,
+  version when supported, else `2025-11-25`. A `server/discover` request
+  (the 2026-07-28 revision's probe) is answered `-32601` so that dual-era
+  clients fall back to `initialize`. A modern-only client fails; that is a
+  revisit condition (decision record §7).
+- **Capabilities:** `tools` (`listChanged: false`) only. No resources,
   prompts, sampling, elicitation, logging or tasks.
-- **Methods served:** `initialize`, `notifications/initialized`, `ping`,
-  `tools/list`, `tools/call`, `notifications/cancelled`. Others: `-32601`.
-- **Server info:** `{name: "via", version: <binary version>}`.
-- **Instructions:** none. The server sends no `instructions` text (owner
-  question Q2: tool descriptions are interface documentation only).
-- **End:** stdin EOF ends the server once in-flight calls are closed (§5.3);
-  exit 0.
+- **Requests served:** `initialize`, `ping`, `tools/list`, `tools/call`.
+  Any other request (it has an `id`) gets `-32601`; a request before
+  `initialize` gets `-32600`.
+- **Notifications** (no `id`) **never get a response.** Served:
+  `notifications/initialized`, `notifications/cancelled` (§5.3). Any other
+  notification, and a malformed or unmatched cancellation, is ignored.
+- **Server info:** `{name: "via", version: <binary version>}`. No
+  `instructions` text (owner question Q2).
+- **End:** stdin EOF ends the server once in-flight work is settled
+  (§5.3); exit 0.
 
-### 2.2 Daemon connection
+### 2.2 Admission and the call deadline
 
-- **Per call.** Each C1 request the server makes opens a connection, sends
-  `hello` (`api_version: 1`, `client_version` = the binary's version,
-  `client: "via-mcp"`), sends the request, reads the reply and closes. No
-  connection is held while idle. A long call is a series of bounded C1
-  requests, each on its own connection (§5).
-- **Serialized.** At most one C1 request in flight per server process. MCP
-  `tools/call` requests are queued FIFO and answered in completion order;
-  a queued call cancelled by the client is dropped unanswered.
+- **Admission.** A `tools/call` is admitted when its line is parsed. Each
+  admitted call gets **one monotonic deadline D**, fixed at admission:
+  - blocking reads (`wait`; `mailbox` and `events` with `wait_ms` > 0):
+    admission + the tool's bound (`timeout_ms` or `wait_ms`);
+  - other reads and `send`, `delegate`, plain `cancel`, tree `cancel`
+    without `wait`, `mailbox` with `ack_through`: admission + 30 s;
+  - `close`, and tree `cancel` with `wait`: admission + the request's own
+    `deadline_ms` or `force_after_ms` (C1 defaults when absent) + 30 s.
+  Queue residence, scope reads, connect, `hello`, retries and the reply all
+  count against D.
+- **Queue.** Calls run one at a time (§2.3), in admission order. At most 8
+  calls wait behind the running one, holding at most 4 MiB of arguments in
+  total. A call past either bound is answered at once with the tool error
+  `server_busy` and never queued. A queued call whose D passes before it
+  starts is answered `expired` (it was never sent; for a blocking read, the
+  timed-out result of §3.4 instead). Cancellations are read and applied
+  while calls queue or run (§5.3).
+
+### 2.3 Daemon connection
+
+- **Per request.** Each C1 request opens a connection, sends `hello`
+  (`api_version: 1`, `client_version` = the binary's version, `client:
+  "via-mcp"`), sends the request, reads the reply and closes. No connection
+  is held while idle; a blocking read is a series of bounded requests
+  (§5.1).
+- **One at a time.** At most one C1 request is in flight per server
+  process, including a mutation still being drained after its call was
+  cancelled or timed out (§5.3). So one server holds at most one daemon
+  socket.
 - **Socket path.** Standalone: the CLI's resolution (`VIA_RUNTIME_DIR`,
-  runtime §6.1). Injected: the absolute path in the credential file (§6.2),
-  so the vendor's environment does not matter.
+  runtime §6.1). Injected: the absolute path in the credential file (§6.2).
 - **Starting the daemon.** Standalone: as the CLI does (auto-start, and the
   CLI's idle-restart on `version_mismatch` when the Store path matches).
-  Injected: never; a missing daemon is `daemon_unreachable`, since the
-  credential exists only in the daemon that minted it.
-- **Refused connections.** A connection closed before the `hello` reply (the
-  daemon's 33rd socket, C1 runtime §8, or a stopping daemon) is retried
-  with backoff (100 ms doubling to 2 s) for up to 30 s or the call's own
-  bound, whichever is shorter, then answered `daemon_unreachable` with
-  `data.reason: "no_socket"`. Nothing but `hello` is ever retried this way
-  (§4.3).
-- **Standalone guard.** After each `hello`, a standalone server walks its
-  own parent-process chain (at most 32 steps; Linux `/proc/<pid>/stat`,
-  never another process's environment). If the chain reaches the
-  `daemon_pid` from `hello`, the server was started by an agent VIA
-  launched (it inherited the user's MCP configuration, decision record
-  §3.4) and refuses every call with `not_authorized`,
-  `data.reason: "under_via_agent"`. Injected servers skip the guard.
+  Injected: never; a missing daemon is `daemon_unreachable`.
+- **Refused connections.** A connection closed before the `hello` reply
+  (no free socket slot, or a stopping daemon) is retried with backoff
+  (100 ms doubling to 2 s) while D allows, then answered
+  `daemon_unreachable`, `data.reason: "no_socket"`. Only `hello` is
+  retried (§4.3). Retry is best effort: the daemon admits whichever
+  connection finds a free slot (`try_acquire_owned`, no queue), so a
+  newcomer can lose to existing pollers every time (§7).
 - **Logging.** stderr lines name the tool, the C1 method and the error
-  kind. Never a handle, credential, prompt, instructions or result text.
+  kind. Never a handle, credential, prompt, instructions, result text or
+  environment value.
+
+### 2.4 Standalone guard: a heuristic, not a boundary
+
+The problem (decision record §3.4): VIA's Claude and Codex children load
+the user's MCP configuration by default, so a standalone server the user
+configured for themselves would also start inside every worker, holding the
+user's handle. The guard stops that **accidental** inheritance in the
+common cases. It is not a security boundary: any same-user process can read
+the handle file, run the CLI, or start `via mcp` in a way that evades the
+guard (C1 §2's trust model).
+
+A standalone server refuses every call with `not_authorized` when any of
+these holds, checked at every `hello`:
+
+1. **Marker.** Its own environment contains `VIA_PROCESS_MARKER`, which
+   Host sets in every vendor environment and which children inherit where
+   the vendor passes its environment on (C2 §4.2). The server tests the
+   name's presence only: the value is never read into a log, compared,
+   sent or kept. Reading one's own environment is outside invariant 1's
+   exception, which concerns other processes' environments.
+   `data.reason: "under_via_agent"`.
+2. **Ancestry.** Walking its parent chain (`/proc/<pid>/stat` field 4,
+   never environments or command lines) reaches the connected daemon's
+   `daemon_pid` (from `hello`), or a process whose executable is the same
+   file as its own (`stat` of `/proc/<pid>/exe` and `/proc/self/exe`:
+   device and inode), which covers VIA's anchor process under any daemon
+   and runtime directory of this build. `data.reason: "under_via_agent"`.
+3. **Indeterminate ancestry.** The walk cannot finish: a `/proc` entry is
+   unreadable for a reason other than the process having exited, or the
+   chain exceeds 4,096 steps. A process that exits during the walk restarts
+   it once. `data.reason: "ancestry_unknown"`.
+
+The walk ends at pid 1 (or 0). Injected servers skip the guard.
+
+**What it does not catch:** a worker whose vendor drops the environment
+for MCP servers (Codex forwards only allowed variables, per its `env_vars`
+setting; whether the marker passes is unverified for every vendor) **and**
+whose server was reparented away from VIA's processes (an intermediate
+process exited, a subreaper outside VIA adopted it) or started by a VIA
+binary other than this file (an upgrade replaced the file) under a daemon
+other than the connected one; deliberate evasion; and macOS until it has
+its own process-table read (invariant 7). Users who need certainty switch
+inherited MCP servers off for workers where the route can: Claude
+`harnesses.claude.inherit.mcp_servers: off` (`--strict-mcp-config`,
+verified); Codex has no switch (Codex packet §4).
 
 ## 3. Tools
 
 Each tool's input schema is a JSON Schema object with
-`additionalProperties: false`. "Node" means the server's node; "subtree
-check" means §6.3's scope rule; `key` is 1–62 printable ASCII characters
-(two are kept for §3.3's suffixes). Results are returned twice, per MCP:
+`additionalProperties: false`. "Node" means the server's node; "scope"
+means §6.3. `key` is 1–62 printable ASCII characters (0x21–0x7E; two more
+are kept for §3.3's suffixes). Results are returned twice, per MCP:
 `structuredContent` (the object) and one `text` block (its JSON). Handles
 and credentials never appear in any result or error.
 
 | Tool | Input (required **bold**) | C1 | Result | Scope | Annotations |
 |---|---|---|---|---|---|
-| `capabilities` | `harness?` | `models`; `status` of the node and of its root; `daemon/status` | node summary, limits, ceiling, catalog, capacity (§3.1) | read | read-only |
-| `delegate` | **`prompt`**, **`cwd`**, **`model`**, `harness?`, `instructions?`, `bound?`, `effort?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?`, `label?`, `delegation?`, `key?` | `spawn` with `parent` = node | receipt subset + `key` (§3.2) | node (spawn under it) | not read-only |
-| `send` | **`session`**, **`prompt`**, `mode?` (`queue` default, `steer`, `auto`), `expect_turn?`, `effort?`, `bound?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?`, `key?` | `resume` or `steer` | `{delivered_as, turn, …}` (§3.3) | strict descendant | not read-only |
-| `status` | `target?` (node by default) | `status` | C1 §3.7 result unchanged | read | read-only |
+| `capabilities` | `harness?` | `models`; `status` of the node and its root; `daemon/status` | §3.1 | read, with §6.3's exceptions | read-only |
+| `delegate` | **`key`**, **`prompt`**, **`cwd`**, **`model`**, `harness?`, `instructions?`, `bound?`, `effort?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?`, `label?` (M4 adds `delegation?`) | `spawn` with `parent` = node | §3.2 | node (spawn under it) | not read-only |
+| `send` | **`key`**, **`session`**, **`prompt`**, `mode?` (`queue` default, `steer`, `auto`), `expect_turn?` (steer only), `effort?`, `bound?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?` (queue only) | `resume` or `steer` | §3.3 | strict descendant | not read-only |
+| `status` | `target?` (node by default) | `status` | C1 §3.7 result | read | read-only |
 | `children` | `target?` (node by default), `state?`, `limit?`, `cursor?` | `list` with `parent` | C1 §3.10 page | read | read-only |
-| `wait` | **`target`**, `tree?`, `timeout_ms?` | `wait` (turn) or tree `wait` | §3.4 | read | read-only |
-| `result` | **`turn`**, `max_text_bytes?` | `result` | envelope, text cut (§3.5) | read | read-only |
+| `wait` | **`target`**, `tree?`, `timeout_ms?` | `status` once, then `wait`; or tree `wait` | §3.4 | read | read-only |
+| `result` | **`turn`**, `max_text_bytes?` | `result` | §3.5 | read | read-only |
 | `mailbox` | `after?`, `limit?`, `wait_ms?`, `ack_through?` | `mailbox/ack` (if `ack_through`), then `mailbox` of the node | C1 §3.16 page + cursor | node | not read-only |
-| `events` | **`target`** (session or turn), `after?`, `limit?`, `types?`, `wait_ms?` | `events` | C1 §3.11 page | read | read-only |
-| `cancel` | **`target`** (turn, session, or a node for a tree cancel), `tree?`, `force_after_ms?`, `wait?`, `key?` | `cancel` | C1 §3.5 or §3.18 result | strict descendant; tree cancel also of the node | destructive |
-| `close` | **`session`**, `tree?`, `mode?`, `deadline_ms?`, `key?` | `close` | C1 §3.6 or §3.18 result | strict descendant | destructive |
+| `events` | **`target`** (session or turn), `after?`, `limit?`, `types?`, `wait_ms?` | `events` | §3.7 | read | read-only |
+| `cancel` | **`target`**: a turn address `s_…/N` for a plain cancel; with `tree: true` the node or a strict descendant session, and then **`key`**; `force_after_ms?`, `wait?` | `cancel` | C1 §3.5 or §3.18 result | strict descendant; tree cancel also of the node | destructive |
+| `close` | **`session`**, `tree?`, `mode?`, `deadline_ms?`; with `tree: true` **`key`** | `close` | C1 §3.6 or §3.18 result | strict descendant | destructive |
 
 Not exposed: `describe` (a `delegate` refusal is free of side effects and
-names the same reasons), `root/open` (a new root would be a tree outside
-the server's scope), `logs`, `daemon/stop`, `prompt_file`,
-`instructions.path`, `vendor`, `vendor_args`, `require`, `allow_untested`.
+names the same reasons), `root/open` (a new root would be outside the
+server's scope), `logs`, `daemon/stop`, `prompt_file`, `instructions.path`,
+`vendor`, `vendor_args`, `require`, `allow_untested`.
 
 ### 3.1 `capabilities`
 
@@ -133,33 +205,33 @@ One call reads `models` (C1 §3.13, with `harness` if given), the node's
  "models":[…],"harnesses":[…]}
 ```
 
+The node is always in a tree (§1), so `root` and `limits` are never null.
 `can_delegate` is `depth < max_depth` (a root has depth 0). `models` can
-start discovery processes as C1 `models` does (each within 20 s); a
-harness that fails discovery is listed with its status and never fails
-the call.
+start discovery processes as C1 `models` does (each within 20 s); a harness
+that fails discovery is listed with its status and never fails the call.
 
 ### 3.2 `delegate`
 
 Maps to `spawn` with `parent` = node, `parent_handle` = the server's
-authority, `handle` = a derived child handle, `idempotency_key` = `key`,
-and the given parameters (`wall_ms`/`idle_ms` as `deadlines`). Nothing is
-filled from the node: `cwd` and `model` are required, `bound` is sent only
-when given (an omitted bound under a restrictive governing bound is
-refused `bound_exceeds_parent`, `dimension: "unstated"`, C1 §4.3), and the
-child inherits no transcript, instructions, model or handle (ownership §9).
-`delegation: true` asks for the child to be injected in turn (§6.2); Core
-refuses it where it cannot apply.
+authority, `idempotency_key` = `key`, and the given parameters
+(`wall_ms`/`idle_ms` as `deadlines`). Nothing is filled from the node: `cwd`
+and `model` are required, `bound` is sent only when given (an omitted bound
+under a restrictive governing bound is refused `bound_exceeds_parent`,
+`dimension: "unstated"`, C1 §4.3), and the child inherits no transcript,
+instructions, model or handle (ownership §9).
 
-- **Key.** Absent, the server generates one (`mcp-` + 26 base32
-  characters) and returns it.
-- **Child handle.** `h_` + base64url, unpadded, of
-  HMAC-SHA-256(authority, `"via-mcp-child\0" + node + "\0" + key`): 43
-  characters, C1 §2's form. The same authority and key always give the
-  same handle, so a retried `delegate` sends a byte-identical spawn and
-  replays its receipt (C1 P4). The handle is never stored or returned: the
-  node's authority covers the child from then on (ownership §2).
+- **Child handle, standalone.** `h_` + base64url, unpadded, of
+  HMAC-SHA-256(authority, `"via-mcp-child\0" + node + "\0" + key`): C1
+  §2's form. The same authority and key give the same handle, so a
+  repeated `delegate` sends a byte-identical spawn and replays its receipt
+  (C1 P4). The handle is never stored or returned. Like any child handle it
+  authorizes the child **and its descendants** (C1 §2); anyone holding the
+  standalone authority can recompute it, which gives them nothing their
+  ancestor handle did not already give.
+- **Child handle, injected.** None is sent: Core mints it (§6.2).
 - **Result:** `{session, turn, state, parent, root, depth, route,
-  effective, warnings, key}` from the receipt.
+  effective, warnings, key}` from the receipt. A `label` the caller sets is
+  how `children` finds the child later (§4.3).
 
 ### 3.3 `send`
 
@@ -168,28 +240,38 @@ refuses it where it cannot apply.
   `{delivered_as: "queued", turn, state, queue_position, effective,
   warnings, key}`.
 - `steer`: `steer` with `text` = `prompt`, `expect_turn`, `op_key` =
-  `key + "/s"`. Per-turn parameters are `invalid_params`. Result
-  `{delivered_as: "steered", turn, delivery, key}`.
+  `key + "/s"`. Result `{delivered_as: "steered", turn, delivery, key}`.
 - `auto`: the keyed steer first; only on a refusal that delivered nothing
   (`no_active_turn`, `unsupported_verb`, or `steer_failed` with
   `data.delivery: "none"`) the keyed resume. Any other steer outcome is
-  returned as is; an uncertain delivery (`steer_failed`,
-  `not_delivered`) is never followed by a resume. `expect_turn` is
-  `invalid_params` with `auto`. Both keys are derived from one `key`, so a
-  repeated `auto` call replays the stored steer refusal and then the
+  returned as is; an uncertain delivery is never followed by a resume. A
+  repeated `auto` call replays the stored steer outcome and then the
   stored receipt.
+- **Per-turn parameters** (`effort`, `bound`, `output_schema`, `wall_ms`,
+  `idle_ms`, `max_steps`) are accepted with `queue` only. With `steer` or
+  `auto` they are the tool error `invalid_params` naming the first one,
+  before anything is sent: a steer cannot apply them (C1 §3.4 takes text
+  only), and a requested narrower bound must never be silently dropped
+  into a running wider turn (invariant 10). `expect_turn` is accepted with
+  `steer` only.
 
 ### 3.4 `wait`
 
-`target` is a turn address or session id (turn wait, C1 §3.8), or, with
-`tree: true`, a root or session id (tree-settled wait). `timeout_ms`:
-default 30,000, at most 600,000. §5.1's loop. Results:
+`target` is a turn address or a session id (turn wait), or, with `tree:
+true`, the node or a strict descendant session (tree-settled wait).
+`timeout_ms`: default 30,000, at most 600,000.
 
-- turn: `{terminal: true, envelope_summary: {turn, state, revision,
-  failure_class, stop_reason}}`, or `{terminal: false, timed_out: true,
-  state}`; the full envelope is `result`'s;
-- tree: C1's settled snapshot with `settled: true`, or `{settled: false,
-  timed_out: true, queued, running}` from the last `wait_timeout`'s data.
+- **One concrete turn.** A bare session id is resolved once, before the
+  loop, to its latest turn number from one `status` read (C1 §3.7
+  `turns`); every step then waits on that address `s_…/N`. A successor
+  admitted meanwhile is never waited on instead.
+- Turn results: `{turn, terminal: true, envelope_summary: {state,
+  revision, failure_class, stop_reason}}`, or `{turn, terminal: false,
+  timed_out: true}` (C1's `wait_timeout` carries no detail, so none is
+  invented; `status` gives it).
+- Tree results: C1's settled snapshot with `settled: true`, or `{settled:
+  false, timed_out: true, queued, running}` from the last `wait_timeout`'s
+  `data` (C1 §3.8; `null` counts when no read completed).
 
 A timed-out wait is a normal result, not a tool error.
 
@@ -210,100 +292,143 @@ least once; the agent deduplicates by `(turn, revision)` (C1 §3.16).
 
 ### 3.7 `events`
 
-`events` (C1 §3.11) of a session or turn in scope. `wait_ms` (default 0,
-at most 600,000) uses §5.1's loop. The node's children's completions are
+`events` (C1 §3.11) of a session or turn in scope. With `wait_ms` (default
+0, at most 600,000) each step sends `after` = the previous step's
+`next_after`, which advances past filtered-out events (C1 §3.11), so a long
+filtered history is scanned once, not repeatedly. The result is the first
+page with events, or the last empty page, with its `next_after`, `more` and
+`earliest_seq` as C1 returned them. The node's children's completions are
 the `mailbox`'s; `events` is for one session's lifecycle records.
 
 ### 3.8 `cancel` and `close`
 
-`cancel` without `tree` cancels a strict descendant's turn (C1 §3.5).
-With `tree: true` the target is the node or a strict descendant session,
-and `key` becomes the tree operation's `op_key` (generated when absent,
-C1 §3.18). `close` closes a strict descendant session (plain, or with
-`tree: true` its subtree and then itself); closing the node is out of
-scope, so an injected agent can never close itself and a standalone server
-never closes its root (the person does, with the CLI). A plain `close` of a
-session with open children is `children_open`, as in C1.
+- Plain `cancel` takes a **turn address**, never a bare session: C1 resolves
+  a bare session afresh on each call (running, else latest), so a repeat
+  after a lost reply could cancel a successor turn. With a concrete
+  address, a repeat finds the same turn and gets `already_terminal` or the
+  same order; no key is needed.
+- Tree `cancel` (`tree: true`) targets the node or a strict descendant
+  session; `key` is its `op_key` (C1 §3.18).
+- Plain `close` of a strict descendant needs no key: C1 `close` is
+  idempotent and a repeat returns the stored result (C1 §3.6). Tree `close`
+  of a strict descendant takes `key` as its `op_key`. Closing the node is
+  out of scope: an injected agent never closes itself, and a standalone
+  server never closes its root (the person does, with the CLI).
+- A plain `close` of a session with open children is `children_open`, as
+  in C1.
 
 ## 4. Errors
 
 ### 4.1 Protocol errors (JSON-RPC `error`)
 
-Unknown tool, arguments that fail the tool's input schema, a method other
-than §2.1's, a request before `initialize`: JSON-RPC `-32602` / `-32601` /
-`-32600` with a short message. The model may not see these (MCP tools
-§"Error handling").
+Only for messages the server cannot treat as a tool call: a malformed
+request envelope (no `name`, `arguments` not an object), an unknown tool
+name, a request method of §2.1 not served, a request before `initialize`,
+an invalid frame (§2.1). Codes `-32600`, `-32601`, `-32602`.
 
 ### 4.2 Tool execution errors (`isError: true`)
 
-Every other failure is a tool result with `isError: true`,
-`structuredContent: {error: {kind, message, data}}` and the same as text.
+Everything else, including arguments that fail the tool's input schema, is
+a tool result with `isError: true`, `structuredContent: {error: {kind,
+message, data}}` and the same as text, so the model can correct itself
+(MCP tools, error handling).
 
 | Kind | Cause |
 |---|---|
-| any C1 `data.kind` (C1 §8.1) | the daemon's refusal, passed through with its `data` (for example `bound_exceeds_parent`, `tree_limit`, `invalid_handle`, `children_open`, `queue_full`, `steer_failed`) |
+| `invalid_params` | the arguments fail the tool's schema or §3's rules (a missing `key`, per-turn parameters with `steer`/`auto`, a bare session for plain `cancel`); `data.field` names the first; or the daemon's own `invalid_params` with its `data` |
+| any other C1 `data.kind` (C1 §8.1) | the daemon's refusal, passed through with its `data` (for example `bound_exceeds_parent`, `tree_limit`, `invalid_handle`, `children_open`, `queue_full`, `steer_failed`, `idempotency_conflict` as `invalid_params` kind2) |
 | `out_of_scope` | §6.3's rule refused the target before any C1 request; `data: {target, node}` |
-| `daemon_unreachable` | no connection or no `hello` reply within §2.2's retry bound; `data.reason`: `no_daemon`, `no_socket` |
-| `outcome_unknown` | the connection failed after a mutating request was sent and before its reply; `data: {method, key}`: repeat the tool call with that `key` to learn the outcome |
-| `not_authorized` | the server has no usable authority: the standalone guard (§2.2), an unreadable handle or credential file; `data.reason` |
+| `daemon_unreachable` | no connection or no `hello` reply before D; `data.reason`: `no_daemon`, `no_socket` |
+| `outcome_unknown` | a mutation was sent and its reply did not arrive before D, or the connection failed after sending; `data: {method, key}` (`key` absent for plain `cancel` and `close`, which are repeated as they were) |
+| `server_busy` | the call queue is full (§2.2) |
+| `expired` | the call's D passed before it started (§2.2); nothing was sent |
+| `not_authorized` | the server has no usable authority: the node is not in a tree, the guard (§2.4), an unreadable handle or credential file; `data.reason` |
 
 Not errors: an envelope whose state is `failed`, `cancelled` or `unknown`
 (the call succeeded; the turn failed); a timed-out `wait`; an empty
 `mailbox` or `events` page.
 
-### 4.3 No resend
+### 4.3 Keys, recovery and no resend
 
-A mutating request is sent once per tool call. Only `hello` is retried
-(§2.2). A retry of a mutation is the agent's, with the same `key`; the
-daemon's key replay makes it safe (C1 P4, §3 `op_key`, §3.18).
+- **One rule for keys.** Every mutation that C1 does not already make
+  idempotent takes a caller-supplied `key`, required: `delegate`, `send`,
+  tree `cancel`, tree `close`. The server never generates one: a key the
+  caller never received (the response was lost, the call cancelled, the
+  server restarted) could not be used to recover. Plain `cancel` (on a turn
+  address), plain `close` and `mailbox` acks are idempotent or monotonic in
+  C1 and take none.
+- **Recovery promise.** Repeating a mutation with the same arguments, the
+  same `key` and **the same authority** returns its original outcome:
+  after `outcome_unknown`, an MCP cancellation, a lost MCP response or a
+  server restart. In standalone mode the authority is the user's handle,
+  so the promise holds for as long as the key is kept (C1 §3, §3.18). In
+  injected mode the authority rotates per lane, which narrows it (§6.4).
+- **No resend.** The server sends a mutation once per call; only `hello`
+  is retried (§2.3). Repeats are the caller's.
+- **Reconciliation.** `idempotency_conflict` means the key was used before
+  with other arguments or another authority; it does not say what that
+  request did. `children` (filtered by `label`) and `status` are how the
+  caller finds what exists; C1 lists no spawn keys.
 
 ## 5. Long-running calls
 
 ### 5.1 The loop
 
-`wait`, and `mailbox` and `events` with `wait_ms` > 0, run a loop until the
-tool's bound B (its `timeout_ms` or `wait_ms`):
+`wait`, and `mailbox` and `events` with `wait_ms` > 0, run until D (§2.2):
 
-1. Send one C1 blocking read on a fresh connection, bounded by
-   `min(30,000 ms, time left)`: `wait` with `timeout_ms`, or `mailbox` /
-   `events` with `wait_ms`.
+1. Send one C1 blocking read on a fresh connection with its own bound
+   `min(30,000 ms, D − now − 1 s)` (the second covers connect, `hello` and
+   the reply): `wait` with `timeout_ms`, or `mailbox`/`events` with
+   `wait_ms`. If that bound is under 1 s, stop.
 2. A terminal, settled or non-empty reply ends the loop and is the result.
-3. Otherwise close the connection, send a progress notification if the
-   client asked for one (§5.2), and repeat while time is left.
+3. Otherwise close the connection, carry the cursor forward (`events`:
+   `after` = `next_after`; `mailbox`: `after` = `next_after`), send a
+   progress notification if one was asked for (§5.2), and repeat.
 
-At B the last empty or timed-out reply is the result (§3.4). Each step
-holds at most one daemon socket for at most 30 s, so slots turn over
-(decision record §3.5).
+At D the last empty or timed-out reply is the result.
 
 ### 5.2 Progress
 
 If the `tools/call` request carried `_meta.progressToken`, the server sends
-`notifications/progress` after each step that ended without a result, with
-`progress` = elapsed ms (increasing), `total` = B, and a short `message`
-("2 running, 1 queued" from the last reply; no ids, prompts or text). No
-token, no notifications. Progress never extends a client's own wall-clock
-limit (Claude Code documents this for its per-server `timeout`); it can
-reset idle timers.
+`notifications/progress` after each step that ended without a result:
+`progress` = elapsed ms since admission (increasing), `total` = D −
+admission, and a short `message`: for tree waits the last `queued` and
+`running` counts, otherwise the elapsed time only; never ids, prompts or
+text. No token, no notifications. Progress does not extend Claude Code's
+per-server wall-clock `timeout` (its docs); it can reset idle timers.
 
-### 5.3 Cancellation
+### 5.3 Cancellation and draining
 
-On `notifications/cancelled` for a running call, the server closes that
-call's daemon connection and sends no response (MCP cancellation). For a
-read this releases the daemon's waiter and nothing else (C1 §3.8, §3.11).
-For a mutation already sent, the daemon carries on as for a disconnected
-CLI; the agent can repeat the call with its `key` to learn the outcome. A
-cancellation that arrives after the response is ignored.
+On `notifications/cancelled` for an admitted call, the server sends no
+response for it (MCP cancellation), and:
+
+- **queued:** the call is dropped; nothing was sent;
+- **running read:** the server closes its connection, which releases the
+  daemon's waiter and its socket slot (C1 §3.8, §3.11; the daemon watches
+  the peer for these reads, `server/dispatch.rs` `watches_peer`);
+- **running mutation:** the server keeps the connection open and drains
+  the reply, discarding it. The daemon does not watch the peer of a plain
+  mutation and holds the slot until the handler returns
+  (`server/serving.rs`), so closing early would free nothing; draining
+  keeps the server at one socket and one in-flight request. The next call
+  starts only after the drain. The caller learns the outcome by repeating
+  the call (§4.3).
+
+The same applies when D passes during a mutation: the call is answered
+`outcome_unknown` and the reply is drained. At stdin EOF the server drops
+queued calls, closes running reads, finishes draining any mutation (bounded
+by its D) and exits.
 
 ### 5.4 Client time limits
 
-| Client | Default per-call limit | What VIA does |
+| Client | Per-call limit (vendor docs) | What VIA does |
 |---|---|---|
-| Claude Code | per-server `timeout` field, else `MCP_TOOL_TIMEOUT`; stdio idle window 30 min; `-p` runs never auto-background a call (docs) | injected: `timeout: 660000`. Standalone docs: set `timeout` above the largest `timeout_ms` used |
-| Codex | `tool_timeout_sec` 60 (docs) | injected: `tool_timeout_sec: 660`. Standalone docs: raise it, or keep `timeout_ms` ≤ 50,000 |
-| OpenCode | execution 12 h (docs) | not injected (§8.4) |
-| Pi | per-server `timeout` (docs) | not injected (§8.5) |
+| Claude Code | per-server `timeout`, else `MCP_TOOL_TIMEOUT`; stdio idle window 30 min. Non-interactive runs do not move long calls to the background unless `CLAUDE_AUTO_BACKGROUND_TASKS=1` is set | injected: `timeout: 660000`; VIA's Claude launch environment is a short allow-list of captured names that does not include that variable (`claude/launch.rs` `env_list`, its test `environment_is_the_allow_list`), so injected calls stay in the turn. Standalone: the person's own environment decides; the docs tell them to set `timeout` above the largest `timeout_ms` used |
+| Codex | `tool_timeout_sec` 60 | injected: `tool_timeout_sec: 660`. Standalone docs: raise it, or keep bounds ≤ 50,000 ms |
+| OpenCode | execution 12 h | not injected (§8.4) |
+| Pi | per-server `timeout` | not injected (§8.5) |
 
-The tools' default bound (30 s) fits every client's default.
+Every tool's default bound (30 s) fits each client's default.
 
 ### 5.5 Waiting inside the parent's own turn
 
@@ -313,8 +438,11 @@ slot, and its children need slots too (ownership §6.1). VIA reserves no
 capacity (owner question Q3). Every wait is bounded per call; a tree wait
 that times out returns `queued` and `running`, so `queued > 0` with
 `running = 0` tells the agent its children are waiting for a slot.
-`capabilities` reports the slot limit and use. Codex parents and their
-Codex children share one server slot and cannot starve each other this way.
+`capabilities` reports the slot limit and use. Codex sessions with the same
+server key share one slot (runtime §8), but sessions with different launch
+settings (for example `vendor_args`) get different servers, each with its
+own slot (`codex/launch.rs`), so a Codex parent and its child share a slot
+only when their launch settings match.
 
 ## 6. Authority
 
@@ -326,87 +454,135 @@ stdin source: stdin is the MCP transport. Putting the handle in an MCP
 client's `env` writes it into that client's configuration file; the
 documentation recommends the file. The daemon checks the handle on every
 mutation exactly as for the CLI (C1 §2); the server additionally applies
-§6.3's scope, since a root's handle given with a session node would
-otherwise reach outside that session's subtree.
+§6.3, since an ancestor's handle given with a deeper node would otherwise
+reach outside that node's subtree.
 
-### 6.2 Injected: the delegation credential
+### 6.2 Injected: the delegation credential (part B; gate B-AUTH)
 
 **Opt-in (C1 change).** `spawn` gains `delegation?: bool` (default
-`false`; session scope, frozen; part of the retry identity; on `resume`
-`invalid_params` kind2 `session_scope_on_resume`). With `true`, checked
-after key replay with the other current-state checks:
+`false`; session scope, frozen; part of the retry identity; absent in old
+rows means `false`; on `resume` `invalid_params` kind2
+`session_scope_on_resume`). With `true`, checked after key replay with the
+other current-state checks:
 
-- the session must be a child in a tree: else `invalid_params`, `data.field:
-  "delegation"`, `data.reason: "not_in_tree"`;
+- the session must be a child in a tree: else `invalid_params`,
+  `data.field: "delegation"`, `data.reason: "not_in_tree"`;
 - its depth must be below the root's `max_depth`: else the same with
   `data.reason: "max_depth"`;
 - its route must declare `params.delegation` `native`: else
   `invalid_params` naming `delegation` and the route, as an unsupported
   `max_steps` is refused (C1 §4.2).
 
-The receipt's `effective` and `status` gain `delegation`. The capability
-DTO gains `params.delegation` (§8).
+Support is declared per route, never per bound: a route qualifies for
+every bound it admits or declares `unsupported` (§8.3). The receipt's
+`effective` and `status` gain `delegation`.
 
 **Minting.** When Core opens the session's lane (the first dispatch, and
 every reopen after idle retirement or a restart), it mints a credential:
 256 random bits in C1 §2's handle form. It keeps `SHA-256(credential) →
-(session, lane generation)` in daemon memory only, writes the file below,
-and passes the file's path to the adapter's launch input (§8.1).
+session` in the lane's in-memory **delegation gate** (below), writes the
+file, and passes the file's path in the adapter's launch input (§8.1).
 
-**The file.** `<runtime dir>/mcp/<random>.json`, directory 0700 and file
-0600 (coding-style §6), written before the launch that names it:
+**The file.** `<runtime dir>/mcp/<random>.json`, directory 0700, file 0600
+(coding-style §6), written before the launch that names it:
 
 ```json
 {"v":1,"node":"s_b4…","socket":"/…/via.sock","credential":"h_…"}
 ```
 
-Its path is the only thing that reaches vendor configuration (an argument
-of the injected server entry). It never reaches argv of the vendor itself
-other than as that path, the vendor's environment, the Store, events,
-envelopes, tracing or evidence files.
+Its path is the only part that reaches vendor configuration.
 
-**Check at execution (Core change).** The handle check (C1 §2) runs as
-today, against the target's hash and then each ancestor's, nearest first.
-At the position of an ancestor A, a presented handle also authenticates if
-its hash is a live credential of A **and** A has a `running` turn at that
-moment. At the checked node's own position a credential of that node
-authenticates, under the same running-turn condition, for exactly three
-requests: `spawn` naming it as `parent`, `mailbox/ack` of its mailbox and a
-tree `cancel` with it as node; for every other request it never does.
-Consequences, for a credential of session S:
+**Which requests a credential of S can authenticate.** The handle check
+(C1 §2) runs as today, against the target's hash and then each ancestor's,
+nearest first. A credential of S authenticates only at S's position:
 
-| Request | Accepted? |
+| Request | Authenticates? |
 |---|---|
-| `spawn` with `parent` = S (`parent_handle` = the credential) | yes: S is the parent's position |
-| `resume`, `steer`, `cancel`, `close`, tree operations on a strict descendant of S | yes |
-| `mailbox/ack` of S | yes: ack authority belongs to the parent's position (C1 §3.17) |
-| tree `cancel` with node S | yes: its targets are S's descendants only (C1 §3.18) |
-| tree `close` with node S, plain `close`/`cancel`/`resume`/`steer` of S | no: S's own position |
+| `spawn` with `parent` = S (as `parent_handle`; `handle` must then be absent, see "Child handles") | yes |
+| `resume`, `steer` (with `op_key`, required), `cancel`, `close`, tree operations on a strict descendant of S | yes |
+| `mailbox/ack` of S | yes |
+| tree `cancel` with node S | yes (its targets are S's descendants, C1 §3.18) |
+| tree `close` with node S; plain `close`, `cancel`, `resume`, `steer` of S | no |
 | anything on S's ancestors, siblings or another tree | no |
-| any of the above while S has no running turn | no: `invalid_handle` |
 
-The rule adds one lookup to the existing ancestor walk (at most three
-sessions and the root) and one in-memory turn-state read. The error stays
-`invalid_handle`.
+A credential-authorized `steer` without `op_key` is `invalid_params`
+naming `op_key`: its acceptance must be a durable intent (below).
 
-**Rotation and revocation.** A new credential per lane. The registry entry
-is dropped and the file deleted when the lane ends (idle retirement, close,
-the session's tree close, daemon stop). At daemon start the `mcp/`
-directory is emptied before admission opens: credentials of a previous run
-are void with the memory that held them. There is no time-based rotation;
-the running-turn condition bounds use to the agent's own turns.
+**Child handles.** A `spawn` authorized by a credential must omit `handle`
+(else `invalid_params` naming `handle`). Core mints a random handle for the
+child, stores its hash as for any child, and discards it: no one ever holds
+it, and the child stays controllable through its ancestors' handles and,
+while live, S's credential. So no authority that outlives the credential
+is created through it, whichever client presents it; the retry identity of
+such a spawn has no child handle in it.
+
+**The delegation gate: the authorization linearization point.** Each lane
+with a credential has one in-memory gate: `{credential hash, open turn N or
+none, in-flight uses}`.
+
+1. **Open.** When S's turn N's submission transaction commits (the point
+   that makes it `running`, C1 §3.18 "Submission gate"), the lane sets the
+   gate's open turn to N.
+2. **Use.** A credential-authenticated mutation is checked against the gate
+   early (with the other handle checks, so C1's error order is unchanged)
+   and then **acquires a use** immediately before its acceptance section,
+   re-checking that the hash matches and a turn is open. It holds the use
+   through its **acceptance point** and releases it after:
+
+   | Mutation | Acceptance point |
+   |---|---|
+   | `spawn`, `resume` | the receipt transaction's commit |
+   | `steer` (keyed) | the intent commit |
+   | plain `cancel` | the order's publication, or the queued turn's cancelled commit |
+   | plain `close` | the commit of admission `closing` |
+   | tree `cancel`, tree `close` | the intent row's commit (acceptance, C1 §3.18) |
+   | `mailbox/ack` | the cursor's commit |
+
+   A request that fails to acquire is `invalid_handle`.
+3. **Close.** Before the lane commits any terminal of turn N (natural end,
+   cancel, close, deadline, Store-failure resolution, shutdown), it clears
+   the open turn, so no new use can start, then waits until in-flight uses
+   reach zero, then commits the terminal. Lane end, session close and
+   daemon stop also close the gate and drop the hash; the file is deleted.
+
+**Linearization.** A credential-authorized mutation is accepted exactly
+when it acquired a use. Every acquisition precedes the gate's close, and the
+close precedes the terminal commit of the turn that opened it. So no
+mutation authorized by S's credential is accepted after S's turn N ends, or
+after the lane that minted the credential ends; and a use acquired while
+turn N runs cannot carry into turn N+1, since the gate re-opens only for a
+new submission.
+
+**Liveness.** A use is held only across its own acceptance section: one
+admission-lock section and Store transaction, or one in-memory order
+publication. None of these waits for S's turn to end. The closer waits
+holding no lock a use can need (Core's admission lock, other lanes' locks,
+the Store writer). A latched Store fails a use's transaction at once,
+which releases it. Gate B-AUTH confirms this against each path in the
+table, with a pause seam between early check and acquisition and another
+inside the hold, for every mutation.
+
+**Accepted work continues.** Revocation stops new authority only. Children
+spawned, turns queued, orders sent and tree operations accepted before the
+close continue under their own owners (ownership §8), as a turn accepted
+under a bound keeps it (invariant 14).
+
+**Rotation and revocation.** A new credential per lane; at most one turn
+of the lane can use it at a time. At daemon start the `mcp/` directory is
+emptied before admission opens: credentials of a previous run are void with
+the memory that held them.
 
 **Never in the transcript.** The agent sees tool names, its own arguments
-and VIA's results; results and errors never contain handles or
-credentials (§3). The credential reaches the agent's context only if the
-agent reads the file with a shell tool (§6.5).
+and VIA's results; results and errors never contain handles or credentials
+(§3). The credential reaches the agent's context only if the agent reads
+the file with a shell tool (§6.5).
 
 ### 6.3 Scope rule (both modes)
 
 Before a request, the server classifies the target:
 
-- the node itself: allowed for reads, `delegate`, `mailbox` (with ack), a
-  tree `cancel`; any other mutation is `out_of_scope`;
+- the node itself: allowed for reads, `delegate`, `mailbox` (with ack) and
+  a tree `cancel`; any other mutation is `out_of_scope`;
 - a session or turn: allowed if the session is a strict descendant of the
   node. For a root node: the session's `root` equals the node. For a
   session node at depth d: the target's depth is greater than d and its
@@ -414,128 +590,168 @@ Before a request, the server classifies the target:
   `status` reads (at most three);
 - anything else, including another root: `out_of_scope`.
 
-In injected mode the daemon enforces the same rule for mutations
-independently (§6.2); the server's check gives the better error and covers
-reads, which C1 leaves unauthenticated (C1 P3). The read rule is hygiene,
-not a boundary: a same-user process can call C1 directly.
+**Exceptions:** `capabilities` also reads the node's root's `status` (the
+tree's limits, ceiling and deadline) and daemon-wide `models` and
+`daemon/status` (catalog and capacity). They carry no other session's
+prompts or results.
 
-### 6.4 Keyed retries across lanes
+In injected mode the daemon enforces the mutation rule itself (§6.2); the
+server's check gives the better error and covers reads, which C1 leaves
+unauthenticated (C1 P3). The read rule is hygiene, not a boundary: a
+same-user process can call C1 directly.
 
-A child handle is derived from the authority (§3.2), and the spawn's retry
-identity hashes `parent_handle` (C1 §3.2). A retry of `delegate` with the
-same `key` under a newer credential (a later lane) is therefore
-`idempotency_conflict`, which tells the agent the spawn exists; `children`
-finds it. Within a lane, and in standalone mode with a stable handle,
-retries replay.
+### 6.4 Keyed retries across lanes (injected mode)
 
-### 6.5 Same-user limitation
+Every keyed C1 mutation's retry identity contains the hash of the handle
+it presented (`spawn`'s `parent_handle`, the `handle` of `resume`, `steer`,
+`close` and tree operations; C1 §3.2, §3.18, ownership §2). A repeat under
+a newer credential (a later lane of S) is therefore
+`idempotency_conflict` for every keyed tool: `delegate`, `send`, tree
+`cancel`, tree `close`. Within one lane, repeats replay. A lane changes only
+between turns of S, so a repeat inside the same turn always replays; a
+repeat in a later turn reconciles through `children` and `status` (§4.3).
+
+### 6.5 What the guarantees cover
 
 The credential file, like any handle file, is readable by every process of
 the user (C1 §2's trust boundary). A full-bound agent can read it, or run
-the `via` CLI directly; the credential constrains only callers limited to
-it (ownership §10.2). What injection guarantees is the default path: the
-agent's VIA tools act only on its subtree, under the tree's bounds, and only
-while its turn runs.
+the `via` CLI directly. What part B guarantees, for **any** client
+presenting the credential, is §6.2's: authority only over S's subtree and
+the three node operations, only while S's turn runs, and no lasting
+authority created through it. What it does not guarantee: isolation from
+same-user processes acting outside VIA (ownership §10.2).
 
 ## 7. Socket ceiling
 
-The daemon keeps 32 client sockets (decision record §3.5). Server rules
-that keep MCP use proportional to agents actually inside a call: no idle
-connection, one request at a time per server, blocking reads in steps of at
-most 30 s on fresh connections, and pre-`hello` retry of a refused
-connection (§2.2).
+The daemon keeps 32 client sockets; admission is opportunistic (a slot is
+taken by whichever connection finds one free, `server/serving.rs` `admit`).
+Server rules that keep MCP use proportional to agents inside a call: no
+idle connection; one request at a time per server, including drains; a
+blocking read in steps of at most 30 s on fresh connections; pre-`hello`
+retry, best effort, within the call's deadline (§2.3).
 
-**Measurement (C1 change).** `daemon/status` gains `sockets: {limit,
-in_use, refused}`: `refused` counts connections closed for want of a slot
-since the daemon started. The roadmap's M1 test fills the slots and checks
-that a server's call waits and then succeeds when one frees; M3 and M5
-record the peak `in_use` of their live runs.
+**One assumed workload, not a bound.** One coordinator with a standalone
+server, children on Claude under the default `harness_processes.limit` of
+8, all waiting at once: about 8 + 2 sockets. The populations that add up
+independently: injected servers inside a call (per-turn routes: at most
+the configured `harness_processes.limit`, which a user can raise; Codex:
+the active turns on every Codex server key, with no admission cap per
+server; Codex's 32-turn figure is a qualification, not a limit, runtime
+§8); standalone servers inside a call (one per configured agent); CLI and
+SDK clients. Many Codex agents waiting at once, or a raised slot limit, can
+reach 32.
+
+**Measurement (C1 change in part A).** `daemon/status` gains `sockets:
+{limit, in_use, refused}`: `refused` counts connections closed for want of
+a slot since the daemon started. M1 tests contention; M3 and M5 record the
+peak `in_use` of their live runs. A refusal seen in normal use is the
+revisit trigger (decision record §7).
 
 ## 8. Per-adapter injection (part B)
 
 ### 8.1 Common
 
 - **C2 change.** The launch input gains `delegation: Option<{exe,
-  credential_file, tool_timeout_ms}>`; `exe` is the daemon's own executable
-  path resolved at daemon start. An adapter that receives it adds one MCP
-  server named **`via_session`** (a name distinct from a standalone server
-  the user may have called `via`) with command `exe` and arguments
-  `["mcp", "--credential-file", <path>]`, and nothing else: no environment,
-  no prompt text.
+  credential_file, server_name, tool_timeout_ms}>`; `exe` is the daemon's
+  own executable path resolved at daemon start. An adapter that receives
+  it adds one stdio MCP server named `server_name` with command `exe` and
+  arguments `["mcp", "--credential-file", <path>]`, and nothing else: no
+  environment, no prompt text.
+- **Server name: per session.** `via_<session id>` (for example
+  `via_s_7f3k9q2mzr4c`). User and project configuration cannot plausibly
+  define it in advance (60 random bits), so no vendor precedence rule has
+  to be qualified, and Claude's allow rule names exactly that server.
+  Agents find the tools by their descriptions, not by a fixed name.
 - **Capability.** Each route declares `params.delegation`: `native` where
-  §8.2–§8.5 inject it, `unsupported` with a reason elsewhere. Core refuses
-  `delegation: true` on an `unsupported` route (§6.2).
+  §8.2–§8.5 inject it, `unsupported` with a reason elsewhere.
 - **Inherited configuration.** Injection is not an inherited category and
   does not change any category's requested or effective state (C2 §6.2).
-- **Evidence.** When the vendor reports that the injected server did not
-  load (§8.2, §8.3), the turn's envelope and `status` carry the warning
-  `delegation_unavailable` with the vendor's reason; the turn is not
-  failed (the agent may not need to delegate).
-- **Process tree.** The injected server is the vendor's child, inside the
-  vendor's process group, so Host's group cleanup and leftover report cover
-  it as any tool child.
+- **Load failure after start** (the vendor reports the injected server did
+  not load): the warning `delegation_unavailable` with the vendor's reason
+  on the envelope and `status`; the turn runs (the agent may not need to
+  delegate). **Refusal at startup** (the vendor exits before its handshake
+  because of injection, §8.2): the turn fails as any pre-handshake exit.
+- **Process tree: unverified.** Whether the vendor starts the server in its
+  own process group is not documented (Claude documents only the signals
+  it sends a stdio server on disconnect). Host's group cleanup covers the
+  server only if it shares the vendor's group. M5 and M6 measure pid, pgid
+  and survival after normal completion, cancel, vendor crash and (Codex)
+  server retirement. A server outside the group is left for the leftover
+  report (C2 §4.2) and its credential is already revoked; if one is seen,
+  ownership of its cleanup is decided then.
 - **Reachability.** VIA injects only into vendors it launched (invariant
   11). The server reaches the daemon over the user-only Unix socket named
   in its credential file; on a sandboxed route the sandbox must allow that
-  connection (§8.3).
+  (§8.3).
 
 ### 8.2 Claude Code (`claude-cli`): first
 
 | Item | Mechanism | Status |
 |---|---|---|
-| Add a server per launch | `--mcp-config '<json>'` with `{"mcpServers":{"via_session":{"type":"stdio","command":…,"args":[…],"timeout":660000}}}`; "Load MCP servers from JSON files or strings" | **verified** (CLI reference) |
-| Tools present at the first turn | with `-p`, Claude waits for `--mcp-config` servers to connect, up to `MCP_TIMEOUT` (30 s), v2.1.221+ | **verified** (CLI reference) |
-| Tools callable under `dontAsk` | `--tools` does not affect MCP tools; add `mcp__via_session__*` to `--allowedTools` (allow globs need a literal `mcp__<server>__` prefix) | **verified** (CLI reference, permissions) |
-| MCP requested off (`--strict-mcp-config`) | "Only use MCP servers from `--mcp-config`": the injected server stays, the user's are excluded | **verified** (CLI reference) |
-| MCP on (default): user servers load alongside | the distinct name `via_session` leaves nothing to resolve against a user server called `via` (Claude merges same-named servers by scope precedence; how `--mcp-config` ranks is not documented); a user-configured standalone `via mcp` refuses under the guard (§2.2) | duplicate-by-name rule **verified** (MCP docs); `--mcp-config` rank **unverified** and avoided; guard is VIA's (L-A2) |
+| Add a server per launch | `--mcp-config '<json>'` with `{"mcpServers":{"via_s_…":{"type":"stdio","command":…,"args":[…],"timeout":660000}}}` | **verified** (CLI reference: JSON files or strings) |
+| Tools present at the first turn | with `-p`, Claude waits for `--mcp-config` servers, up to `MCP_TIMEOUT` (30 s), v2.1.221+; a server with a cached tool list skips the wait; waiting does not guarantee a connection | **verified** (CLI reference) |
+| Tools callable under `dontAsk` | `--tools` does not affect MCP tools; add `mcp__via_s_…__*` to `--allowedTools` (allow globs need a literal `mcp__<server>__` prefix) | **verified** (CLI reference, permissions) |
+| MCP requested off (`--strict-mcp-config`) | only `--mcp-config` servers load, so the injected one stays | **verified** (CLI reference) |
+| Handshake readback | today the check removes every `mcp__` tool only when MCP servers are not requested off (`claude/driver.rs` `LaunchFacts.mcp`, `claude/normalize.rs`); under MCP off the injected tools would fail it as `ReadbackDiffers("tools")`. M5 tracks the injected server separately: under MCP off, exactly the `mcp__<server_name>__` tools are allowed besides the expected set; with MCP on, as today | design (M5) |
+| Refusal cache | the recipe key (`claude/launch.rs` `recipe_key`) gains injection presence (not the per-session name), so a refusal caused by injection is cached only for injecting launches, and vice versa | design (M5) |
+| Managed MCP policy | with a deployed `managed-mcp.json`, Claude exits at startup on a workstation when given `--mcp-config` ("You cannot dynamically configure MCP servers when an enterprise MCP config is present"), and with `--strict-mcp-config` too | **verified** (managed-MCP docs). VIA never reads managed configuration (invariant 1), so it learns of this only by the exit: the turn fails `submit_failed` before acceptance, with `failure.data.reason: "vendor_exit_before_init"` and the stderr evidence file; the caller spawns without `delegation`. Managed policy is preserved. The same exit already applies to today's MCP-off switch |
 | `--restricted` mode | restricted "loads only managed settings and `--settings`"; whether `--mcp-config` servers still load is not stated | **unverified**: live check L-C2 |
-| Load failure visible | `system/init` lists `mcp_servers` with status and reports a skipped `--mcp-config` entry in `mcp_server_errors` | **verified** (MCP docs); VIA reads it for §8.1's warning |
-| Long calls | per-server `timeout` is the hard wall limit; stdio idle window 30 min; non-interactive runs do not auto-background calls | **verified** (MCP docs) |
-| Caller cannot override | `vendor_args` already reserves the `mcp*` and `allowed-tool*` prefixes (Claude packet §4) | **verified** (packet) |
-| Initialize era Claude speaks | not stated | **unverified**: live check L-A1 |
+| Load failure visible | `system/init` lists `mcp_servers` with status and reports a skipped `--mcp-config` entry in `mcp_server_errors` | **verified** (MCP docs) |
+| Long calls | per-server `timeout` is a hard wall limit; stdio idle window 30 min; §5.4 on backgrounding | **verified** (MCP docs) |
+| Caller cannot override | `vendor_args` reserves the `mcp*` and `allowed-tool*` prefixes | **verified** (Claude packet §4, `claude/plan.rs`) |
+| Initialize era Claude speaks | not stated | **unverified**: L-A1 |
 
 Bounds: the Claude route admits only `full` (C1 §4.2), so no sandbox stands
 between the server and the socket.
 
-### 8.3 Codex (`codex-app-server`): after probe P-C
+### 8.3 Codex (`codex-app-server`): only if probe P-C passes in full
 
 | Item | Mechanism | Status |
 |---|---|---|
-| Per-thread configuration | `thread/start` and `thread/resume` take `config: object` (free-form) | **verified** (app-server JSON schema generated by the installed binary) |
-| Server entry fields | `mcp_servers.<id>.command`, `args`, `env`, `cwd`, `tool_timeout_sec` (default 60), `startup_timeout_sec` (default 10), `default_tools_approval_mode` (`auto`, `prompt`, `writes`, `approve`), `required` | **verified** (Codex MCP docs and configuration reference) |
-| Entry VIA sends | `config: {"mcp_servers": {"via_session": {command, args, "tool_timeout_sec": 660, "default_tools_approval_mode": "approve"}}}` on every `thread/start` and `thread/resume` of the session | design |
-| A per-thread entry starts a server for that thread only, never for other threads on the same app-server | not documented | **unverified**: probe P-C1 |
-| The server can reach the daemon's Unix socket under `read_only` and `workspace_write` (`network: false`) | whether Codex sandboxes MCP server processes is not documented | **unverified**: probe P-C2 |
-| `approve` lets calls run under `approvalPolicy: "never"`, with no approval request | documented values only | **unverified**: probe P-C3 |
-| `thread/resume` applies the entry again after lane retirement | not documented | **unverified**: probe P-C4 |
-| Load failure visible | `mcpServer/startupStatus/updated` (seen live on 0.160.0, Codex packet §4) | per-thread shape **unverified**: P-C1 |
-| Server sharing | the entry is not a launch setting, so it stays out of `config_hash` (P11): sessions with and without delegation share a server | design |
+| Per-thread configuration | `thread/start` and `thread/resume` take `config: object` (free-form) | **verified** for 0.169.0 (schema generated by the installed binary); the checked version is 0.160.1, so P-C runs on the qualified version |
+| Server entry fields | `mcp_servers.<id>.command`, `args`, `env`, `cwd`, `tool_timeout_sec` (default 60), `startup_timeout_sec` (default 10), `default_tools_approval_mode` (`auto`, `prompt`, `writes`, `approve`), `required` | **verified** (Codex MCP docs, configuration reference) |
+| Entry VIA sends | `config: {"mcp_servers": {"via_s_…": {command, args, "tool_timeout_sec": 660, "default_tools_approval_mode": "approve"}}}` on every `thread/start` and `thread/resume` of the session, with that lane's credential path | design |
+| P-C1 per-thread isolation | the entry starts a server for that thread only; another thread on the same app-server neither sees its tools nor starts it | **unverified** |
+| P-C2 sandbox reachability | the server reaches a Unix socket under every bound Codex admits (`read_only`, `workspace_write` with `network:false`, `full`) | **unverified** |
+| P-C3 approval | `approve` runs calls under `approvalPolicy: "never"` with no approval request | **unverified** |
+| P-C4 re-application | `thread/resume` after lane retirement starts the server with the new entry (new credential path), and the old lane's server is gone or unusable | **unverified** |
+| Load failure visible | `mcpServer/startupStatus/updated` (seen live on 0.160.0, Codex packet §4) | per-thread shape **unverified** (P-C1) |
+| Server sharing | the entry is not a launch setting, so it stays out of `config_hash` (P11) | design |
 
-The checked Codex version is 0.160.1; the schema above came from the
-installed 0.169.0. P-C runs on the version qualified at the time.
+**Disposition.** Codex declares `params.delegation` `native` only if P-C1
+to P-C4 all pass, P-C2 for every bound Codex admits. Any failure keeps it
+`unsupported`, with the failing probe as the reason. Bound-sensitive
+support (for example `full` only) is not designed: it would need a
+bound-dependent check at spawn **and** at every resume, since a resume can
+change the bound (C1 §3.3). Revisit only if the owner wants it after a
+P-C2 failure.
 
-### 8.4 OpenCode (`opencode-serve`): refused
+### 8.4 OpenCode (`opencode-serve`): deferred, mechanism unverified
 
-`params.delegation`: `unsupported`, reason "one OpenCode server serves every
-VIA session and its MCP servers are server-wide". Evidence (docs): servers
-live under `mcp.servers` in configuration, and the server API adds them with
-`POST /mcp`, for the whole server; no per-session MCP server is documented.
-Per-session permission rules could hide other sessions' tools, but every
-session's credential would sit in one server's process tree, and VIA never
-calls OpenCode's MCP endpoints (OpenCode packet, OC12b). Revisit with a
-per-session mechanism.
+`params.delegation`: `unsupported`, reason "no per-session MCP server on
+OpenCode's shared server". Evidence (OpenCode V2 MCP docs): MCP servers
+come from configuration (`mcp.servers`); one OpenCode server can have many
+directories open, each connecting to every configured MCP server on its own
+(optionally pooled). Connections are per directory, not per session: two
+VIA sessions in one directory would share a server and a credential, and
+the configuration that defines servers is the project's or the server's,
+not a session's. The `POST /mcp` endpoint seen earlier is from the V1 API
+docs and is not evidence for the 2.x route VIA runs (2.0.22, 2.2.5). VIA
+never calls OpenCode's MCP endpoints (OpenCode packet, OC12b). Revisit with
+a documented per-session mechanism on the qualified 2.x version.
 
-### 8.5 Pi (`pi-rpc`): refused
+### 8.5 Pi (`pi-rpc`): deferred, owner decision
 
-`params.delegation`: `unsupported`, reason "Pi's MCP support is an
-extension; a per-launch server needs a VIA-written extension". Evidence:
-Pi 1.0.2's help (`-ne` disables built-in extensions, explicit `-e` paths
-still load) and Pi's docs (the built-in `mcp` extension reads `mcp.json` in
-the agent directory and trusted projects; a per-session server needs
-`pi.registerMcpServer` from an extension; default exposure is code mode).
-VIA's driver never writes Pi's private agent directory (Pi packet §4.2),
-and loading the built-in extension would load that directory's
-`mcp.json`. Revisit with an owner decision on shipping an extension file.
+`params.delegation`: `unsupported`, reason "per-launch MCP on Pi needs a
+VIA-shipped extension". Evidence: Pi 1.0.2's help (`-ne` disables
+discovered and built-in extensions; explicit `-e` paths still load) and
+Pi's docs (the built-in `mcp` extension; a per-session server is
+registered by an extension with `pi.registerMcpServer`; default exposure is
+code mode). A VIA-shipped extension file passed with `-e` would not need a
+write to Pi's private agent directory, but shipping and qualifying an
+extension (its code, the built-in `mcp` extension it needs, exposure,
+invariant 4's packaging) is a decision of its own. Revisit with that owner
+decision.
 
 ## 9. Versions
 
@@ -543,35 +759,35 @@ and loading the built-in extension would load that directory's
   binary's own version; a daemon of another version is `version_mismatch`
   (standalone: the CLI's idle-restart rule; injected: the error). All C1
   changes here are additive within v1 (C1 §1 "Evolution").
-- **MCP.** Negotiated per §2.1, independent of C1. Adding the 2026-07-28
-  revision later changes the handshake, not the tools.
-- **Tools.** Tool names and their meaning are stable. Changes are additive:
-  new optional input members, new result members, new tools. A change that
-  would break a caller gets a new tool name. Clients ignore unknown result
-  members, as C1 callers do.
+- **MCP.** Negotiated per §2.1, independent of C1.
+- **Tools.** Names and meaning are stable. Changes are additive: new
+  optional input members, new result members, new tools. A change that
+  would break a caller gets a new tool name.
 
 ## 10. Changes by layer
 
 | Layer | Part A (M1–M3) | Part B (M4–M6) |
 |---|---|---|
-| C1 | `daemon/status.sockets` | `spawn.delegation`; receipt and `status` `delegation`; `params.delegation`; handle check rule (§6.2); warning `delegation_unavailable` |
-| Core | none | credential registry, mint at lane open, revoke at lane end, auth rule |
-| Store | none | none: `delegation` is a member of the session's frozen `params` JSON (runtime §6 `sessions.params`); no column, table or index; v11 unchanged |
-| Runtime | socket counter | `<runtime>/mcp/` directory, its start sweep |
-| C2 / adapters | none | launch input `delegation`; Claude argv; Codex thread `config`; OpenCode and Pi declare `unsupported` |
-| CLI | `via mcp` subcommand | `--delegation` on `via spawn`; `via mcp --credential-file` |
+| C1 | `daemon/status.sockets` (the only one) | `spawn.delegation`; receipt and `status` `delegation`; `params.delegation`; credential authentication and the gate (§6.2); credential spawns omit `handle`; credential steers need `op_key`; warning `delegation_unavailable` |
+| Core | none | the delegation gate, mint at lane open, revoke at lane end, Core-minted child handles |
+| Store | none | none: `delegation` is a member of the session's frozen `params` JSON (absent = `false`); no column, table or index; v11 unchanged |
+| Runtime | socket counter | `<runtime>/mcp/` directory and its start sweep |
+| C2 / adapters | none | launch input `delegation`; Claude argv, handshake readback and refusal key; Codex thread `config` if P-C passes; OpenCode and Pi declare `unsupported` |
+| CLI | `via mcp` (standalone) | `--delegation` on `via spawn`; `via mcp --credential-file` |
 
 ## 11. Limitations
 
 - Same-user processes can read handles and credential files (§6.5).
+- The standalone guard is a heuristic with named gaps (§2.4).
 - The read scope is applied by the server only (§6.3).
-- A keyed `delegate` retried after its lane rotated is `idempotency_conflict`
-  (§6.4).
+- Injected keyed repeats replay only within a lane (§6.4).
 - No capacity reservation for waiting parents (§5.5).
-- OpenCode and Pi agents cannot be injected (§8.4, §8.5).
+- Socket admission is not fair; retry is best effort (§2.3, §7).
+- OpenCode and Pi agents cannot be injected (§8.4, §8.5); Codex only after
+  P-C.
+- Claude under a deployed managed MCP configuration cannot run a
+  delegation session (§8.2).
 - `initialize`-era MCP only (§2.1).
-- The standalone guard reads parent pids on Linux; macOS needs its own
-  process-table read when macOS ships (invariant 7).
 - An injected server whose binary was replaced on disk after the daemon
   started answers `version_mismatch` until the daemon restarts.
 
@@ -582,9 +798,9 @@ Haiku, Codex `gpt-6-luna`.
 
 | Id | Check | Slice |
 |---|---|---|
-| L-A1 | Claude Code (`claude -p --mcp-config`) and Codex (`-c mcp_servers.via…` on `codex exec`) as clients of a standalone server on a root: `initialize` version each sends, tool listing, a `delegate`, `wait` past 60 s with progress, `mailbox` ack, `close` of the child; peak `sockets.in_use` | M3 |
-| L-A2 | The guard: a VIA-spawned Claude child whose user configuration lists a standalone `via mcp` gets `not_authorized` from it | M3 |
-| L-C1 | Injected Claude parent (depth 1, `max_depth` 2) delegates a Claude child, waits in its turn, reads the result; credential absent from the vendor transcript, VIA's evidence folder and Store | M5 |
+| L-A1 | Claude Code (`claude -p --mcp-config`) and Codex (`codex exec -c mcp_servers.via…`) as clients of a standalone server on a root: the `initialize` version each sends (or a `server/discover` probe), tool listing, a `delegate`, `wait` past 60 s with progress, `mailbox` ack, `close` of the child; peak `sockets.in_use`; tool-description token cost | M3 |
+| L-A2 | The guard: a VIA-spawned Claude child and a Codex child whose user configuration lists a standalone `via mcp` get `not_authorized`; record which rule fired (marker or ancestry), which tells whether each vendor passes the marker | M3 |
+| L-C1 | Injected Claude parent (depth 1, `max_depth` 2) delegates a Claude child, waits in its turn, reads the result; credential absent from the vendor transcript, VIA's evidence folder and the Store; the server's pid, pgid and survival after normal end, cancel and a killed vendor | M5 |
 | L-C2 | The same under `harnesses.claude.restricted` and with MCP requested off | M5 |
 | P-C1–P-C4 | Codex per-thread server, sandbox reachability per bound, `approve` under `never`, re-application at `thread/resume` (§8.3) | probe before M6 |
-| L-X1 | Injected Codex parent delegates a Codex child in `full` and each limited bound that P-C2 admits | M6 |
+| L-X1 | Injected Codex parent delegates a Codex child in each admitted bound; the server's pgid and survival after server retirement | M6 |
