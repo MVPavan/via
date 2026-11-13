@@ -1,7 +1,7 @@
 # Worktrees: caller recipe now, VIA provisioning decided at the MCP checkpoint
 
-Status: **proposed, pending the owner** (bead via-4yf, design pass; revision
-r1 after a critical review). It defers plan §7.2 item 8 (the "workspace
+Status: **proposed, pending the owner** (bead via-4yf, design pass; revisions
+r1 and r2 after critical reviews). It defers plan §7.2 item 8 (the "workspace
 lease") to an explicit checkpoint. That departs from the approved
 next-phase plan, so it needs the owner (§8 Q1). No spec or roadmap is
 written, because nothing is recommended for building yet. §9 scopes the
@@ -50,7 +50,7 @@ means the claim was not checked.
 | F4 | `git worktree add` runs the `post-checkout` hook. If the hook fails, `add` exits 1 but **keeps** the finished worktree and branch. | probe |
 | F5 | Killing `add` during checkout leaves an entry `locked initializing` plus the branch. `git worktree prune` does **not** remove the entry, and rerunning `add -b` fails with "branch already exists". | probe (a slow smudge filter, then SIGKILL) |
 | F6 | `add -b B P` with an existing non-empty `P` fails but **leaves branch `B` created**. An existing *empty* `P` is accepted. A missing ref leaves nothing. | probe |
-| F7 | Checkout runs the smudge and process filters (for example LFS). A filter child **outlives** a SIGKILL of git. `-c core.hooksPath=/dev/null` does not disable filters. Overriding a filter with an empty `smudge` and `required=false` checks out the raw blob. With `required` left `true`, it fails. | probe |
+| F7 | Checkout runs the smudge and process filters (for example LFS). A filter child **outlives** a SIGKILL of git. `-c core.hooksPath=/dev/null` does not disable filters. With **no `process` filter configured**, overriding the filter with an empty `smudge` and `required=false` checks out the raw blob; with `required` left `true`, the add fails. A configured `process` filter takes precedence over `smudge`, so it must be cleared too. That last point comes from git's documentation and was not probed. | probe; gitattributes(5) |
 | F8 | `git worktree remove` without `--force` deletes ignored files with exit 0. With `status.showUntrackedFiles=no` (repository config or `-c`), it also **deletes untracked files**. `-c status.showUntrackedFiles=all` on the command restores the refusal. | probe |
 | F9 | VIA runs no git today. Host supervises process groups whose owners are turns or shared servers (runtime §5; Store anchors). | code search; `crates/via-store/src/lib.rs` |
 | F10 | An auto-started daemon's environment is cleared to `VIA_STATE_DIR`, `VIA_RUNTIME_DIR` and the `BOOTSTRAP_ENV` names. The caller's `GIT_*` settings do not reach it. A daemon started by hand keeps its own environment. | `crates/via-cli/src/client.rs` `spawn_daemon`; `crates/via-adapters/src/config.rs` |
@@ -154,8 +154,17 @@ covers the observed needs.
 `--ceiling-allow-dir` when the ceiling is `workspace_write`), `$BASE` and
 `$TARGET` are the coordinator's. Each function returns non-zero at the
 first failed step, and nothing after it runs. Do not spawn the writer
-unless `make_worktree` returned 0. Tested against a rerun, a locked
-worktree, a leftover branch, a foreign directory and a wrong branch.
+unless `make_worktree` returned 0. The lock check reads the worktree's own
+git directory (`locked`), so it needs no parsing of `git worktree list`.
+Tested with spaces in every path, against:
+
+- a rerun;
+- a worktree locked by hand;
+- the `initializing` lock left by a killed `add`;
+- a leftover branch;
+- an unrelated directory;
+- the main checkout reached through a symlink;
+- a wrong branch.
 
 ```bash
 stop() { echo "STOP: $*" >&2; return 1; }
@@ -166,6 +175,7 @@ pin_base() {
 }
 # Per writer: sets WORKTREE and BRANCH; returns non-zero unless the worktree is ready.
 make_worktree() {
+  local gitdir
   WORKTREE="$WORKTREES/$TASK"; BRANCH="wt/$RUN_ID-$TASK"
   if [ ! -e "$WORKTREE" ]; then
     if git -C "$REPO" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
@@ -174,12 +184,14 @@ make_worktree() {
     git -C "$REPO" worktree add -b "$BRANCH" "$WORKTREE" "$BASE_SHA" \
       || { stop "worktree add failed: inspect $WORKTREE and $BRANCH before retrying"; return 1; }
   fi
-  # This repository's worktree, on this branch, from this base, and not half-made.
-  [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON" ] \
+  # This repository's linked worktree, on this branch, from this base, and not locked
+  # (a killed add leaves `locked` in the worktree's own git directory).
+  gitdir=$(git -C "$WORKTREE" rev-parse --absolute-git-dir) \
+    && [ "$gitdir" != "$COMMON" ] \
+    && [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON" ] \
+    && [ ! -e "$gitdir/locked" ] \
     && [ "$(git -C "$WORKTREE" symbolic-ref -q --short HEAD)" = "$BRANCH" ] \
     && git -C "$REPO" merge-base --is-ancestor "$BASE_SHA" "$BRANCH" \
-    && [ -z "$(git -C "$REPO" worktree list --porcelain \
-          | awk -v p="$WORKTREE" '$1=="worktree"{w=($2==p)} w&&$1=="locked"{print}')" ] \
     || { stop "$WORKTREE is not this task's finished worktree"; return 1; }
 }
 ```
@@ -194,9 +206,12 @@ make_worktree() {
     `git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET"`;
   - the session's close shows `cleanup: quiescent` with no `leftovers`;
   - an inventory has been shown to the user. Run
-    `git -C "$WORKTREE" -c status.showUntrackedFiles=all status --porcelain --ignored=matching`.
-    In its output, `??` is untracked and `!!` is ignored; copy out any
-    report or evidence first.
+    `git -C "$WORKTREE" -c status.showUntrackedFiles=all status --porcelain --untracked-files=all --ignored=traditional`.
+    It lists every untracked file (`??`) and every ignored file, including
+    files inside ignored directories such as `scratchpad/` (`!!`). Tested;
+    `--ignored=matching` would list only the directory. Build output makes
+    the list long: save it to a file and summarise it by directory for the
+    user. Copy out any report or evidence first.
 
   Then run
   `git -C "$REPO" -c status.showUntrackedFiles=all worktree remove "$WORKTREE"`
@@ -209,21 +224,47 @@ make_worktree() {
 **Checkpoint: acceptance of the MCP design (via-o7k).** Representative
 scenario, which that design's acceptance answers:
 
-> A root with a `workspace_write` ceiling whose `--ceiling-allow-dir` is
-> `$WORKTREES`, `max_depth 2`. A Codex coordinator agent at depth 1,
-> `workspace_write`, cwd `$REPO`. Over MCP it delegates two Codex writers,
-> each needing its own worktree under `$WORKTREES` from one base commit.
+> **Layout.** Two sibling directories under `/work/proj`:
+> - `/work/proj/repo` is the main checkout; its common git directory is
+>   `/work/proj/repo/.git`.
+> - `/work/proj/worktrees` holds the writers' worktrees.
+>
+> **Root.** `--ceiling-bound workspace_write --ceiling-allow-dir /work/proj/repo
+> --ceiling-allow-dir /work/proj/worktrees`, no network, `max_depth 2`.
+>
+> **Parent** (depth 1). Codex `workspace_write`, `cwd /work/proj/repo`,
+> `extra_write_dirs ["/work/proj/worktrees"]`, no network.
+>
+> **Writers** (depth 2, two of them). Codex `workspace_write`,
+> `cwd /work/proj/worktrees/<task>`, no extra write dirs, no network. Each
+> needs its own worktree from one base commit.
+>
+> **Admission (C1 §4.3).**
+> - The parent's write roots, its cwd and `/work/proj/worktrees`, each lie
+>   inside a ceiling directory.
+> - Each writer's cwd lies inside the parent's `/work/proj/worktrees` and
+>   inside the ceiling's.
+> - Modes and network are equal or narrower.
+>
+> Every spawn is therefore admitted. The checkpoint test confirms this
+> first, with pre-created destinations, before it tests provisioning. The
+> common `.git` lies inside the parent's cwd, so this bound already grants
+> the parent every path that `git worktree add` writes (F3).
 
-**Decision rule:**
+**Decision rule.** It judges provisioning only inside the authority the
+scenario grants. A probe that adds authority (a wider bound, another write
+root, `full`) is recorded, but it does not decide.
 - **Build §9** only if all of these hold:
-  - the accepted MCP design admits that parent;
-  - Q4 shows that it cannot create the worktrees inside its own bound,
-    even with the common `.git` in its write roots;
+  - the accepted MCP design admits the scenario;
+  - Q4 shows that the parent, inside exactly this bound, cannot run
+    `git worktree add` for a writer, for example because Codex's sandbox
+    protects `.git` beneath a writable root;
   - the design offers no pre-provisioning instead (the root's caller
     creating the destinations before delegation and naming them in the
     brief).
-- **Stay deferred** if the parent is full-bound (F11), if pre-provisioning
-  is accepted, or if Q4 passes.
+- **Stay deferred** if the MCP design gives such parents only `full`
+  bounds (F11), if pre-provisioning is accepted, or if the parent succeeds
+  inside exactly this bound.
 
 The subscription design records its own MCP checkpoint (via-3ew).
 
@@ -259,11 +300,15 @@ changes. It closes the gaps in the r0 recipe that the review found.
 never deletion), not the lease.** **Recommendation: wait for the
 checkpoint.** If built, it needs its own spec and roadmap first.
 
-**Q4. Run the live check now: can a Codex `workspace_write` agent commit
-from a linked worktree, and run `git worktree add`, with and without the
-common `.git` in `--allow-dir`?** **Recommendation: yes, before the
-checkpoint,** with the live-check model. It decides both the skill's commit
-rule and §7's decision rule.
+**Q4. Run the live check now, inside the bounds of §7's scenario layout:**
+- (a) can the parent run `git worktree add` for a writer;
+- (b) can a writer commit, first with its scenario bound, then with
+  `--allow-dir /work/proj/repo/.git`, which is still inside the ceiling and
+  the parent's write roots, so it is authority the caller may grant?
+
+Only (a), inside exactly the scenario bound, feeds §7's decision rule; (b)
+sets the skill's commit rule. **Recommendation: yes, before the
+checkpoint,** with the live-check model.
 
 **Q5. Naming.** "Lease" implies that VIA reclaims the worktree, and every
 option here rules that out. **Recommendation:** call it a **provisioned
@@ -286,7 +331,7 @@ branch or a file.
 - At receipt the session's effective `cwd` is `path`.
 - Provisioning runs after the receipt, before the first launch, as part of
   turn 1's dispatch. The receipt is therefore the durable intent.
-- Later turns find the worktree in place.
+- What later turns find depends on open requirement R2 below.
 
 **Authority.** Provisioning writes three places:
 - the destination;
@@ -337,14 +382,13 @@ Bounds authorize none of these today (F2). Rules:
     which VIA never removes.
 - **Restart** with turn 1 in provisioning: inspect the git state against the
   receipt's facts.
-  - Complete (F4: a hook can fail after checkout completes; hooks are off,
-    so this means checkout finished): launch as a queued turn would. No
-    prompt was ever sent, so the never-resend rule (C1 §7.5) is not
-    involved.
   - `initializing`-locked or otherwise partial (F5): fail the turn
     `provision_failed` with `reason: partial`.
-- A keyed retry replays the stored receipt. A different key never adopts
-  an existing path or branch.
+  - Proving that provisioning completed is open requirement R3. Until it is
+    solved, a restart fails the turn and keeps the worktree, and never
+    launches.
+- A keyed retry replays the stored receipt. Keeping two requests from
+  claiming one destination or branch is open requirement R1.
 
 **Supervision.**
 - Git runs under Host as a new anchor owner kind (provisioning, owned by
@@ -359,6 +403,29 @@ Bounds authorize none of these today (F2). Rules:
 - Whether the anchors table needs a new owner kind, and so schema v12
   rather than v11, is a spec question. Assuming the owner's daily Store
   already migrated to v11 is an inference, not verified.
+
+**Open requirements a future spec must solve** (from the r2 review; not
+designed here; they apply only if this is ever built):
+
+- **R1. Exclusive reservation.** Two requests with different keys can both
+  pass the absent-path and absent-branch prechecks and both commit
+  receipts before either dispatches. The spec must reserve the canonical
+  destination and the repository and branch pair atomically across
+  provisioning intents, or refuse competing claims, including during
+  recovery.
+- **R2. Provisioning gates every launch.**
+  - No agent launch of any turn of the session until provisioning has
+    succeeded.
+  - The spec must also say what happens to queued successors and to later
+    `resume` calls after provisioning fails or is cancelled: C1 §7.3 allows
+    successors after a terminal failure, and a resume reuses the frozen
+    `cwd`.
+- **R3. Proof of completion.** An expected HEAD with no lock does not prove
+  checkout finished: git sets HEAD before checkout and removes the
+  `initializing` lock on a checkout failure, before its own cleanup, so a
+  crash between the two leaves an unlocked, incomplete worktree. The spec
+  needs durable evidence of success, or an independent completeness check.
+  Otherwise it keeps the worktree, fails, and never launches.
 
 **Not in scope:** removal, handoff of a session into another worktree, and
 setup scripts.
