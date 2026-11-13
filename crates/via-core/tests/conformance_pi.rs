@@ -3037,19 +3037,34 @@ fn pi_eof_is_stop() {
     check_built("pi_eof_is_stop", &replay, &expect, Knobs::default()).unwrap();
 }
 
+/// A leftover report naming the fake's one escaped `sleep`, by its
+/// recorded identity (`escapee`). `incomplete` is not
+/// stated: an unrelated same-uid process caught mid-`execve` refuses its
+/// environment, which marks a real scan incomplete on a busy host (runtime
+/// §5); Host's unit tests pin a quiet scan's completeness.
+fn one_escapee() -> Value {
+    json!({"scope": "turn", "processes": [{"comm": "sleep", "escapee": true}], "total": 1})
+}
+
+/// A leftover scan that found nothing (`incomplete` as [`one_escapee`]).
+fn no_leftovers() -> Value {
+    json!({"scope": "turn", "processes": [], "total": 0})
+}
+
 /// `pi_signals_cleanup` (packet §7.2-7.3): the daemon force stops Pi's
 /// group with `SIGTERM` (the fake takes it and exits 143, as Pi's handler
 /// does; a `SIGINT` would fail the replay); a startup that never answers
-/// is bounded by the turn's deadline and the group stop. Escaped tools are
-/// not checked here: no leftover scan is implemented yet (via-daz), so
-/// envelopes carry `leftovers: null`; the launch environment carries Host's
-/// marker such a scan would find, which the launch recipe's unit tests pin.
+/// is bounded by the turn's deadline and the group stop. A tool that left
+/// the group (a `setsid` escapee) outlives the group stop and is reported
+/// by Host's leftover scan on the turn's end (via-daz); the silent
+/// startup's scan finds nothing.
 #[test]
 fn pi_signals_cleanup() {
     let mut steps = handshake(&State::default());
     steps.extend(prompt("Run sleep 30 with bash."));
     steps.extend(echo("Run sleep 30 with bash."));
     steps.extend(tool_call(&canonical_usage()));
+    steps.push(json!({"spawn_escapee": {"ms": 15_000}}));
     steps.push(json!({"await_signal": {"signal": "SIGTERM"}}));
     steps.push(json!({"exit": {"code": 143, "stderr": ""}}));
     let gate = steps.len() - 1;
@@ -3063,6 +3078,7 @@ fn pi_signals_cleanup() {
     wanted["final_text"] = Value::Null;
     wanted["error"] = json!("force_stop");
     wanted["exit"] = json!({"code": 143, "signal": null});
+    wanted["leftovers"] = one_escapee();
     unset(&mut wanted, "usage");
     let expect = case(
         "pi_signals_force",
@@ -3088,6 +3104,7 @@ fn pi_signals_cleanup() {
     );
     let mut wanted = unaccepted(None, Some("deadline"), Some(143));
     wanted["group_absent"] = json!(true);
+    wanted["leftovers"] = no_leftovers();
     let mut turn = turn("Say READY.", wanted);
     turn["deadlines"] = json!({"wall_ms": 1_500, "idle_ms": 1_500});
     let expect = case("pi_signals_silent_startup", 1, vec![turn]);
@@ -3098,6 +3115,118 @@ fn pi_signals_cleanup() {
         Knobs::default(),
     )
     .unwrap();
+}
+
+/// C1 `leftovers` on a completed turn (via-daz): Host's scan runs once the
+/// process closed, so a clean turn reports an empty scan, and a
+/// tool that left Pi's group (a `setsid` escapee, which the group's
+/// cleanup cannot reach) and outlives the turn is reported.
+#[test]
+fn pi_leftovers_reported() {
+    let steps = completed_steps(&State::default(), "Say READY.", "READY");
+    let replay = single(
+        "synthetic (via-daz): a clean turn",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut wanted = completed(1, "READY");
+    wanted["leftovers"] = no_leftovers();
+    let expect = case("pi_leftovers_clean", 1, vec![turn("Say READY.", wanted)]);
+    check_built("pi_leftovers_clean", &replay, &expect, Knobs::default()).unwrap();
+    let mut steps = completed_steps(&State::default(), "Say READY.", "READY");
+    // Before the run's end: the tool's escapee lives on past the turn.
+    let settled = steps.len() - 2;
+    steps.insert(settled, json!({"spawn_escapee": {"ms": 15_000}}));
+    let replay = single(
+        "synthetic (via-daz): an escapee outlives the turn",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut wanted = completed(1, "READY");
+    wanted["leftovers"] = one_escapee();
+    let expect = case("pi_leftovers_escapee", 1, vec![turn("Say READY.", wanted)]);
+    check_built("pi_leftovers_escapee", &replay, &expect, Knobs::default()).unwrap();
+}
+
+/// Review r1 #1 (via-daz): the daemon force raised while the turn's
+/// leftover scan runs (`routes.leftovers.scan` held) decides the outcome,
+/// as one raised before the close does: a completed turn and a failed one
+/// (EOF mid-run) both end `force_stop`, keeping their process evidence and
+/// their leftover report.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn pi_force_during_leftover_scan() {
+    const TOKEN: &str = "pi-force-in-scan-token";
+    own_process("pi_force_during_leftover_scan");
+    let root = tempfile::tempdir().unwrap();
+    let points = root.path().join("points");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&points)
+            .unwrap();
+    }
+    via_store::failpoint::activate(&points, TOKEN).unwrap();
+    let arm = |hit: u64| {
+        std::fs::write(
+            points.join("routes.leftovers.scan.json"),
+            json!({"token": TOKEN, "occurrence": hit, "action": "pause"}).to_string(),
+        )
+        .unwrap();
+    };
+    arm(1);
+    let replay = single(
+        "synthetic (via-daz r1 #1): a completed turn, forced in its scan",
+        argv(Argv::default()),
+        completed_steps(&State::default(), "Say READY.", "READY"),
+    );
+    let mut wanted = completed(1, "READY");
+    wanted["error"] = json!("force_stop");
+    wanted["exit"] = json!({"code": 0, "signal": null});
+    wanted["leftovers"] = no_leftovers();
+    let expect = case("pi_force_in_scan_ok", 1, vec![turn("Say READY.", wanted)]);
+    let knobs = Knobs {
+        force_on: Some("scan 1"),
+        ..Knobs::default()
+    };
+    check_built("pi_force_in_scan_ok", &replay, &expect, knobs).unwrap();
+    arm(2);
+    let mut steps = handshake(&State::default());
+    steps.extend(prompt("Say READY."));
+    steps.extend(echo("Say READY."));
+    steps.push(update(json!({"type": "text_start", "contentIndex": 0})));
+    steps.push(json!({"exit": {"code": 0, "stderr": ""}}));
+    let replay = single(
+        "synthetic (via-daz r1 #1): EOF mid-run, forced in its scan",
+        argv(Argv::default()),
+        steps,
+    );
+    let mut wanted = completed(1, "");
+    wanted["terminal"] = Value::Null;
+    wanted["final_text"] = Value::Null;
+    wanted["error"] = json!("force_stop");
+    wanted["exit"] = json!({"code": 0, "signal": null});
+    wanted["leftovers"] = no_leftovers();
+    unset(&mut wanted, "usage");
+    let expect = case(
+        "pi_force_in_scan_failed",
+        1,
+        vec![turn("Say READY.", wanted)],
+    );
+    let knobs = Knobs {
+        force_on: Some("scan 2"),
+        ..Knobs::default()
+    };
+    check_built("pi_force_in_scan_failed", &replay, &expect, knobs).unwrap();
+    for hit in [1, 2] {
+        assert!(
+            points
+                .join(format!("routes.leftovers.scan.{hit}.ack"))
+                .exists(),
+            "scan {hit} was never held"
+        );
+    }
 }
 
 /// Progress records that overfill the session channel (1,024 items),

@@ -900,7 +900,11 @@ impl Ended {
             terminal,
             refused,
             abort,
+            leftovers,
         } = routed;
+        // Host's scan once the process closed, on every outcome (C1
+        // `leftovers`); `None` only when no connection opened.
+        let leftovers: Option<crate::LeftoverReport> = leftovers.map(Into::into);
         let turn = self.turn;
         let vendor = handshake
             .as_ref()
@@ -921,7 +925,7 @@ impl Ended {
             aggregate: None,
             terminal: None,
             instance: None,
-            leftovers: None,
+            leftovers: leftovers.clone(),
             outcome: Err(AdapterError::Rejected {
                 reason,
                 evidence: evidence_of(&outcome),
@@ -937,7 +941,7 @@ impl Ended {
                     aggregate: None,
                     terminal: None,
                     instance: None,
-                    leftovers: None,
+                    leftovers: leftovers.clone(),
                     outcome: Err(AdapterError::ResumeMismatch {
                         evidence: TurnEvidence::of_failure(failure),
                     }),
@@ -973,7 +977,7 @@ impl Ended {
             aggregate: None,
             terminal,
             instance: None,
-            leftovers: None,
+            leftovers,
             outcome: routed,
         };
         // The all-null aggregate on the terminal, else on the end (C2 §5,

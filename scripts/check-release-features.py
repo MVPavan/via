@@ -178,10 +178,12 @@ POINTS = [
     "store.commit.corrupt.acceptance",
     # S1-runtime2 fix round 2: corruption on the terminal write; the
     # terminal read-back held after the latch's phase one; Route's late
-    # path entered with the terminal held.
+    # path entered with the terminal held; the per-turn leftover scan held
+    # before its first read (via-daz).
     "store.commit.corrupt.terminal",
     "core.terminal.read_back",
     "routes.late.entered",
+    "routes.leftovers.scan",
     # ocrouteA3 (OpenCode): the launch task's managed-directory job.
     "adapters.opencode.prepare",
     # x.3.2 C3 (C2 §5): the Claude adapter's refusal-cache clock.

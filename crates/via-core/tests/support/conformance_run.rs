@@ -61,6 +61,39 @@ use crate::conformance_drive::{Pure, refusal_name};
 mod fake_signal;
 use crate::conformance_expect::{TurnOutcome, replay_exit};
 
+/// Marks each reported leftover process `escapee: true` when it is one of
+/// `escapees` (same pid, still live with the recorded start ticks), else
+/// `false`: an expectation states which it reports.
+fn mark_escapees(outcome: &mut TurnOutcome, escapees: &[fake_signal::Escapee]) {
+    let Some(processes) = outcome
+        .leftovers
+        .as_mut()
+        .and_then(|report| report["processes"].as_array_mut())
+    else {
+        return;
+    };
+    for process in processes {
+        let pid = process["pid"].as_u64();
+        let own = escapees
+            .iter()
+            .any(|escapee| Some(u64::from(escapee.pid)) == pid && escapee.is_live());
+        process["escapee"] = json!(own);
+    }
+}
+
+/// Whether `path` appears within [`FIXTURE_WAIT`].
+#[cfg(feature = "test-failpoints")]
+async fn until_file(path: &Path) -> bool {
+    let started = tokio::time::Instant::now();
+    while !path.exists() {
+        if started.elapsed() > FIXTURE_WAIT {
+            return false;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    true
+}
+
 /// The wall of a turn whose case states no deadline.
 const WALL: Duration = Duration::from_secs(30);
 /// C1 P7's tool-grace window when a turn states none.
@@ -106,7 +139,10 @@ pub(crate) struct Knobs {
     /// stalls past the driver's stall bound.
     pub(crate) stall_consumer: bool,
     /// The daemon force is set once the fake logs this progress line (for
-    /// example `at 5 launch 1`).
+    /// example `at 5 launch 1`); or, as `scan <n>`, once Route holds the
+    /// case's `n`th leftover scan (`routes.leftovers.scan`, armed `pause`
+    /// by the test in the active failpoint directory), which is then
+    /// released (via-daz review r1 #1).
     pub(crate) force_on: Option<&'static str>,
     /// Core takes no observation for this long after the turn starts.
     pub(crate) hold_for: Option<Duration>,
@@ -933,6 +969,14 @@ impl<'a> Run<'a> {
             return Ok(abandoned(&observed.borrow(), session, steer, gates?));
         };
         let mut outcome = Self::outcome(&end, session, &observed.borrow());
+        // A reported process is the case's own escapee only when it is one
+        // the fake recorded, still live under that identity; then every
+        // recorded escapee is stopped by that identity, reported or not.
+        let escapees = fake_signal::escapees(&self.pure.case_file("progress"));
+        mark_escapees(&mut outcome, &escapees);
+        for escapee in escapees {
+            escapee.stop()?;
+        }
         outcome.group_absent = self.group_absent(&session.id, number).await?;
         outcome.steer = steer;
         outcome.gates = gates?;
@@ -1037,9 +1081,17 @@ impl<'a> Run<'a> {
         mut ended: watch::Receiver<bool>,
     ) {
         let forcing = async {
-            if let Some(line) = self.knobs.force_on
-                && self.until_progress(line).await.is_ok()
-            {
+            let Some(line) = self.knobs.force_on else {
+                return;
+            };
+            if let Some(hit) = line.strip_prefix("scan ") {
+                // Without the failpoint controller nothing is held, so
+                // nothing is forced.
+                #[cfg(feature = "test-failpoints")]
+                self.force_in_scan(hit, force).await;
+                #[cfg(not(feature = "test-failpoints"))]
+                let _ = hit;
+            } else if self.until_progress(line).await.is_ok() {
                 force.send_replace(Some(tokio::time::Instant::now()));
             }
         };
@@ -1063,6 +1115,24 @@ impl<'a> Run<'a> {
         tokio::select! {
             ((), ()) = async { tokio::join!(forcing, stopping) } => {}
             _ = ended.wait_for(|ended| *ended) => {}
+        }
+    }
+
+    /// [`Knobs::force_on`]'s `scan <hit>`: once Route acknowledges holding
+    /// the leftover scan's occurrence `hit`, sets the force and releases
+    /// the scan.
+    #[cfg(feature = "test-failpoints")]
+    async fn force_in_scan(&self, hit: &str, force: &watch::Sender<Option<tokio::time::Instant>>) {
+        if let Some((points, _)) = via_store::failpoint::activation()
+            && until_file(&points.join(format!("routes.leftovers.scan.{hit}.ack"))).await
+        {
+            force.send_replace(Some(tokio::time::Instant::now()));
+            // A release that cannot be written leaves the scan held: the
+            // case then fails at its own bound.
+            let _ = fs::write(
+                points.join(format!("routes.leftovers.scan.{hit}.release")),
+                b"",
+            );
         }
     }
 
@@ -1573,6 +1643,23 @@ impl<'a> Run<'a> {
             .exit
             .map(|exit| json!({"code": exit.code, "signal": exit.signal}));
         outcome.journal_uncertain = evidence.journal_uncertain;
+        outcome.leftovers = end.leftovers.as_ref().map(|report| {
+            let processes: Vec<Value> = report
+                .processes
+                .iter()
+                .map(|process| {
+                    json!({"pid": process.pid, "comm": process.comm,
+                        "started_at": process.started_at})
+                })
+                .collect();
+            let scope = match report.scope {
+                via_adapters::observation::LeftoverScope::Turn => "turn",
+                via_adapters::observation::LeftoverScope::Server => "server",
+            };
+            json!({"scope": scope,
+                "processes": processes, "total": report.total,
+                "incomplete": report.incomplete})
+        });
         outcome
     }
 

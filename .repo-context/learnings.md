@@ -156,3 +156,14 @@ in the design record (`docs/`), not here.
   does not stop the `git push` after it, which then publishes the previous
   head (Codex and Claude fix merges, 2026-10-06: the Codex merge went out
   ahead of the Claude merge's commit).
+- Procfs tests against a fake `/proc` tree can hide link semantics: on Linux
+  `/proc/mounts` is a link to `self/mounts`, so a no-follow open of it fails
+  and Host's leftover scan reported every real scan `incomplete` until
+  via-daz read `self/mounts`. Pin procfs reads with one check against the
+  real `/proc` too. A real scan can still be `incomplete` on a busy host: a
+  same-uid process caught mid-`execve` refuses its `environ` (`EACCES`), so
+  end-to-end tests assert the report's content, not `incomplete: false`.
+- The via-core conformance tests run Host's anchor from `target/debug/via`.
+  In a fresh worktree, build the workspace first (`cargo build --workspace`
+  or a workspace nextest run): with no `via` binary every driven case fails
+  fast with `1 uncertain anchors` (via-daz, 2026-11-13).

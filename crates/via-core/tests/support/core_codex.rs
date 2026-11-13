@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use via_core::{AdapterConfig, BootstrapEnv};
 
 #[path = "fake_signal.rs"]
+#[expect(dead_code, reason = "shared support; this file uses its gate only")]
 mod fake_signal;
 
 /// The session cwd every Codex fixture recorded.

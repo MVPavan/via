@@ -7,6 +7,8 @@
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses its probe only")]
 mod daemon;
+#[path = "support/escapee.rs"]
+mod escapee;
 #[path = "support/evidenced.rs"]
 #[expect(
     dead_code,
@@ -1551,6 +1553,149 @@ fn s_launch_pi_keyed_steer_replays_its_outcome() -> TestResult {
         check(replayed == refused, || {
             format!("after the restart, {replayed:?} is not the stored {refused:?}")
         })?;
+        nothing_left(&sandbox, &[&pi], Instant::now() + Duration::from_secs(15))
+    })
+}
+
+/// A replaying `pi --mode rpc` lifetime: the handshake reading back the
+/// launched session, then a run that answers `ok` and settles. With
+/// `escapee`, a tool child leaves Pi's group (as a `setsid` escapee) and
+/// outlives the turn before the run settles.
+fn pi_completed_turn(escapee: bool) -> Value {
+    let usage = json!({"input": 80, "output": 10, "cacheRead": 20, "cacheWrite": 0,
+        "reasoning": 0, "totalTokens": 110, "cost": {"total": 0.5}});
+    let emit = |record: Value| pi_line(&record, &[]);
+    let expect =
+        |line: Value, name: &str| json!({"expect": {"line": line, "capture": {name: "/id"}}});
+    let reply = |name: &str, command: &str, data: Value| {
+        pi_line(
+            &json!({"id": format!("@{name}@"), "type": "response", "command": command,
+                "success": true, "data": data}),
+            &[name],
+        )
+    };
+    let user = json!({"role": "user", "content": [{"type": "text", "text": PI_PROMPT}]});
+    let done = json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}],
+        "stopReason": "stop", "usage": usage});
+    let mut steps = vec![
+        expect(json!({"type": "get_state"}), "gs"),
+        expect(json!({"type": "get_available_models"}), "gm"),
+        expect(json!({"type": "get_commands"}), "gc"),
+        reply(
+            "gs",
+            "get_state",
+            json!({"model": {"provider": "openai", "id": "gpt-6-luna"}, "thinkingLevel": "off",
+                "sessionFile": "${sdir}/2026-10-06T00-00-00-000Z_${sid}.jsonl",
+                "sessionId": "${sid}"}),
+        ),
+        reply(
+            "gm",
+            "get_available_models",
+            json!({"models": [{"provider": "openai", "id": "gpt-6-luna"}]}),
+        ),
+        reply("gc", "get_commands", json!({"commands": []})),
+        expect(json!({"type": "prompt", "message": PI_PROMPT}), "p"),
+        reply("p", "prompt", json!({"disposition": "started"})),
+        emit(json!({"type": "agent_start"})),
+        emit(json!({"type": "turn_start"})),
+        emit(json!({"type": "message_end", "message": user})),
+        emit(json!({"type": "message_end", "message": done})),
+        emit(json!({"type": "turn_end"})),
+        emit(json!({"type": "agent_end"})),
+    ];
+    if escapee {
+        steps.push(json!({"spawn_escapee": {"ms": 15_000}}));
+    }
+    steps.extend([
+        emit(json!({"type": "agent_settled"})),
+        json!({"await_eof": {}}),
+    ]);
+    json!({"argv": pi_turn_argv(), "deadline_ms": 20000, "steps": steps})
+}
+
+/// C1 `leftovers` through the daemon on Pi (via-daz): every Pi envelope
+/// carries Host's report-only scan, taken once the process closed. A clean
+/// turn's is empty; a `setsid`-style escapee, out of the group cleanup's
+/// reach, outlives the turn and is reported, by the identity the fake
+/// recorded for it. `incomplete` is only a boolean here: an unrelated
+/// same-uid process caught mid-`execve` marks a real scan incomplete on a
+/// busy host (runtime §5). The escapee is stopped here by that identity,
+/// and nothing VIA started is left.
+#[test]
+fn s_launch_pi_leftovers_on_the_envelope() -> TestResult {
+    evidenced(|| {
+        let mut sandbox = Sandbox::new()?;
+        let lifetimes = json!({"source": "synthetic (via-daz): a clean turn, then an escapee",
+            "lifetimes": [pi_completed_turn(false), pi_completed_turn(true)]});
+        let pi = sandbox.fake_vendor("pi", "replay", &lifetimes)?;
+        sandbox.pi_profile()?;
+        sandbox.config(&json!({"harnesses":{"pi":{"binary":pi}}}).to_string())?;
+        sandbox.start_daemon()?;
+        let work = sandbox.root.path().join("work");
+        daemon::private_dir(&work)?;
+        let work = work.to_string_lossy().into_owned();
+        let mut envelopes = Vec::new();
+        for _ in 0..2 {
+            let receipt = sandbox.json_ok(&[
+                "spawn",
+                "--harness",
+                "pi",
+                "--model",
+                "openai/gpt-6-luna",
+                "--prompt",
+                PI_PROMPT,
+                "--cwd",
+                &work,
+                "--handle",
+                HANDLE,
+                "--background",
+                "--json",
+            ])?;
+            let session = receipt["session_id"]
+                .as_str()
+                .ok_or("receipt has no session")?
+                .to_owned();
+            envelopes.push(sandbox.json_ok(&[
+                "wait",
+                &format!("{session}/1"),
+                "--timeout-ms",
+                "20000",
+                "--json",
+            ])?);
+        }
+        let [clean, escaped] = &envelopes[..] else {
+            return Err("two envelopes".into());
+        };
+        let leftovers = &escaped["leftovers"];
+        let mut log = pi.as_os_str().to_owned();
+        log.push(".progress");
+        let recorded = escapee::recorded(Path::new(&log));
+        // The report names exactly the fake's escapee: its recorded pid,
+        // still live with its recorded start ticks.
+        let exact = matches!(&recorded[..], [one] if one.is_live()
+            && leftovers["processes"][0]["pid"] == one.pid);
+        for one in &recorded {
+            one.stop()?;
+        }
+        let empty = &clean["leftovers"];
+        check(
+            clean["state"] == "completed"
+                && empty["scope"] == "turn"
+                && empty["processes"] == json!([])
+                && empty["total"] == 0
+                && empty["incomplete"].is_boolean()
+                && empty["best_effort"] == true,
+            || format!("a clean turn's leftovers: {clean}"),
+        )?;
+        check(
+            escaped["state"] == "completed"
+                && exact
+                && leftovers["scope"] == "turn"
+                && leftovers["total"] == 1
+                && leftovers["incomplete"].is_boolean()
+                && leftovers["processes"][0]["comm"] == "sleep",
+            || format!("an escapee's leftovers ({recorded:?}): {escaped}"),
+        )?;
         nothing_left(&sandbox, &[&pi], Instant::now() + Duration::from_secs(15))
     })
 }

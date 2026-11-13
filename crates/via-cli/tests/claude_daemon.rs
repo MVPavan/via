@@ -17,6 +17,8 @@
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
 mod daemon;
+#[path = "support/escapee.rs"]
+mod escapee;
 #[cfg(feature = "test-failpoints")]
 #[path = "support/failpoints.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
@@ -2746,6 +2748,68 @@ fn claude_structured_output_invalid_and_missing() -> TestResult {
         check(
             completed(&second) && warned && second["structured_output"].is_null(),
             || format!("a missing structured output: {second}"),
+        )
+    })
+}
+
+/// C1 `leftovers` through the daemon (via-daz): every Claude envelope
+/// carries Host's report-only scan, taken once the process closed. A clean
+/// turn's is empty; a Bash-tool child that leads its own group (packet §7
+/// c7), out of the group cleanup's reach, outlives the turn and is
+/// reported, by the identity the fake recorded for it. `incomplete` is
+/// only a boolean here: an unrelated same-uid process caught mid-`execve`
+/// marks a real scan incomplete on a busy host (runtime §5). The escapee
+/// is stopped here by that identity.
+#[test]
+fn claude_leftovers_on_the_envelope_through_daemon() -> TestResult {
+    scenario("claude_leftovers_envelope", |d, evidence| {
+        let id = sid(Launch::New);
+        let escaping = lifetime(
+            &argv(Launch::New, false),
+            vec![
+                prompt(&ask("TWO")),
+                init(id),
+                reply(id, "TWO"),
+                json!({"spawn_escapee": {"ms": 15_000}}),
+                result(id, "TWO", 0.002),
+                await_eof(),
+            ],
+        );
+        d.replay(&[completing(Launch::New, false, "ONE", 0.001), escaping])?;
+        let _daemon = Daemon::start(d, evidence, "final")?;
+        let clean = session_of(&d.spawn(evidence, "spawn-clean", &ask("ONE"), &[])?)?;
+        let clean = d.wait(evidence, &format!("{clean}/1"))?;
+        let empty = &clean["leftovers"];
+        check(
+            completed(&clean)
+                && empty["scope"] == "turn"
+                && empty["processes"] == json!([])
+                && empty["total"] == 0
+                && empty["incomplete"].is_boolean()
+                && empty["best_effort"] == true,
+            || format!("a clean turn's leftovers: {clean}"),
+        )?;
+        let escaped = session_of(&d.spawn(evidence, "spawn-escapee", &ask("TWO"), &[])?)?;
+        let escaped = d.wait(evidence, &format!("{escaped}/1"))?;
+        let leftovers = &escaped["leftovers"];
+        let mut log = d.replayed.borrow().as_os_str().to_owned();
+        log.push(".progress");
+        let recorded = escapee::recorded(Path::new(&log));
+        // The report names exactly the fake's escapee: its recorded pid,
+        // still live with its recorded start ticks.
+        let exact = matches!(&recorded[..], [one] if one.is_live()
+            && leftovers["processes"][0]["pid"] == one.pid);
+        for one in &recorded {
+            one.stop().map_err(|error| fail(&error))?;
+        }
+        check(
+            completed(&escaped)
+                && exact
+                && leftovers["scope"] == "turn"
+                && leftovers["total"] == 1
+                && leftovers["incomplete"].is_boolean()
+                && leftovers["processes"][0]["comm"] == "sleep",
+            || format!("an escapee's leftovers ({recorded:?}): {escaped}"),
         )
     })
 }

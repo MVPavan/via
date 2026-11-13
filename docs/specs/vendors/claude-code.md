@@ -432,8 +432,9 @@ run 7 of the qualification runner (below; bead via-kr9):
   the tool ran. The turn ended `cancelled`, `stop_reason: interrupted`,
   cancel outcome `acknowledged`, cleanup `quiescent`, settled 1.2 s after
   the request. `quiescent` proves only Claude's own process group gone;
-  `leftovers` was `null`, which means no scan ran (this route runs none),
-  not that nothing survived. A by-name check after the cancel found
+  `leftovers` was `null`, which means no scan ran (the route ran none
+  before via-daz, 2026-11-13; it now reports Host's scan on every turn,
+  §7), not that nothing survived. A by-name check after the cancel found
   neither the vendor process nor the sleep, but no snapshot of it was
   kept, so the sleep's absence is unretained evidence. A resume of the
   same session then completed. This matches §3's `cancel: partial:
@@ -768,7 +769,13 @@ until the S1 process bound. A tool that ended never shortens the wait. The
 re-probe (c7) found Bash as its own session leader and `sleep` as its own
 group leader, reachable only by a parent-pid walk: such descendants are
 outside the group, are the agent's responsibility, and are reported as
-leftovers (C2 §4.2), never part of cleanup. A SIGKILL of Claude leaves every
+leftovers (C2 §4.2), never part of cleanup: Host's report-only scan runs once
+per turn after Claude's process closed, within the close's bound, and its
+report is on every envelope of a turn whose connection opened. It reads
+nothing unless Host confirmed the vendor's exit or proved its group absent;
+otherwise the report is `incomplete` and empty. `null` means no scan ran:
+nothing launched, or Wire's acquisition failed, possibly after the vendor
+started, and dropped the anchor control a scan needs. A SIGKILL of Claude leaves every
 tool running; those are leftovers too. A terminal result alone never proves
 child absence. Group escape limitations remain public.
 Do not dispatch the next turn until Core permits it under the cleanup gate.
@@ -877,6 +884,7 @@ checked between turns, with the overshoot bounded to one turn.
 | `claude_never_ask` | Denied action settles; live permission_denied and terminal denials deduplicated (c4: one denial); a decline-caused denial is suppressed (c11b: one decline, zero denials); unknown request refusal or fail-closed action completes within 5 s while normal observations are full |
 | `claude_interrupt_pairing` | Correct nested receipt then abort terminal acknowledges; wrong IDs, missing terminal, late response, natural-success race and duplicate cancel never falsely acknowledge |
 | `claude_cleanup_not_ack` | Cleanup is group-based: a receipt or terminal is not cleanup, and verified group absence settles it even with a tool still open; child surviving leader exit not quiescent; anchor force not acknowledgement; group absence provenance required |
+| `claude_leftovers_reported` | A cancel during Bash: a clean turn's `leftovers` is an empty scan; a child leading its own group outlives the cancel and is reported while the vendor's group is still proved absent (also through the daemon, `claude_leftovers_on_the_envelope_through_daemon`) |
 | `claude_recovery_no_submit` | Crash after intent/before acceptance, accepted crash and survivor: zero replay messages; verified anchor cleanup only; unverified anchor never signalled; recovered turn unknown |
 | `claude_normalizer_accounting` | Repeated assistant block not doubled; the `result.usage` aggregate supersedes partial assistant snapshots; denial dedup; synthetic API-error message never progress; unknown/malformed/duplicate terminal and cross-generation late traffic; turn token vs session cumulative cost, `fallback_credit` in vendor, absent fields and counter reset |
 | `claude_stream_limits` | Oversize stdout, stderr flood, stalled normalizer, large final payload: bounded memory, final text in a file; cancel/close still serviceable; no false successful truncated envelope |

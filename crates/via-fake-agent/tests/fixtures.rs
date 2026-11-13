@@ -715,7 +715,10 @@ fn run_steps(fixture: &Value, run: &mut Run<'_>) -> TestResult {
             drop(run.stdin.take());
         } else if step.get("exit").is_some() {
             // Judged after the fake ends.
-        } else if step.get("delay").is_none() && step.get("spawn_survivor").is_none() {
+        } else if step.get("delay").is_none()
+            && step.get("spawn_survivor").is_none()
+            && step.get("spawn_escapee").is_none()
+        {
             return Err(fail(format!("unknown step {step}")).into());
         }
     }

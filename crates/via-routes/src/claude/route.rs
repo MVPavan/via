@@ -32,8 +32,8 @@ use crate::{
     StopSources, StopWatch, TurnNumber,
 };
 use via_wire::{
-    ExitReport, OutboundMessage, WireCleanup, WireCloseReport, WireError, WireMessages, WireSender,
-    WriteBounds,
+    ExitReport, LeftoverReport, OutboundMessage, WireCleanup, WireCloseReport, WireError,
+    WireMessages, WireSender, WriteBounds,
 };
 
 /// The packet §6 bound on answering a control request: its decline's
@@ -116,6 +116,9 @@ pub struct ClaudeTurn {
     /// The first `result` Route read, kept whatever became of its delivery
     /// (AD4): the Adapter normalizes it when the hop never handed it on.
     pub result: Option<Box<ResultMessage>>,
+    /// Host's report-only leftover scan once the process closed (C2 §4.2);
+    /// `None` when no scan ran because no connection opened.
+    pub leftovers: Option<LeftoverReport>,
 }
 
 /// The private Claude Code route over the daemon's Route runtime.
@@ -390,11 +393,16 @@ impl ClaudeLane {
         }
     }
 
-    fn send(self, outcome: Result<ClaudeRouteResult, RouteFailure>) {
+    fn send(
+        self,
+        outcome: Result<ClaudeRouteResult, RouteFailure>,
+        leftovers: Option<LeftoverReport>,
+    ) {
         // The driver's turn was dropped: nobody reads the end.
         let _unread = self.end.send(ClaudeTurn {
             outcome,
             result: self.result,
+            leftovers,
         });
     }
 
@@ -579,6 +587,7 @@ impl PrivateProtocol for ClaudeLane {
 
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a message";
+    const SCANS_LEFTOVERS: bool = true;
 
     fn open((end, (requests, fence)): Self::Input) -> Self {
         Self {
@@ -594,11 +603,17 @@ impl PrivateProtocol for ClaudeLane {
     }
 
     fn unopened(end: Self::Input, outcome: Result<ClaudeRouteResult, RouteFailure>) {
-        Self::open(end).send(outcome);
+        // No connection, no scan (`leftovers` null).
+        Self::open(end).send(outcome, None);
     }
 
-    fn finish(self, _interrupt: Interrupt, outcome: Result<ClaudeRouteResult, RouteFailure>) {
-        self.send(outcome);
+    fn finish(
+        self,
+        _interrupt: Interrupt,
+        outcome: Result<ClaudeRouteResult, RouteFailure>,
+        leftovers: Option<LeftoverReport>,
+    ) {
+        self.send(outcome, leftovers);
     }
 
     fn evidence(result: &ClaudeRouteResult) -> Closed {

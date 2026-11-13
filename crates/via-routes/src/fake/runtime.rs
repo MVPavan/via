@@ -14,7 +14,8 @@ use crate::{
 };
 use lane::{Facts, KeepServer, LaneEvent, LaneState, turn_result};
 use via_wire::{
-    ExitReport, OutboundMessage, WireCleanup, WireCloseReport, WireMessages, WireSender,
+    ExitReport, LeftoverReport, OutboundMessage, WireCleanup, WireCloseReport, WireMessages,
+    WireSender,
 };
 
 mod lane;
@@ -127,6 +128,9 @@ impl PrivateProtocol for LaneState {
     /// While one message waits for the hop, Route reads no further one.
     const READ_AHEAD: usize = 1;
     const UNTERMINATED: &'static str = "fake stdout ended inside a message";
+    /// The fake's turns report no leftovers (its driver's `leftovers` is
+    /// null): the scan would be discarded.
+    const SCANS_LEFTOVERS: bool = false;
 
     fn open((lane, logical): Self::Input) -> Self {
         Self::new(lane, Some(logical))
@@ -138,7 +142,12 @@ impl PrivateProtocol for LaneState {
         let _unread = logical.send(turn_result(result, facts, lane.persistent));
     }
 
-    fn finish(self, interrupt: Interrupt, result: Result<FakeRouteResult, RouteFailure>) {
+    fn finish(
+        self,
+        interrupt: Interrupt,
+        result: Result<FakeRouteResult, RouteFailure>,
+        _leftovers: Option<LeftoverReport>,
+    ) {
         let persistent = self.persistent;
         let mut facts = self.into_facts(interrupt);
         if let Some(logical) = facts.logical.take() {
