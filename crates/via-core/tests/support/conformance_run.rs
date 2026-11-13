@@ -933,6 +933,11 @@ impl<'a> Run<'a> {
             return Ok(abandoned(&observed.borrow(), session, steer, gates?));
         };
         let mut outcome = Self::outcome(&end, session, &observed.borrow());
+        // A case's escaped process outlives its turn by design: stopped
+        // here, once reported, so no case leaves one behind.
+        for process in end.leftovers.iter().flat_map(|report| &report.processes) {
+            fake_signal::stop_leftover(process.pid, &process.comm)?;
+        }
         outcome.group_absent = self.group_absent(&session.id, number).await?;
         outcome.steer = steer;
         outcome.gates = gates?;
@@ -1570,6 +1575,23 @@ impl<'a> Run<'a> {
             .exit
             .map(|exit| json!({"code": exit.code, "signal": exit.signal}));
         outcome.journal_uncertain = evidence.journal_uncertain;
+        outcome.leftovers = end.leftovers.as_ref().map(|report| {
+            let processes: Vec<Value> = report
+                .processes
+                .iter()
+                .map(|process| {
+                    json!({"pid": process.pid, "comm": process.comm,
+                        "started_at": process.started_at})
+                })
+                .collect();
+            let scope = match report.scope {
+                via_adapters::observation::LeftoverScope::Turn => "turn",
+                via_adapters::observation::LeftoverScope::Server => "server",
+            };
+            json!({"scope": scope,
+                "processes": processes, "total": report.total,
+                "incomplete": report.incomplete})
+        });
         outcome
     }
 

@@ -62,7 +62,7 @@
 //! stated, and nothing stated is ever skipped. The other fields:
 //! `plan_refusal`, `rejected`, `usage`, `final_text`, `cleanup_settles`,
 //! `stop_facts`, `instance`, `exit`, `journal_uncertain`, `group_absent`,
-//! `warnings`, the observation fields and `notes`.
+//! `leftovers`, `warnings`, the observation fields and `notes`.
 //!
 //! How each field compares:
 //! - **Exact:** the opaque vendor JSON C2 passes through unparsed
@@ -73,7 +73,7 @@
 //! - **Assembled:** `final_text`, a list of pieces compared by their
 //!   concatenation in order, since C2 §4 may cut completed text anywhere.
 //! - **Subset:** DTO-shaped objects (`terminal` apart from its opaque
-//!   members, `usage`, `stop_facts`, `instance`, `exit`, `close`,
+//!   members, `usage`, `stop_facts`, `instance`, `exit`, `leftovers`, `close`,
 //!   `capabilities`, observation objects): every stated key must hold, an
 //!   absent actual key counts as null, and arrays compare element by
 //!   element with equal length.
@@ -111,6 +111,10 @@
 //! `CostReport.provenance`, `"reported"` or `"estimated"`; none gives
 //! `{usd: null, provenance: "unavailable"}`. `instance` is
 //! `TurnEnd.instance`: `{vendor_version, version_status}` or null.
+//! `leftovers` is `TurnEnd.leftovers`, Host's report-only scan (C2 §4.2):
+//! `{scope, processes: [{pid, comm, started_at}, …], total, incomplete}`,
+//! or null when no scan ran; a process's `pid` and `started_at` are
+//! run-specific, so a case states `comm` alone.
 //!
 //! `warnings` holds what the adapter produces: the codes of the session
 //! plan's `RoutePlan.warnings` plus the turn's `warning` observations. A
@@ -335,6 +339,8 @@ pub(crate) struct TurnOutcome {
     pub(crate) journal_uncertain: bool,
     /// Host `GroupAbsent` evidence backs the cleanup.
     pub(crate) group_absent: bool,
+    /// `TurnEnd.leftovers` in the schema's shape, or `None` (no scan ran).
+    pub(crate) leftovers: Option<Value>,
     /// The adapter's warning codes: the session plan's `RoutePlan.warnings`
     /// plus the turn's `warning` observations.
     pub(crate) warnings: Vec<String>,
@@ -428,6 +434,7 @@ const VALUED: &[&str] = &[
     "exit",
     "journal_uncertain",
     "group_absent",
+    "leftovers",
     "warnings",
 ];
 const OBSERVED: &[&str] = &[
@@ -525,6 +532,9 @@ const USAGE: &[&str] = &[
 ];
 const STOP_FACTS: &[&str] = &["acknowledged", "forced", "shared"];
 const INSTANCE: &[&str] = &["vendor_version", "version_status"];
+/// C2 `LeftoverReport`, and one of its processes.
+const LEFTOVERS: &[&str] = &["scope", "processes", "total", "incomplete"];
+const LEFTOVER_PROCESS: &[&str] = &["pid", "comm", "started_at"];
 /// C2 `InstanceReport.version_status`: never `refused`.
 const INSTANCE_STATUS: &[&str] = &["tested", "untested"];
 /// C1 §3.1 `version_status`.
@@ -1208,8 +1218,34 @@ fn expected_types(fields: &Map<String, Value>, at: &str) -> Result<(), String> {
     if codes.iter().collect::<BTreeSet<_>>().len() != codes.len() {
         return Err(format!("{at}.warnings: a code is listed twice"));
     }
-    for key in ["terminal", "usage", "stop_facts", "instance", "exit"] {
+    for key in [
+        "terminal",
+        "usage",
+        "stop_facts",
+        "instance",
+        "exit",
+        "leftovers",
+    ] {
         typed(fields, key, Ty::Object, true, at)?;
+    }
+    known_if(
+        fields.get("leftovers"),
+        LEFTOVERS,
+        &format!("{at}.leftovers"),
+    )?;
+    for (index, process) in fields
+        .get("leftovers")
+        .and_then(|leftovers| leftovers.get("processes"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        known_if(
+            Some(process),
+            LEFTOVER_PROCESS,
+            &format!("{at}.leftovers.processes[{index}]"),
+        )?;
     }
     if fields
         .get("terminal")
@@ -1589,6 +1625,7 @@ impl TurnOutcome {
             "exit": self.exit,
             "journal_uncertain": self.journal_uncertain,
             "group_absent": self.group_absent,
+            "leftovers": self.leftovers,
             "warnings": self.warnings,
         })
     }
@@ -1914,6 +1951,7 @@ fn ideal_turn(e: &Value) -> TurnOutcome {
         exit: object(&e["exit"]),
         journal_uncertain: e["journal_uncertain"].as_bool().unwrap_or(false),
         group_absent: e["group_absent"].as_bool().unwrap_or(false),
+        leftovers: object(&e["leftovers"]),
         warnings: strings(&e["warnings"])
             .into_iter()
             .map(str::to_owned)

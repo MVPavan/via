@@ -31,8 +31,8 @@ use crate::{
     StopSources, StopWatch, StoreFailure, TurnNumber,
 };
 use via_wire::{
-    ExitReport, HostError, OutboundMessage, WireCleanup, WireCloseReport, WireError, WireMessages,
-    WireSender, WriteBounds,
+    ExitReport, HostError, LeftoverReport, OutboundMessage, WireCleanup, WireCloseReport,
+    WireError, WireMessages, WireSender, WriteBounds,
 };
 
 /// The packet §6 bound on answering a dialog: its cancellation's first
@@ -196,6 +196,9 @@ pub struct PiTurn {
     pub refused: bool,
     /// The abort's facts.
     pub abort: AbortFacts,
+    /// Host's report-only leftover scan once the process closed (C2 §4.2);
+    /// `None` when no scan ran because no connection opened.
+    pub leftovers: Option<LeftoverReport>,
 }
 
 /// The private Pi route over the daemon's Route runtime.
@@ -335,7 +338,12 @@ pub(crate) struct PiLane {
 const UNANSWERED: &str = "an extension dialog VIA could not cancel";
 
 impl PiLane {
-    fn send(self, interrupt: Interrupt, outcome: Result<PiRouteResult, RouteFailure>) {
+    fn send(
+        self,
+        interrupt: Interrupt,
+        outcome: Result<PiRouteResult, RouteFailure>,
+        leftovers: Option<LeftoverReport>,
+    ) {
         // Every exit's one rule (picrit #3): an unanswered marker is never
         // retained.
         let terminal = (self.phase == Phase::Settled && !self.unanswered_marker(interrupt))
@@ -352,6 +360,7 @@ impl PiLane {
                 written: interrupt == Interrupt::Written,
                 answered: self.abort_answered,
             },
+            leftovers,
         });
     }
 
@@ -695,6 +704,7 @@ impl PrivateProtocol for PiLane {
 
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a record";
+    const SCANS_LEFTOVERS: bool = true;
 
     fn open((expect, (requests, fence), end): Self::Input) -> Self {
         Self {
@@ -714,11 +724,17 @@ impl PrivateProtocol for PiLane {
     }
 
     fn unopened(input: Self::Input, outcome: Result<PiRouteResult, RouteFailure>) {
-        Self::open(input).send(Interrupt::NotSent, outcome);
+        // No connection, no scan (`leftovers` null).
+        Self::open(input).send(Interrupt::NotSent, outcome, None);
     }
 
-    fn finish(self, interrupt: Interrupt, outcome: Result<PiRouteResult, RouteFailure>) {
-        self.send(interrupt, outcome);
+    fn finish(
+        self,
+        interrupt: Interrupt,
+        outcome: Result<PiRouteResult, RouteFailure>,
+        leftovers: Option<LeftoverReport>,
+    ) {
+        self.send(interrupt, outcome, leftovers);
     }
 
     fn evidence(result: &PiRouteResult) -> Closed {

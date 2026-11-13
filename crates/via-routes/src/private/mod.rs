@@ -17,8 +17,8 @@ use crate::{
     StopSources, StopWatch, TurnNumber,
 };
 use via_wire::{
-    CloseMode, CloseRequest, ExitReport, OutboundMessage, WireCleanup, WireCloseReport,
-    WireMessages, WireParts, WireSender, WireSignals, WriteBounds,
+    CloseMode, CloseRequest, ExitReport, LeftoverReport, LeftoverScope, OutboundMessage,
+    WireCleanup, WireCloseReport, WireMessages, WireParts, WireSender, WireSignals, WriteBounds,
 };
 
 mod serving;
@@ -146,14 +146,25 @@ pub(crate) trait PrivateProtocol: Sized + Send {
     const READ_AHEAD: usize;
     /// The protocol failure's detail when stdout ends inside a message.
     const UNTERMINATED: &'static str;
+    /// Whether the turn reports Host's report-only leftover scan (C2 §4.2,
+    /// runtime §5) once its process closed: the per-turn vendor routes,
+    /// whose envelopes carry it (C1 `leftovers`).
+    const SCANS_LEFTOVERS: bool;
 
     /// The state for a turn whose connection opened.
     fn open(input: Self::Input) -> Self;
     /// Hands a turn whose connection never opened its result.
     fn unopened(input: Self::Input, result: Result<Self::Result, RouteFailure>);
     /// Hands an opened turn its result, unless the protocol already did,
-    /// with the one interrupt's final state.
-    fn finish(self, interrupt: Interrupt, result: Result<Self::Result, RouteFailure>);
+    /// with the one interrupt's final state and Host's leftover report:
+    /// `None` when no scan ran (the protocol takes none, or its process
+    /// was kept rather than closed).
+    fn finish(
+        self,
+        interrupt: Interrupt,
+        result: Result<Self::Result, RouteFailure>,
+        leftovers: Option<LeftoverReport>,
+    );
     /// The process facts a result carries.
     fn evidence(result: &Self::Result) -> Closed;
     /// The result of a finalized `terminal`, with Host's `exit` and `close`.
@@ -261,7 +272,7 @@ pub(crate) struct Closed {
 /// The turn's protocol state, or its inputs when no connection opened.
 enum Lane<P: PrivateProtocol> {
     Unopened(P::Input),
-    Opened((P, Interrupt)),
+    Opened((P, Interrupt), Option<LeftoverReport>),
 }
 
 /// The facts of a route result.
@@ -327,7 +338,7 @@ pub(crate) async fn turn<P: PrivateProtocol>(
     let retirement = retirement::<P>(&result);
     match lane {
         Lane::Unopened(input) => P::unopened(input, result),
-        Lane::Opened((lane, interrupt)) => lane.finish(interrupt, result),
+        Lane::Opened((lane, interrupt), leftovers) => lane.finish(interrupt, result, leftovers),
     }
     retirement
 }
@@ -403,7 +414,8 @@ async fn run<P: PrivateProtocol>(
 /// [`turn`] after its entry checks, while the waker runs. Every exit after
 /// the connection opened finishes it once, under the graceful close's
 /// `close_by`, the force close's cleanup deadline or the stop order's
-/// `close_by` (design §8.6).
+/// `close_by` (design §8.6); a closed process is then scanned for
+/// leftovers once, under that same bound ([`leftovers`]).
 async fn run_turn<P: PrivateProtocol>(
     runtime: &RouteRuntime,
     (process, start): (PrivateProcessSpec, P::Start),
@@ -420,6 +432,10 @@ async fn run_turn<P: PrivateProtocol>(
         .await
     {
         Ok(connection) => connection,
+        // No connection, so no scan: either nothing launched, or Wire's
+        // acquisition dropped the anchor control that a scan goes through
+        // (Host's own cleanup of a vendor that may have started). The
+        // envelope's `leftovers` is null: no scan ran.
         Err(error) => {
             return (
                 Err(acquire_failure::<P>(turn, &error, &signals.force)),
@@ -429,31 +445,53 @@ async fn run_turn<P: PrivateProtocol>(
     };
     let WireParts { sender, messages } = connection.into_parts();
     let mut serving = Serving::new(turn, &sender, hop, deadline, signals, P::open(input));
-    let result = serve_turn(&mut serving, &sender, messages, start).await;
-    (result, Lane::Opened(serving.into_lane()))
+    let (result, closed_by) = serve_turn(&mut serving, &sender, messages, start).await;
+    let leftovers = leftovers::<P>(&sender, closed_by).await;
+    (result, Lane::Opened(serving.into_lane(), leftovers))
+}
+
+/// Host's report-only leftover scan for a turn whose process closed by
+/// `closed_by` (C2 §4.2, runtime §5): once, after close and drain, within
+/// that unchanged bound and Host's one-second cap; it signals nothing. A
+/// bound already passed gives an incomplete report, never a later one.
+/// `None` when the protocol takes no scan or the process was kept.
+async fn leftovers<P: PrivateProtocol>(
+    sender: &WireSender,
+    closed_by: Option<Deadline>,
+) -> Option<LeftoverReport> {
+    let closed_by = closed_by.filter(|_| P::SCANS_LEFTOVERS)?;
+    Some(
+        sender
+            .report_leftovers(LeftoverScope::Turn, closed_by)
+            .await,
+    )
 }
 
 /// [`run_turn`] once the connection is open: every exit finishes the
-/// connection.
+/// connection. Returns, beside the result, the bound its process was
+/// closed under; `None` when the process was kept (the fake's persistent
+/// profile).
 async fn serve_turn<P: PrivateProtocol>(
     serving: &mut Serving<'_, P>,
     sender: &WireSender,
     mut messages: WireMessages,
     start: P::Start,
-) -> Result<P::Result, RouteFailure> {
+) -> (Result<P::Result, RouteFailure>, Option<Deadline>) {
     let drive = drive(serving, &mut messages, start);
     let failed = match Box::pin(drive).await {
         Ok(Finished::Result(result, close_by)) => {
             messages.finish(close_by).await;
             // Design §2 rule 4: the daemon force ends the turn even
             // after its terminal, once the terminal's data was handed on.
-            return serving.unless_forced(result, sender.take_undecoded());
+            let result = serving.unless_forced(result, sender.take_undecoded());
+            return (result, Some(close_by));
         }
         Ok(Finished::Late(terminal, last)) => {
-            return late(serving, sender, messages, (terminal, last)).await;
+            let (result, by) = late(serving, sender, messages, (terminal, last)).await;
+            return (result, Some(by));
         }
         Ok(Finished::Kept(kept)) => {
-            return P::kept(serving, sender, messages, kept).await;
+            return (P::kept(serving, sender, messages, kept).await, None);
         }
         Err(failed) => failed,
     };
@@ -479,7 +517,8 @@ async fn serve_turn<P: PrivateProtocol>(
     };
     P::abandon(serving);
     if let Some(keep) = P::keeps_server(serving, &failed.cause) {
-        return Err(P::keep(serving, (sender, messages), keep, (failed, cleanup)).await);
+        let failure = P::keep(serving, (sender, messages), keep, (failed, cleanup)).await;
+        return (Err(failure), None);
     }
     let report = sender
         .close(CloseRequest {
@@ -507,7 +546,7 @@ async fn serve_turn<P: PrivateProtocol>(
     } else {
         failed.cause
     };
-    Err(RouteFailure {
+    let failure = RouteFailure {
         cause,
         // The one message this turn could not decode, if any (design §7.3).
         undecoded: sender.take_undecoded(),
@@ -519,7 +558,8 @@ async fn serve_turn<P: PrivateProtocol>(
         acknowledged: false,
         shared: false,
         launch: None,
-    })
+    };
+    (Err(failure), Some(cleanup))
 }
 
 /// Design §2 rule 3 [r1.23]: a decoded terminal whose finalization
@@ -530,13 +570,13 @@ async fn serve_turn<P: PrivateProtocol>(
 /// never `Deadline`: delivery that cannot finish by then is `Overflow`, and
 /// the daemon force, set at any point, is `ForceStopped` (rule 4); either
 /// keeps the close's evidence. Otherwise the terminal is returned with that
-/// evidence.
+/// evidence. Either comes with the one deadline it shared.
 async fn late<P: PrivateProtocol>(
     serving: &mut Serving<'_, P>,
     sender: &WireSender,
     messages: WireMessages,
     (terminal, last): (P::Terminal, Option<Decoded<P::Message>>),
-) -> Result<P::Result, RouteFailure> {
+) -> (Result<P::Result, RouteFailure>, Deadline) {
     // Test builds: the terminal is decoded and held, the late path
     // entered; nothing is closed or delivered yet.
     // A failpoint error only ends the pause.
@@ -574,11 +614,12 @@ async fn late<P: PrivateProtocol>(
     // An unanswered interrupt's disposition governs a delivery that could
     // not finish (as a stop order's own escalation governs the stall's
     // `overflow` on the failure path); the daemon force outranks both.
-    match (unanswered, delivered) {
+    let result = match (unanswered, delivered) {
         (Some(failed), _) => Err(serving.failure_with(failed.cause, &result, undecoded)),
         (None, Ok(())) => serving.unless_forced(result, undecoded),
         (None, Err(cause)) => Err(serving.failure_with(cause, &result, undecoded)),
-    }
+    };
+    (result, by)
 }
 
 /// How `drive` ended without a failure.

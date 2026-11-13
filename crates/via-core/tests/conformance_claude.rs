@@ -679,6 +679,34 @@ fn claude_cleanup_not_ack() {
     check_variant("claude_cleanup_not_ack_forced", &replay, &expect, knobs).unwrap();
 }
 
+/// C1 `leftovers` (via-daz): Host's report-only scan runs once the
+/// process closed, here after a cancel during a Bash tool
+/// (`claude_interrupt_pairing`). A clean turn reports an empty scan. A
+/// Bash tool leads a group of its own (packet §7 c7), which the group's
+/// cleanup cannot reach: one that outlives the cancel is reported, while
+/// the vendor's own group is still proved absent. `incomplete` is not
+/// stated: an unrelated same-uid process caught mid-`execve` marks a real
+/// scan incomplete on a busy host (runtime §5); Host's unit tests pin a
+/// quiet scan's completeness.
+#[test]
+fn claude_leftovers_reported() {
+    let replay = replay_of("claude_interrupt_pairing").unwrap();
+    let mut expect = conformance_expect::load(&fixtures(), "claude_interrupt_pairing").unwrap();
+    expect["turns"][0]["expect"]["leftovers"] =
+        json!({"scope": "turn", "processes": [], "total": 0});
+    let knobs = conformance_run::Knobs::default;
+    check_variant("claude_leftovers_clean", &replay, &expect, knobs()).unwrap();
+    let mut escaped = replay;
+    // After the gate (step 7), while the tool still runs.
+    escaped["steps"]
+        .as_array_mut()
+        .unwrap()
+        .insert(7, json!({"spawn_escapee": {"ms": 15_000}}));
+    expect["turns"][0]["expect"]["leftovers"] =
+        json!({"scope": "turn", "processes": [{"comm": "sleep"}], "total": 1});
+    check_variant("claude_leftovers_escapee", &escaped, &expect, knobs()).unwrap();
+}
+
 /// F18: a synthetic API-error message is never progress, a repeated block
 /// starts its call once, usage is the `result.usage` aggregate; a
 /// contradictory duplicate result is `protocol` with the first terminal

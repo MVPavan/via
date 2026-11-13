@@ -214,7 +214,10 @@ fn read_boot(dir: &impl AsFd, state: &ScanState, deadline: Instant) -> Option<u6
 
 fn mounts_incomplete(dir: &impl AsFd, state: &ScanState, deadline: Instant) -> bool {
     // Both tables are procfs metadata, never environments or command lines.
-    match read_at(dir, "mounts", MOUNTS_MAX, state, deadline) {
+    // `/proc/mounts` is a link to `self/mounts`, which the final component's
+    // no-follow open refuses; the intermediate `self` link resolves to the
+    // daemon's own entry, whose `mounts` is a regular file.
+    match read_at(dir, "self/mounts", MOUNTS_MAX, state, deadline) {
         Ok(Some(bytes)) => match std::str::from_utf8(&bytes) {
             Ok(mounts) => mounts.lines().any(|line| {
                 let fields: Vec<_> = line.split_ascii_whitespace().collect();
@@ -389,7 +392,12 @@ mod tests {
             ));
             fs::create_dir(&root).unwrap();
             fs::write(root.join("stat"), "btime 1700000000\n").unwrap();
-            fs::write(root.join("mounts"), "proc /proc proc rw,hidepid=0 0 0\n").unwrap();
+            fs::create_dir(root.join("self")).unwrap();
+            fs::write(
+                root.join("self/mounts"),
+                "proc /proc proc rw,hidepid=0 0 0\n",
+            )
+            .unwrap();
             Self(root)
         }
         fn entry(&self, pid: u32, ticks: u64, uid: u32, state: char, env: &[u8]) {
@@ -470,7 +478,7 @@ mod tests {
         proc.entry(41, 100, uid, 'S', b"VIA_PROCESS_MARKER=match\0");
         for hidden in ["4", "ptraceable"] {
             fs::write(
-                proc.0.join("mounts"),
+                proc.0.join("self/mounts"),
                 format!("proc /proc proc rw,hidepid={hidden} 0 0\n"),
             )
             .unwrap();
@@ -478,7 +486,7 @@ mod tests {
             assert_eq!(report.total, 1);
             assert!(report.incomplete);
         }
-        fs::write(proc.0.join("mounts"), "proc /proc proc rw 0 0\n").unwrap();
+        fs::write(proc.0.join("self/mounts"), "proc /proc proc rw 0 0\n").unwrap();
         fs::write(proc.0.join("41/stat"), "malformed").unwrap();
         let report = proc.report(Some(100));
         assert_eq!(report.total, 0);
@@ -614,9 +622,38 @@ mod tests {
         );
         let mut mounts = "proc /proc proc rw,hidepid=0 0 0\n".to_owned();
         mounts.extend(std::iter::repeat_n(' ', 2 * 1024 * 1024));
-        fs::write(proc.0.join("mounts"), mounts).unwrap();
+        fs::write(proc.0.join("self/mounts"), mounts).unwrap();
         let report = proc.report(Some(100));
         assert_eq!(report.total, 1);
         assert!(report.incomplete);
+    }
+
+    /// The real procfs: `/proc/mounts` is a link the no-follow open
+    /// refuses, so the table is read through `self/mounts`. Unreadable, it
+    /// would mark every real scan incomplete (via-daz).
+    #[test]
+    fn leftover_scan_reads_the_real_mount_table() {
+        let root = openat(
+            CWD,
+            "/proc",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let state = ScanState::new(LeftoverScope::Turn);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let hidden = fs::read_to_string("/proc/self/mounts")
+            .unwrap()
+            .lines()
+            .any(|line| {
+                let fields: Vec<_> = line.split_ascii_whitespace().collect();
+                fields.get(1) == Some(&"/proc")
+                    && fields.get(3).is_some_and(|options| {
+                        options
+                            .split(',')
+                            .any(|option| matches!(option, "hidepid=4" | "hidepid=ptraceable"))
+                    })
+            });
+        assert_eq!(mounts_incomplete(&root, &state, deadline), hidden);
     }
 }

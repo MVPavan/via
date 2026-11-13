@@ -533,7 +533,14 @@ impl Delivery<'_> {
     /// terminal Route read that never reached the normalizer is normalized
     /// now for the retained terminal alone (AD4).
     fn turn_end(mut self, routed: ClaudeTurn, rest: &Rest) -> TurnEnd {
-        let ClaudeTurn { outcome, result } = routed;
+        let ClaudeTurn {
+            outcome,
+            result,
+            leftovers,
+        } = routed;
+        // Host's scan once the process closed, on every outcome (C1
+        // `leftovers`); `None` only when no connection opened.
+        let leftovers = leftovers.map(Into::into);
         if !self.saw_result
             && self.verdict.is_none()
             && let Some(result) = result
@@ -559,7 +566,7 @@ impl Delivery<'_> {
                 aggregate: None,
                 terminal: self.terminal.map(|terminal| *terminal),
                 instance,
-                leftovers: None,
+                leftovers,
                 outcome: Err(AdapterError::Route(failure(RouteError::ForceStopped {
                     turn,
                 }))),
@@ -622,7 +629,7 @@ impl Delivery<'_> {
             aggregate: None,
             terminal: terminal.map(|terminal| *terminal),
             instance,
-            leftovers: None,
+            leftovers,
             outcome,
         }
     }

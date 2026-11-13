@@ -31,6 +31,10 @@
 //!   outlives the fake and exits on its own after `ms` milliseconds, capped
 //!   by the run deadline: a process left in the group after the vendor's
 //!   leader exited. It runs `sleep` from `PATH` with stdio detached;
+//! - `spawn_escapee` is `spawn_survivor` in a new process group of the
+//!   child's own (as a Claude Bash tool or a Pi `setsid` tool): the vendor
+//!   group's cleanup does not reach it, so it outlives the turn, a leftover
+//!   (C2 §4.2). It counts as a survivor towards the limit;
 //! - `exit`, only as the last step, writes its `stderr` text (at most 1 KiB)
 //!   verbatim and exits with its `code`, which may not be [`FAILED`]. Its
 //!   trailing-input check is best effort (below), so every fixture that does
@@ -228,6 +232,10 @@ enum Step {
     ResumeInput {},
     /// Leaves a child in the fake's group that exits by itself after `ms`.
     SpawnSurvivor {
+        ms: u64,
+    },
+    /// Leaves a child in a group of its own that exits by itself after `ms`.
+    SpawnEscapee {
         ms: u64,
     },
     /// The last step: writes `stderr` verbatim and exits with `code`.
@@ -435,6 +443,7 @@ fn replay(
             | Step::AwaitEof {}
             | Step::ResumeInput {}
             | Step::SpawnSurvivor { .. }
+            | Step::SpawnEscapee { .. }
             | Step::Exit { .. } => None,
         })
         .collect();
@@ -578,7 +587,7 @@ fn check(fixture: Fixture) -> Result<Fixture, String> {
                     ));
                 }
             }
-            Step::SpawnSurvivor { ms } => {
+            Step::SpawnSurvivor { ms } | Step::SpawnEscapee { ms } => {
                 if *ms > fixture.deadline_ms {
                     return Err(format!(
                         "step {}: a survivor must end within deadline_ms",
@@ -603,7 +612,7 @@ fn check(fixture: Fixture) -> Result<Fixture, String> {
     let survivors = fixture
         .steps
         .iter()
-        .filter(|step| matches!(step, Step::SpawnSurvivor { .. }))
+        .filter(|step| matches!(step, Step::SpawnSurvivor { .. } | Step::SpawnEscapee { .. }))
         .count();
     if survivors > MAX_SURVIVORS {
         return Err(format!(
@@ -791,7 +800,11 @@ fn run_step(
             Ok(Instant::now())
         }
         Step::SpawnSurvivor { ms } => {
-            spawn_survivor(ms, at.deadline)?;
+            spawn_survivor(ms, at.deadline, Group::Fake)?;
+            Ok(Instant::now())
+        }
+        Step::SpawnEscapee { ms } => {
+            spawn_survivor(ms, at.deadline, Group::Own)?;
             Ok(Instant::now())
         }
         Step::Exit { code: _, stderr } => {
@@ -804,18 +817,35 @@ fn run_step(
     }
 }
 
-/// Starts `sleep` in this process's group for `ms`, capped by the time left
-/// before `deadline`, with its stdio detached so it holds no pipe of the
+/// The process group a survivor starts in.
+#[derive(Clone, Copy)]
+enum Group {
+    /// The fake's own: the vendor group's cleanup stops it.
+    Fake,
+    /// A new group the child leads: out of that cleanup's reach.
+    Own,
+}
+
+/// Starts `sleep` in `group` for `ms`, capped by the time left before
+/// `deadline`, with its stdio detached so it holds no pipe of the
 /// adapter's. It is never waited for: it outlives the fake by design and
 /// exits on its own.
-fn spawn_survivor(ms: u64, deadline: Instant) -> Result<(), String> {
+fn spawn_survivor(ms: u64, deadline: Instant, group: Group) -> Result<(), String> {
     let left = deadline.saturating_duration_since(Instant::now());
     let life = Duration::from_millis(ms).min(left);
-    let survivor = Command::new("sleep")
+    let mut command = Command::new("sleep");
+    command
         .arg(format!("{}.{:03}", life.as_secs(), life.subsec_millis()))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    match group {
+        Group::Fake => {}
+        Group::Own => {
+            std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        }
+    }
+    let survivor = command
         .spawn()
         .map_err(|error| format!("cannot start the survivor: {error}"))?;
     // Not reaped here: the fake exits first and the survivor is reparented.
