@@ -2,21 +2,22 @@
 
 use super::disk::{PAGE_BYTES, Wal, WalLimits};
 use super::{
-    AcceptanceRecord, ActiveTurn, CancelCause, ClosedOutcome, ClosedRecord, ClosingRecord, Command,
-    CommitOutcome, Connection, Duration, EventRecord, EventsPage, EventsQuery, EventsRead,
-    EvidenceRefs, EvidenceRoot, FAILURE_BATCH_CANCELLATIONS, FailureResolutionRecord, Identity,
-    InstanceRecord, KeyedOperation, ListPage, ListQuery, MIGRATABLE_VERSION, MetadataExt,
-    OperationRecord, OperationVerb, OptionalExtension, PAGE_MAX, PAGE_SCAN, PAGE_WRAPPER, Path,
-    Predecessors, Prompt, QueuedSummary, QueuedTurn, ReadCorruption, ReceiptRecord, ResumeRecord,
-    RevisableTurn, RevisionRecord, SESSION_QUEUE_LIMIT, STATUS_ANCHORS, STATUS_QUEUE, STATUS_TURNS,
-    SessionEventRecord, SessionId, SessionRoute, SessionSnapshot, SessionStatus, SessionSummary,
-    SpawnKey, SpawnRecord, StatusQuery, StatusTurn, StepRow, StepsRecord, StoreError,
-    StoreFailureKind, StoredEvent, StoredSpawnKey, SubmissionRecord, SubmitFailedRecord,
-    TerminalCancel, TerminalExtras, TerminalFacts, TerminalRecord, TransactionBehavior,
-    TreeReceipt, TurnNumber, UnfinishedTurn, Value, check_schema_version, commit_anchor_identified,
-    commit_anchor_intent, commit_arm_intent, commit_group_absence, commit_server_turn,
-    commit_vendor_facts, count_unproven_anchors, fs, oneshot, params, read_anchor_cohort,
-    read_anchor_owners, read_anchor_records, read_server_links,
+    AcceptanceRecord, ActiveTurn, CancelCause, ClosedOutcome, ClosedRecord, ClosingOutcome,
+    ClosingRecord, Command, CommitOutcome, Connection, Duration, EventRecord, EventsPage,
+    EventsQuery, EventsRead, EvidenceRefs, EvidenceRoot, FAILURE_BATCH_CANCELLATIONS,
+    FailureResolutionRecord, Identity, InstanceRecord, KeyedOperation, ListPage, ListQuery,
+    MIGRATABLE_VERSION, MetadataExt, OperationRecord, OperationVerb, OptionalExtension, PAGE_MAX,
+    PAGE_SCAN, PAGE_WRAPPER, Path, Predecessors, Prompt, QueuedSummary, QueuedTurn, ReadCorruption,
+    ReceiptRecord, ResumeRecord, RevisableTurn, RevisionRecord, SESSION_QUEUE_LIMIT,
+    STATUS_ANCHORS, STATUS_QUEUE, STATUS_TURNS, SessionEventRecord, SessionId, SessionRoute,
+    SessionSnapshot, SessionStatus, SessionSummary, SpawnKey, SpawnRecord, StatusQuery, StatusTurn,
+    StepRow, StepsRecord, StoreError, StoreFailureKind, StoredEvent, StoredSpawnKey,
+    SubmissionRecord, SubmitFailedRecord, TerminalCancel, TerminalExtras, TerminalFacts,
+    TerminalRecord, TransactionBehavior, TreeReceipt, TurnNumber, UnfinishedTurn, Value,
+    check_schema_version, commit_anchor_identified, commit_anchor_intent, commit_arm_intent,
+    commit_group_absence, commit_server_turn, commit_vendor_facts, count_unproven_anchors, fs,
+    oneshot, params, read_anchor_cohort, read_anchor_owners, read_anchor_records,
+    read_server_links,
     steer::{
         commit_steer_intent, commit_steer_outcome, record_steer_outcome, resolve_steer_intents,
     },
@@ -24,9 +25,9 @@ use super::{
     tree_sql::{
         append_notice, authenticate_node, check_child_spawn, check_tree_resume, commit_mail_ack,
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
-        commit_tree_op_escalation, read_cleanup_evidence, read_mail_page, read_open_tree_ops,
-        read_root, read_root_key, read_root_status, read_session_tree, read_session_tree_status,
-        read_tree_op,
+        commit_tree_op_escalation, open_children, read_cleanup_evidence, read_mail_page,
+        read_open_tree_ops, read_root, read_root_key, read_root_status, read_session_tree,
+        read_session_tree_status, read_tree_op, session_mail,
     },
 };
 use crate::{
@@ -1973,8 +1974,12 @@ fn update_session_state(
 }
 
 /// Design §4 step 6: the `closing` gate and a keyed close's intent row. A
-/// closed session is refused; a session already closing only gains the row.
-fn commit_closing(conn: &mut Connection, record: &ClosingRecord) -> Result<(), StoreError> {
+/// closed session is refused; one with open children (ownership §3.4)
+/// writes nothing; a session already closing only gains the row.
+fn commit_closing(
+    conn: &mut Connection,
+    record: &ClosingRecord,
+) -> Result<ClosingOutcome, StoreError> {
     let session = &record.session_id;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -1990,6 +1995,10 @@ fn commit_closing(conn: &mut Connection, record: &ClosingRecord) -> Result<(), S
         .ok_or(StoreError::Constraint("session does not exist"))?;
     if state == "closed" {
         return Err(StoreError::Refused("session is closed"));
+    }
+    let children = open_children(&tx, session)?;
+    if children > 0 {
+        return Ok(ClosingOutcome::ChildrenOpen(children));
     }
     tx.execute(
         "UPDATE sessions SET admission='closing' WHERE id=?1",
@@ -2009,7 +2018,8 @@ fn commit_closing(conn: &mut Connection, record: &ClosingRecord) -> Result<(), S
         .map_err(sql_error)?;
     }
     before_commit!("store.commit.closing");
-    commit(tx)
+    commit(tx)?;
+    Ok(ClosingOutcome::Closing)
 }
 
 /// Design §4 dispatcher step 5: `Closed` with the close result derived in
@@ -2076,7 +2086,9 @@ fn commit_closed(
 /// close cancelled, in turn order (state `cancelled` with cause `close`:
 /// a close-stopped `unknown` turn counts once revised to `cancelled`), and
 /// `quiescent` cleanup only when [`session_cleanup_uncertain`] is false;
-/// `leftovers` always present, null.
+/// `leftovers` always present, null; the session's mailbox cursor and its
+/// open children (ownership §3.4: non-zero only after a forced daemon
+/// stop, §8.6).
 fn derive_close_result(conn: &Connection, session: &SessionId) -> Result<Value, StoreError> {
     let mut query = conn
         .prepare_cached(
@@ -2093,6 +2105,7 @@ fn derive_close_result(conn: &Connection, session: &SessionId) -> Result<Value, 
         })
         .collect::<Result<Vec<_>, _>>()?;
     let unproven = session_cleanup_uncertain(conn, session.as_str())?;
+    let mail = session_mail(conn, session)?;
     Ok(serde_json::json!({
         "session_id": session.as_str(),
         "state": "closed",
@@ -2100,6 +2113,12 @@ fn derive_close_result(conn: &Connection, session: &SessionId) -> Result<Value, 
         "cleanup": if unproven { "uncertain" } else { "quiescent" },
         // No close here reports a stopped server yet (via-jm4.28).
         "leftovers": Value::Null,
+        "mailbox": {
+            "head": mail.head,
+            "acked_through": mail.acked_through,
+            "pending": mail.head - mail.acked_through,
+        },
+        "open_children": open_children(conn, session)?,
     }))
 }
 

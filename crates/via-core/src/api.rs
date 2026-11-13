@@ -839,9 +839,8 @@ pub(crate) struct RootLimitParams {
     pub(crate) max_depth: Option<u32>,
 }
 
-/// Strict ownership §3.2 `root/open` parameters. `deadline_ms` and
-/// `ceiling` are refused until the aggregate deadline and session
-/// parents land, and so is a `max_depth` above 1.
+/// Strict ownership §3.2 `root/open` parameters. `deadline_ms` is refused
+/// until the aggregate deadline lands.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RootOpenParams {
@@ -866,7 +865,8 @@ pub(crate) const MAX_CHILDREN: u32 = 32;
 
 impl RootOpenParams {
     /// The tree's limits, defaulted; a member out of range, or one whose
-    /// enforcement has not landed, is `invalid_params` naming it.
+    /// enforcement has not landed (`deadline_ms`), is `invalid_params`
+    /// naming it.
     pub(crate) fn limits(&self) -> Result<via_store::TreeLimits, ApiError> {
         if self
             .label
@@ -884,13 +884,6 @@ impl RootOpenParams {
                 ApiError::INVALID_PARAMS,
                 Named::field("deadline_ms"),
                 "deadline_ms is not supported yet",
-            ));
-        }
-        if self.ceiling.is_some() {
-            return Err(ApiError::naming(
-                ApiError::INVALID_PARAMS,
-                Named::field("ceiling"),
-                "ceiling is not supported yet",
             ));
         }
         let limits = self.limits.as_ref();
@@ -912,17 +905,33 @@ impl RootOpenParams {
                 "limits.max_depth must be 1 to 4",
             ));
         }
-        if max_depth > 1 {
-            return Err(ApiError::naming(
-                ApiError::INVALID_PARAMS,
-                Named::field("limits.max_depth"),
-                "limits.max_depth above 1 is not supported yet",
-            ));
-        }
         Ok(via_store::TreeLimits {
             max_children,
             max_depth,
         })
+    }
+}
+
+impl RootOpenParams {
+    /// The ceiling (ownership §3.2): C1's `bound` shape of at most 32 KiB
+    /// encoded whose `extra_write_dirs` are absolute (a root has no `cwd`);
+    /// `None` without one. Anything else is `invalid_params` naming
+    /// `ceiling`.
+    pub(crate) fn ceiling(&self) -> Result<Option<via_adapters::Bound>, ApiError> {
+        let invalid =
+            |message| ApiError::naming(ApiError::INVALID_PARAMS, Named::field("ceiling"), message);
+        let Some(raw) = self.ceiling.as_deref() else {
+            return Ok(None);
+        };
+        if raw.get().len() > BOUND_MAX {
+            return Err(invalid("ceiling is longer than 32 KiB encoded"));
+        }
+        let ceiling: via_adapters::Bound = serde_json::from_str(raw.get())
+            .map_err(|_| invalid("ceiling is {mode, extra_write_dirs, network}"))?;
+        if !ceiling.extra_write_dirs.iter().all(|dir| dir.is_absolute()) {
+            return Err(invalid("ceiling extra_write_dirs must be absolute"));
+        }
+        Ok(Some(ceiling))
     }
 }
 
@@ -1725,6 +1734,28 @@ impl ApiError {
             kind: "tree_deadline_passed",
             message: "the tree's deadline has passed",
             detail: Some(Box::new(json!({"deadline_at": deadline_at}))),
+            ..Self::ROOT_NOT_FOUND
+        }
+    }
+    /// A receipt's bound exceeds a governing bound (ownership §3.12, §4):
+    /// `data: {field, dimension, ancestor}`.
+    pub(crate) fn bound_exceeds_parent(detail: Value) -> Self {
+        Self {
+            code: -32023,
+            kind: "bound_exceeds_parent",
+            message: "the bound exceeds an ancestor's bound or the root's ceiling",
+            detail: Some(Box::new(detail)),
+            ..Self::ROOT_NOT_FOUND
+        }
+    }
+    /// A plain `close` of a session with open children (ownership §3.4,
+    /// §3.12): `data.open_children`.
+    pub(crate) fn children_open(open_children: u32) -> Self {
+        Self {
+            code: -32026,
+            kind: "children_open",
+            message: "the session has open children; close them or the tree first",
+            detail: Some(Box::new(json!({"open_children": open_children}))),
             ..Self::ROOT_NOT_FOUND
         }
     }

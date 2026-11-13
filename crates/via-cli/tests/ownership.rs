@@ -2,7 +2,10 @@
 //! §3.2, §3.3, §3.5, §3.6, §3.11, §6.2): a root and its direct children,
 //! one notice per terminal turn in the root's mailbox, the mailbox's paging,
 //! acknowledgement and long-poll, fan-out and key replay, and the root
-//! handle's authority over its children.
+//! handle's authority over its children. Ownership O3 (§3.2, §3.4, §6.1,
+//! §8.6): session parents, the ceiling, `children_open`, close results
+//! with `mailbox` and `open_children`, a forced stop over open children,
+//! and one harness-process slot shared by a parent and its child.
 
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
@@ -31,6 +34,8 @@ const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
 const A_HANDLE: &str = "h_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 /// Child B's own handle.
 const B_HANDLE: &str = "h_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+/// A grandchild's own handle.
+const G_HANDLE: &str = "h_GGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGA";
 
 /// Every terminal turn of a tree session has exactly one revision-0
 /// notice, and no turn that has not ended has one (ownership §5.1, §7.1).
@@ -949,10 +954,10 @@ fn o2_root_handle_authority() -> TestResult {
     })
 }
 
-/// Ownership O2 scope: `deadline_ms`, `ceiling` and `max_depth` above 1 are
-/// refused until O5 and O3, as is a session `parent`; a parent is checked
-/// before anything is written or read (§2 order: parse, parent exists,
-/// handle, then the instructions file).
+/// Ownership O2 scope, narrowed by O3: `deadline_ms` is refused until O5;
+/// a `ceiling` that is no bound and `max_depth` above 4 are invalid; a
+/// parent is checked before anything is written or read (§2 order: parse,
+/// parent exists, handle, then the instructions file).
 #[test]
 #[expect(
     clippy::too_many_lines,
@@ -989,7 +994,7 @@ fn o2_refusals_until_their_slice() -> TestResult {
             ),
             (
                 "root/open",
-                json!({"handle":ROOT_HANDLE,"limits":{"max_depth":2}}),
+                json!({"handle":ROOT_HANDLE,"limits":{"max_depth":5}}),
                 "invalid_params",
                 "limits.max_depth",
             ),
@@ -1002,8 +1007,8 @@ fn o2_refusals_until_their_slice() -> TestResult {
             (
                 "spawn",
                 spawn("s_000000000000", Some(ROOT_HANDLE)),
-                "invalid_params",
-                "parent",
+                "session_not_found",
+                "",
             ),
             (
                 "spawn",
@@ -1063,5 +1068,346 @@ fn o2_refusals_until_their_slice() -> TestResult {
                 && sandbox.count("SELECT count(*) FROM roots")? == 1,
             || "a refused request wrote".to_owned(),
         )
+    })
+}
+
+/// `via spawn --background` of a fake child of `parent` (a root or a
+/// session), authorized by `parent_handle` read from a file.
+fn spawn_under(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    (parent, parent_handle): (&str, &str),
+    (prompt, handle): (&str, &str),
+) -> Result<Value, ScenarioError> {
+    let file = handle_file(sandbox, parent_handle)?;
+    cli(
+        sandbox,
+        evidence,
+        &format!("spawn_{prompt}"),
+        &spawn_args(parent, &file, (prompt, handle)),
+    )
+}
+
+fn spawn_args<'a>(
+    parent: &'a str,
+    file: &'a str,
+    (prompt, handle): (&'a str, &'a str),
+) -> Vec<&'a str> {
+    vec![
+        "spawn",
+        "--harness",
+        "fake",
+        "--model",
+        "fake",
+        "--prompt",
+        prompt,
+        "--handle",
+        handle,
+        "--parent",
+        parent,
+        "--parent-handle-file",
+        file,
+        "--background",
+        "--json",
+    ]
+}
+
+/// `via close <session>` under `handle`.
+fn close(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    name: &str,
+    (session, handle): (&str, &str),
+) -> Result<Value, ScenarioError> {
+    cli(
+        sandbox,
+        evidence,
+        name,
+        &["close", session, "--handle", handle, "--json"],
+    )
+}
+
+/// Roadmap O3 through C1: `via root open` with `--max-depth` and a
+/// `--ceiling`; the ceiling refuses an unbounded child in the root's name;
+/// a depth-2 child spawned with `--parent s_…`; plain `close` of a parent
+/// with an open child is `children_open`; the parent's own mailbox and ack;
+/// close results with `mailbox` and `open_children`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one tree's lifecycle keeps its steps and checks together"
+)]
+fn o3_session_parents_through_c1() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1")];
+    scenario(
+        "o3_session_parents",
+        &fixture(&scripts),
+        |sandbox, evidence| {
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let capped = cli(
+                sandbox,
+                evidence,
+                "root_open_ceiling",
+                &[
+                    "root",
+                    "open",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--ceiling-bound",
+                    "workspace_write",
+                    "--ceiling-allow-dir",
+                    "/via-o3/allowed",
+                    "--json",
+                ],
+            )?;
+            check(
+                capped["ceiling"]
+                    == json!({"mode":"workspace_write","extra_write_dirs":["/via-o3/allowed"],
+                          "network":false}),
+                || format!("unexpected ceiling: {capped}"),
+            )?;
+            let capped = text(&capped, "root_id")?;
+            let file = handle_file(sandbox, ROOT_HANDLE)?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "spawn_unbounded",
+                &spawn_args(&capped, &file, ("x1", A_HANDLE)),
+                "bound_exceeds_parent",
+            )?;
+            check(
+                error["code"] == -32023
+                    && error["data"]["field"] == "bound"
+                    && error["data"]["dimension"] == "unstated"
+                    && error["data"]["ancestor"] == capped.as_str(),
+                || format!("unexpected bound refusal: {error}"),
+            )?;
+            let opened = root_open(sandbox, evidence, &["--max-depth", "2"])?;
+            check(
+                opened["limits"] == json!({"max_children":32,"max_depth":2})
+                    && opened["ceiling"].is_null(),
+                || format!("unexpected root receipt: {opened}"),
+            )?;
+            let root = text(&opened, "root_id")?;
+            let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+            let parent = text(&parent, "session_id")?;
+            sandbox.await_gate("p1")?;
+            let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+            check(
+                child["parent"] == parent.as_str()
+                    && child["root"] == root.as_str()
+                    && child["depth"] == 2,
+                || format!("unexpected depth-2 receipt: {child}"),
+            )?;
+            let child = text(&child, "session_id")?;
+            // Depth 3 exceeds the root's `max_depth`.
+            let file = handle_file(sandbox, B_HANDLE)?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "spawn_too_deep",
+                &spawn_args(&child, &file, ("g1", G_HANDLE)),
+                "tree_limit",
+            )?;
+            check(
+                error["data"]["limit"] == "max_depth" && error["data"]["max"] == 2,
+                || format!("unexpected tree_limit: {error}"),
+            )?;
+            wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+            let error = refused(
+                sandbox,
+                evidence,
+                "close_parent_open",
+                &["close", &parent, "--handle", A_HANDLE, "--json"],
+                "children_open",
+            )?;
+            check(
+                error["code"] == -32026 && error["data"]["open_children"] == 1,
+                || format!("unexpected children_open: {error}"),
+            )?;
+            let page = mailbox(sandbox, evidence, "mailbox_parent", &parent, &[])?;
+            check(
+                page["parent"] == parent.as_str()
+                    && page["head"] == 1
+                    && notices(&page)? == [(child.clone(), 1, "completed".to_owned(), 0)],
+                || format!("unexpected parent mailbox: {page}"),
+            )?;
+            let acked = ack(sandbox, evidence, "ack_parent", (&parent, 1, A_HANDLE))?;
+            check(acked["pending"] == 0, || format!("unexpected ack: {acked}"))?;
+            // The root's handle authorizes its grandchild.
+            let closed = close(sandbox, evidence, "close_child", (&child, ROOT_HANDLE))?;
+            check(
+                closed["state"] == "closed"
+                    && closed["mailbox"] == json!({"head":0,"acked_through":0,"pending":0})
+                    && closed["open_children"] == 0,
+                || format!("unexpected child close result: {closed}"),
+            )?;
+            sandbox.release_gate("p1").map_err(infra)?;
+            wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+            let closed = close(sandbox, evidence, "close_parent", (&parent, A_HANDLE))?;
+            check(
+                closed["state"] == "closed"
+                    && closed["mailbox"] == json!({"head":1,"acked_through":1,"pending":0})
+                    && closed["open_children"] == 0,
+                || format!("unexpected parent close result: {closed}"),
+            )?;
+            let status = cli(
+                sandbox,
+                evidence,
+                "status_child",
+                &["status", &child, "--json"],
+            )?;
+            check(
+                status["parent"] == parent.as_str()
+                    && status["root"] == root.as_str()
+                    && status["depth"] == 2,
+                || format!("unexpected grandchild status: {status}"),
+            )?;
+            notices_match_terminals(sandbox)
+        },
+    )
+}
+
+/// Ownership §8.6, roadmap O3: `daemon stop --force` closes a parent with
+/// unfinished work although it has an open child. After a restart the
+/// child stays controllable through the closed parent's handle, its
+/// notices still append to the parent's mailbox, no child can be spawned
+/// under the parent, and the parent's close result reports its open child.
+#[test]
+fn o3_a_forced_stop_closes_a_parent_over_its_open_child() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1"), completes(2, "c2")];
+    scenario("o3_forced_stop", &fixture(&scripts), |sandbox, evidence| {
+        let daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "2"])?,
+            "root_id",
+        )?;
+        let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+        let parent = text(&parent, "session_id")?;
+        sandbox.await_gate("p1")?;
+        let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+        let child = text(&child, "session_id")?;
+        wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+        daemon.shutdown()?;
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let states = |name: &str| -> Result<(Value, Value), ScenarioError> {
+            let parent = cli(
+                sandbox,
+                evidence,
+                &format!("{name}_parent"),
+                &["status", &parent, "--json"],
+            )?;
+            let child = cli(
+                sandbox,
+                evidence,
+                &format!("{name}_child"),
+                &["status", &child, "--json"],
+            )?;
+            Ok((parent["state"].clone(), child["state"].clone()))
+        };
+        let (parent_state, child_state) = states("status_restarted")?;
+        check(parent_state == "closed" && child_state == "idle", || {
+            format!("after the forced stop: parent {parent_state}, child {child_state}")
+        })?;
+        let closed = close(sandbox, evidence, "close_result_open", (&parent, A_HANDLE))?;
+        check(
+            closed["state"] == "closed" && closed["open_children"] == 1,
+            || format!("the forced close result hides its open child: {closed}"),
+        )?;
+        cli(
+            sandbox,
+            evidence,
+            "resume_child",
+            &[
+                "resume", &child, "--prompt", "c2", "--handle", A_HANDLE, "--json",
+            ],
+        )?;
+        wait(sandbox, evidence, &format!("{child}/2"), "completed")?;
+        let page = mailbox(sandbox, evidence, "mailbox_parent", &parent, &[])?;
+        check(
+            notices(&page)?
+                == [
+                    (child.clone(), 1, "completed".to_owned(), 0),
+                    (child.clone(), 2, "completed".to_owned(), 0),
+                ],
+            || format!("a notice missing after the parent closed: {page}"),
+        )?;
+        let file = handle_file(sandbox, A_HANDLE)?;
+        let error = refused(
+            sandbox,
+            evidence,
+            "spawn_under_closed",
+            &spawn_args(&parent, &file, ("g1", G_HANDLE)),
+            "session_closed",
+        )?;
+        check(error["data"]["field"] == "parent", || {
+            format!("unexpected session_closed: {error}")
+        })?;
+        close(sandbox, evidence, "close_child", (&child, A_HANDLE))?;
+        let closed = close(sandbox, evidence, "close_result_none", (&parent, A_HANDLE))?;
+        check(closed["open_children"] == 0, || {
+            format!("the close result's open_children is stale: {closed}")
+        })?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// Ownership §6.1, roadmap O3: at `harness_processes.limit` 1 a parent's
+/// running turn holds the only slot; a `wait` on its queued child times
+/// out, and the child runs once the parent's turn ends. (The tree-settled
+/// `wait` of the roadmap's wording lands with O4's tree operations.)
+#[test]
+fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
+    let scripts = [held(1, "p1"), completes(1, "c1")];
+    scenario("o3_one_slot", &fixture(&scripts), |sandbox, evidence| {
+        let config = sandbox.state.join("daemon.json");
+        fs::write(&config, r#"{"harness_processes":{"limit":1}}"#).map_err(infra)?;
+        fs::set_permissions(&config, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .map_err(infra)?;
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(
+            &root_open(sandbox, evidence, &["--max-depth", "2"])?,
+            "root_id",
+        )?;
+        let parent = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("p1", A_HANDLE))?;
+        let parent = text(&parent, "session_id")?;
+        sandbox.await_gate("p1")?;
+        let child = spawn_under(sandbox, evidence, (&parent, A_HANDLE), ("c1", B_HANDLE))?;
+        let child = text(&child, "session_id")?;
+        let status = cli(
+            sandbox,
+            evidence,
+            "daemon_status",
+            &["daemon", "status", "--json"],
+        )?;
+        check(status["harness_processes"]["limit"] == 1, || {
+            format!("the slot limit was not applied: {status}")
+        })?;
+        refused(
+            sandbox,
+            evidence,
+            "wait_child_starved",
+            &[
+                "wait",
+                &format!("{child}/1"),
+                "--timeout-ms",
+                "1000",
+                "--json",
+            ],
+            "wait_timeout",
+        )?;
+        let queued = cli(
+            sandbox,
+            evidence,
+            "status_child_queued",
+            &["status", &child, "--json"],
+        )?;
+        check(queued["turns"][0]["state"] == "queued", || {
+            format!("the child ran without a slot: {queued}")
+        })?;
+        sandbox.release_gate("p1").map_err(infra)?;
+        wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+        wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+        notices_match_terminals(sandbox)
     })
 }

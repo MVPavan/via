@@ -305,10 +305,10 @@ pub use structured_output::StructuredOutputRef;
 
 pub use runtime::{
     ANCHOR_PAGE_LIMIT, AcceptanceRecord, ActiveTurn, AnchorCohort, AnchorIdentity, AnchorIntent,
-    AnchorIntentReceipt, AnchorOwner, AnchorPhase, AnchorRecord, CancelCause, ChildCounts,
+    AnchorIntentReceipt, AnchorOwner, AnchorPhase, AnchorRecord, Bounds, CancelCause, ChildCounts,
     ChildSpawn, CleanupEvidence, CloseIntent, CloseMode, ClosedOutcome, ClosedRecord,
-    ClosingRecord, ENVELOPE_MAX, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EventRecord, EventsPage,
-    EventsQuery, EventsRead, EvidenceRefs, EvidenceScope, FAILURE_BATCH_CANCELLATIONS,
+    ClosingOutcome, ClosingRecord, ENVELOPE_MAX, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EventRecord,
+    EventsPage, EventsQuery, EventsRead, EvidenceRefs, EvidenceScope, FAILURE_BATCH_CANCELLATIONS,
     FailureResolutionRecord, GroupAbsenceRecord, InstanceRecord, KeyedOperation, ListPage,
     ListQuery, MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX,
     OperationRecord, OperationVerb, PAGE_BYTES, PAGE_MAX, Predecessors, ProcessJournal, Prompt,

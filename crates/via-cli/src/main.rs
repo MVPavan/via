@@ -154,7 +154,7 @@ struct SpawnArgs {
     /// Key that makes a retried spawn return the original receipt
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
-    /// Root (r_...) that owns the new session
+    /// Root (r_...) or session (s_...) that owns the new session
     #[arg(long, value_name = "ID")]
     parent: Option<String>,
     #[arg(

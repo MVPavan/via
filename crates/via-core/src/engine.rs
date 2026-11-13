@@ -20,6 +20,7 @@ use via_adapters::{AdapterConfig, AdapterSet, CancellationToken, RuntimeConfig, 
 use via_store::{Store, StoreClient, StoreLock};
 
 mod batch;
+mod bounds;
 mod close;
 mod control;
 mod drive;
@@ -201,6 +202,9 @@ struct Faults {
     hold_before_close: AtomicBool,
     /// The next receipt commit waits for `release` first, holding `admission`.
     hold_receipt: AtomicBool,
+    /// The next tree receipt waits for `release` after its governing
+    /// bounds were read and checked, before its commit, holding `admission`.
+    hold_tree_receipt: AtomicBool,
     /// A turn decided `Run` waits for `grant_release` before its grant.
     hold_before_grant: AtomicBool,
     grant_paused: tokio::sync::Notify,

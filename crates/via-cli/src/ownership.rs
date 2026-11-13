@@ -34,9 +34,25 @@ pub(crate) struct RootOpenArgs {
     /// Most open child sessions at once (1 to 32, default 32)
     #[arg(long, value_name = "N")]
     max_children: Option<u32>,
-    /// Deepest level of child sessions (default 1)
+    /// Deepest level of child sessions (1 to 4, default 1)
     #[arg(long, value_name = "N")]
     max_depth: Option<u32>,
+    #[arg(
+        long,
+        value_name = "MODE",
+        help = "Widest bound any session in the tree may run with: read_only, workspace_write or full"
+    )]
+    ceiling_bound: Option<String>,
+    /// Writable directory of the ceiling, absolute (repeatable)
+    #[arg(
+        long = "ceiling-allow-dir",
+        requires = "ceiling_bound",
+        value_name = "DIR"
+    )]
+    ceiling_allow_dirs: Vec<String>,
+    /// Allow network access within the ceiling
+    #[arg(long, requires = "ceiling_bound")]
+    ceiling_network: bool,
     /// Key that makes a retried open return the original receipt
     #[arg(long, value_name = "KEY")]
     idempotency_key: Option<String>,
@@ -128,6 +144,13 @@ pub(crate) fn root_open(args: RootOpenArgs) -> anyhow::Result<i32> {
             limits["max_depth"] = Value::from(max);
         }
         params["limits"] = limits;
+    }
+    if let Some(mode) = args.ceiling_bound {
+        params["ceiling"] = json!({
+            "mode": mode,
+            "extra_write_dirs": args.ceiling_allow_dirs,
+            "network": args.ceiling_network,
+        });
     }
     if let Some(key) = args.idempotency_key {
         params["idempotency_key"] = Value::String(key);
