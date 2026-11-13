@@ -417,6 +417,141 @@ pub struct WaitParams {
 /// `wait` bound when the caller gives no `timeout_ms`.
 pub const DEFAULT_WAIT_MS: u64 = 30_000;
 
+/// The members that make a `wait`, `cancel` or `close` a tree request
+/// (ownership §3.7–§3.10): `tree`, and for `cancel` and `close` a `root`.
+/// Read leniently, only to route the request to its strict parameters.
+#[derive(Deserialize)]
+struct TreeProbe {
+    #[serde(default)]
+    tree: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    root: Option<serde::de::IgnoredAny>,
+}
+
+/// Whether raw `wait`, `cancel` or `close` params name a tree request: a
+/// `tree` member, or a `root` (a root close is always a tree close, and a
+/// root cancel must say `tree`). Params that do not parse are not, so the
+/// plain method's strict parsing reports them.
+pub fn tree_request(raw_params: &str) -> bool {
+    serde_json::from_str::<TreeProbe>(raw_params)
+        .is_ok_and(|probe| probe.tree.is_some() || probe.root.is_some())
+}
+
+/// Exactly one of `session` and `root` (ownership §3.1).
+fn one_node(
+    session: Option<&SessionId>,
+    root: Option<&via_store::RootId>,
+) -> Result<via_store::Node, ApiError> {
+    match (session, root) {
+        (Some(session), None) => Ok(via_store::Node::Session(session.clone())),
+        (None, Some(root)) => Ok(via_store::Node::Root(root.clone())),
+        _ => Err(ApiError::INVALID_PARAMS),
+    }
+}
+
+/// Strict tree `wait` parameters (ownership §3.7).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitTreeParams {
+    /// A session node; exactly one of `session` and `root`.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// A root node.
+    #[serde(default)]
+    pub root: Option<via_store::RootId>,
+    /// Must be `true`.
+    pub tree: bool,
+    /// Bound on the wait; [`DEFAULT_WAIT_MS`] when absent.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl WaitTreeParams {
+    /// The node, once `tree` is true and exactly one node is named.
+    pub(crate) fn node(&self) -> Result<via_store::Node, ApiError> {
+        if !self.tree {
+            return Err(ApiError::INVALID_PARAMS);
+        }
+        one_node(self.session.as_ref(), self.root.as_ref())
+    }
+}
+
+/// Strict subtree `cancel` parameters (ownership §3.9): `turn` is not one.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeCancelParams {
+    /// A session node; exactly one of `session` and `root`.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// A root node.
+    #[serde(default)]
+    pub root: Option<via_store::RootId>,
+    /// The node's or an ancestor's handle.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// Must be `true`.
+    pub tree: bool,
+    /// Grace before each running target is forced, from acceptance;
+    /// [`DEFAULT_FORCE_AFTER_MS`] when absent.
+    #[serde(default)]
+    pub force_after_ms: Option<u64>,
+    /// Reply only once the operation ends.
+    #[serde(default)]
+    pub wait: bool,
+    /// The operation key (ownership §3.8), scoped to the tree.
+    #[serde(default)]
+    pub op_key: Option<String>,
+}
+
+impl TreeCancelParams {
+    /// The node, once `tree` is true and exactly one node is named.
+    pub(crate) fn node(&self) -> Result<via_store::Node, ApiError> {
+        if !self.tree {
+            return Err(ApiError::INVALID_PARAMS);
+        }
+        one_node(self.session.as_ref(), self.root.as_ref())
+    }
+}
+
+/// Strict subtree and root `close` parameters (ownership §3.10).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreeCloseParams {
+    /// A session node; exactly one of `session` and `root`.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// A root node: always a tree close.
+    #[serde(default)]
+    pub root: Option<via_store::RootId>,
+    /// The node's or an ancestor's handle.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// Required `true` for a session node; optional for a root.
+    #[serde(default)]
+    pub tree: Option<bool>,
+    /// Graceful by default.
+    #[serde(default)]
+    pub mode: CloseMode,
+    /// The operation's deadline from acceptance;
+    /// [`DEFAULT_CLOSE_DEADLINE_MS`] when absent.
+    #[serde(default)]
+    pub deadline_ms: Option<u64>,
+    /// The operation key (ownership §3.8), scoped to the tree.
+    #[serde(default)]
+    pub op_key: Option<String>,
+}
+
+impl TreeCloseParams {
+    /// The node: a root, with `tree` absent or true; a session, with
+    /// `tree: true`.
+    pub(crate) fn node(&self) -> Result<via_store::Node, ApiError> {
+        match (self.tree, &self.root) {
+            (Some(false), _) | (None, None) => Err(ApiError::INVALID_PARAMS),
+            _ => one_node(self.session.as_ref(), self.root.as_ref()),
+        }
+    }
+}
+
 /// Strict C1 §3.5 `cancel` parameters (design §3).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

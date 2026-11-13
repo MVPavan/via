@@ -127,7 +127,7 @@ pub enum RootState {
 
 /// A mailbox's cursor (ownership §5.2): the last notice's `seq` and the
 /// acknowledgement cursor; `acked_through ≤ head`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct MailCursor {
     /// The last notice's `seq`; 0 before the first.
     pub head: u64,
@@ -423,6 +423,73 @@ pub struct CleanupEvidence {
     pub incomplete: bool,
 }
 
+/// Why the submission gate refused a queued turn (ownership §3.8, §7.1):
+/// nothing was written and it is not a Store failure; the turn stays
+/// durably `queued` for its cancellation owner.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SubmissionGate {
+    /// The session has admission `closing`: a plain close or a tree close's
+    /// mark (the cancellation's cause is `close`).
+    Closing,
+    /// The session is in the subtree of an open tree cancel's node (cause
+    /// `cancel`).
+    TreeCancel,
+    /// The session is in the subtree of an open tree close's node (cause
+    /// `close`).
+    TreeClose,
+}
+
+/// The submission transaction's outcome (runtime §6 write order step 2).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Submitted {
+    /// `submitted_at` and `turn.submitted` committed: vendor I/O may follow.
+    Committed,
+    /// The gate refused the turn; nothing was written.
+    Gated(SubmissionGate),
+}
+
+/// A node's live subtree for tree `wait` (ownership §3.7), read in one
+/// request: open sessions only.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TreeSettle {
+    /// Open sessions strictly below the node.
+    pub open_sessions: u32,
+    /// Of those, by the state of their latest turn: `completed`.
+    pub completed: u32,
+    /// `failed`.
+    pub failed: u32,
+    /// `cancelled`.
+    pub cancelled: u32,
+    /// `unknown`.
+    pub unknown: u32,
+    /// Queued turns of those sessions.
+    pub queued: u32,
+    /// Running turns of those sessions.
+    pub running: u32,
+    /// An open tree operation covers the node: one on the root, the node
+    /// itself or an ancestor session.
+    pub operation_open: bool,
+    /// The node's mailbox cursor.
+    pub mail: MailCursor,
+}
+
+/// One captured cancel target as it stands (ownership §3.9).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TargetTurn {
+    /// The turn's session.
+    pub session: SessionId,
+    /// The turn.
+    pub turn: TurnNumber,
+    /// `turns.state`: `queued`, `running` or a terminal state.
+    pub state: String,
+    /// It has a durable submission: since the gate refuses every
+    /// submission in a covered session after acceptance, it was running
+    /// at acceptance.
+    pub submitted: bool,
+    /// The terminal envelope's `cancel`, once terminal.
+    pub cancel: Option<super::TerminalCancel>,
+}
+
 impl ChildSpawn {
     pub(super) fn bytes(&self) -> usize {
         self.parent.as_str().len() + ancestor_bytes(&self.ancestors)
@@ -682,6 +749,28 @@ impl StoreClient {
     ) -> Result<CleanupEvidence, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::CleanupEvidence(node.clone(), scope, reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Reads `node`'s live subtree for tree `wait` (ownership §3.7): its
+    /// open sessions by their latest turn's state, their queued and running
+    /// turns, whether an open operation covers the node, and the node's
+    /// mailbox cursor. Bounded by the tree's 256 open sessions. `None` for
+    /// no such node; a session outside every tree has an empty subtree.
+    pub async fn tree_settle(&self, node: &Node) -> Result<Option<TreeSettle>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TreeSettle(node.clone(), reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Reads captured cancel targets as they stand now (ownership §3.9), at
+    /// most a tree operation's 2,304 turns, in the given order.
+    pub async fn target_turns(
+        &self,
+        turns: Vec<(SessionId, TurnNumber)>,
+    ) -> Result<Vec<TargetTurn>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::TargetTurns(turns, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 }

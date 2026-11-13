@@ -421,8 +421,13 @@ impl TurnArgs {
 
 #[derive(Args)]
 struct WaitArgs {
-    /// Turn address (s_.../N) or session ID (its latest turn)
+    /// Turn address (s_.../N) or session ID (its latest turn); with --tree a
+    /// session or root ID (r_...)
     address: String,
+    /// Wait until no turn below the node is queued or running and no tree
+    /// operation covers it
+    #[arg(long)]
+    tree: bool,
     /// Give up after this many milliseconds (default 30000); the turn keeps running
     #[arg(long, value_name = "MS")]
     timeout_ms: Option<u64>,
@@ -458,17 +463,23 @@ struct SteerArgs {
 
 #[derive(Args)]
 struct CancelArgs {
-    /// Session ID (s_...)
+    /// Session ID (s_...); with --tree a session or root ID (r_...)
     session: String,
     /// Turn number to cancel (default: the running turn, else the latest)
-    #[arg(long, value_name = "N")]
+    #[arg(long, value_name = "N", conflicts_with = "tree")]
     turn: Option<u32>,
+    /// Cancel every queued and running turn below the node; sessions stay open
+    #[arg(long)]
+    tree: bool,
     /// Milliseconds the agent gets to stop before VIA forces it (default 10000)
     #[arg(long = "force-after", value_name = "MS")]
     force_after: Option<u64>,
     /// Reply only once the turn has stopped
     #[arg(long)]
     wait: bool,
+    /// Key that makes a retried tree cancel return the same operation
+    #[arg(long, value_name = "KEY", requires = "tree")]
+    op_key: Option<String>,
     #[command(flatten)]
     handle: HandleArgs,
     /// Print JSON even on a terminal
@@ -478,8 +489,11 @@ struct CancelArgs {
 
 #[derive(Args)]
 struct CloseArgs {
-    /// Session ID (s_...)
+    /// Session ID (s_...), or root ID (r_...): a root close is always a tree close
     session: String,
+    /// Close every open session below the node, deepest first, then the node
+    #[arg(long)]
+    tree: bool,
     /// graceful lets the agent stop on its own; force stops running work at once
     #[arg(long, value_parser = ["graceful", "force"])]
     mode: Option<String>,
@@ -989,6 +1003,9 @@ fn spawn_wait_ms() -> u64 {
 
 /// `via wait` (C1 §3.8).
 fn wait(args: &WaitArgs) -> anyhow::Result<i32> {
+    if args.tree {
+        return wait_tree(args);
+    }
     let mut params = json!({"address":args.address});
     let mut read = Duration::from_millis(via_core::DEFAULT_WAIT_MS);
     if let Some(timeout) = args.timeout_ms {
@@ -1004,6 +1021,37 @@ fn wait(args: &WaitArgs) -> anyhow::Result<i32> {
         return Ok(2);
     };
     Ok(envelope_exit_code(&envelope))
+}
+
+/// `via wait --tree` (ownership §3.7): exit 0 once settled, whatever the
+/// outcomes.
+fn wait_tree(args: &WaitArgs) -> anyhow::Result<i32> {
+    let mut params = node_params(&args.address);
+    params["tree"] = Value::Bool(true);
+    let mut read = Duration::from_millis(via_core::DEFAULT_WAIT_MS);
+    if let Some(timeout) = args.timeout_ms {
+        params["timeout_ms"] = Value::from(timeout);
+        read = Duration::from_millis(timeout);
+    }
+    let read = read.saturating_add(Duration::from_secs(5));
+    let _interrupt = exit_on_interrupt()?;
+    client::call_within(
+        "wait",
+        &params,
+        true,
+        Output::new(View::Other, args.json),
+        read,
+    )
+}
+
+/// The node member of a tree request (ownership §3.1): `root` for an
+/// `r_` id, else `session`.
+fn node_params(id: &str) -> Value {
+    if id.starts_with("r_") {
+        json!({ "root": id })
+    } else {
+        json!({ "session": id })
+    }
 }
 
 /// C1 §1: foreground spawn, wait and result share the terminal-envelope exit rule.
@@ -1179,7 +1227,18 @@ fn list(args: ListArgs) -> anyhow::Result<i32> {
 /// `via cancel` (C1 §3.5).
 fn cancel(args: &CancelArgs) -> anyhow::Result<i32> {
     let handle = args.handle.read(false)?;
-    let mut params = json!({"session":args.session,"handle":handle});
+    let mut params = if args.tree {
+        // Ownership §3.9: a subtree cancel.
+        let mut params = node_params(&args.session);
+        params["tree"] = Value::Bool(true);
+        if let Some(key) = &args.op_key {
+            params["op_key"] = Value::String(key.clone());
+        }
+        params
+    } else {
+        json!({"session":args.session})
+    };
+    params["handle"] = Value::String(handle);
     if let Some(turn) = args.turn {
         params["turn"] = Value::from(turn);
     }
@@ -1194,19 +1253,24 @@ fn cancel(args: &CancelArgs) -> anyhow::Result<i32> {
     } else {
         Duration::from_secs(30)
     };
-    client::call_within(
-        "cancel",
-        &params,
-        true,
-        Output::new(View::Cancelled, args.json),
-        read,
-    )
+    let view = if args.tree {
+        View::Other
+    } else {
+        View::Cancelled
+    };
+    client::call_within("cancel", &params, true, Output::new(view, args.json), read)
 }
 
 /// `via close` (C1 §3.6).
 fn close(args: CloseArgs) -> anyhow::Result<i32> {
     let handle = args.handle.read(false)?;
-    let mut params = json!({"session":args.session,"handle":handle});
+    // Ownership §3.10: `--tree`, or a root, is a tree close.
+    let tree = args.tree || args.session.starts_with("r_");
+    let mut params = node_params(&args.session);
+    if args.tree {
+        params["tree"] = Value::Bool(true);
+    }
+    params["handle"] = Value::String(handle);
     if let Some(mode) = args.mode {
         params["mode"] = Value::String(mode);
     }
@@ -1221,13 +1285,8 @@ fn close(args: CloseArgs) -> anyhow::Result<i32> {
     // The close replies once settled, within its deadline plus the
     // time a running turn's terminal takes.
     let read = read.saturating_add(Duration::from_secs(30));
-    client::call_within(
-        "close",
-        &params,
-        true,
-        Output::new(View::Closed, args.json),
-        read,
-    )
+    let view = if tree { View::Other } else { View::Closed };
+    client::call_within("close", &params, true, Output::new(view, args.json), read)
 }
 
 /// Exit status of a foreground `spawn`, `wait` or `events --follow` the

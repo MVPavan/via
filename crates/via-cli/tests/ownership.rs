@@ -1353,9 +1353,9 @@ fn o3_a_forced_stop_closes_a_parent_over_its_open_child() -> TestResult {
 }
 
 /// Ownership §6.1, roadmap O3: at `harness_processes.limit` 1 a parent's
-/// running turn holds the only slot; a `wait` on its queued child times
-/// out, and the child runs once the parent's turn ends. (The tree-settled
-/// `wait` of the roadmap's wording lands with O4's tree operations.)
+/// running turn holds the only slot; a `wait` on its queued child, and a
+/// tree `wait` of the parent (O4, §3.7), time out, and the child runs once
+/// the parent's turn ends, which settles the parent's subtree.
 #[test]
 fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
     let scripts = [held(1, "p1"), completes(1, "c1")];
@@ -1396,6 +1396,19 @@ fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
             ],
             "wait_timeout",
         )?;
+        // The tree-settled form (O4): the parent's subtree is its queued
+        // child; its own running turn is not in it.
+        let error = refused(
+            sandbox,
+            evidence,
+            "wait_tree_starved",
+            &["wait", &parent, "--tree", "--timeout-ms", "1000", "--json"],
+            "wait_timeout",
+        )?;
+        check(
+            error["data"]["queued"] == 1 && error["data"]["running"] == 0,
+            || format!("unexpected tree wait_timeout: {error}"),
+        )?;
         let queued = cli(
             sandbox,
             evidence,
@@ -1407,6 +1420,16 @@ fn o3_one_harness_process_slot_runs_the_child_after_the_parent() -> TestResult {
         })?;
         sandbox.release_gate("p1").map_err(infra)?;
         wait(sandbox, evidence, &format!("{parent}/1"), "completed")?;
+        let settled = cli(
+            sandbox,
+            evidence,
+            "wait_tree_settled",
+            &["wait", &parent, "--tree", "--timeout-ms", "15000", "--json"],
+        )?;
+        check(
+            settled["settled"] == true && settled["latest"]["completed"] == 1,
+            || format!("unexpected settled tree wait: {settled}"),
+        )?;
         wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
         notices_match_terminals(sandbox)
     })

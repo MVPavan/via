@@ -15,7 +15,9 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use via_adapters::{RouteError, StoreFailure};
-use via_store::{QueuedTurn, StoreClient, StoreError, SubmitFailedRecord};
+use via_store::{
+    CancelCause, QueuedTurn, StoreClient, StoreError, SubmissionGate, SubmitFailedRecord,
+};
 
 use super::drive::{Cancelled, Step, SubmitFailure};
 use super::journal::Head;
@@ -197,6 +199,17 @@ impl Engine {
                 (Some(queueing), FailureSite::Submission, SUBMISSION_FAILED)
             }
             SubmitFailure::Corrupt(queueing) => (queueing, FailureSite::CorruptRow, CORRUPT_ROW),
+            SubmitFailure::Gated(gate) => {
+                // Ownership §3.8: no agent I/O and no Store failure; the
+                // dispatcher now owns the turn's cancellation.
+                drop(connection);
+                let cause = match gate {
+                    SubmissionGate::Closing | SubmissionGate::TreeClose => CancelCause::Close,
+                    SubmissionGate::TreeCancel => CancelCause::Cancel,
+                };
+                slot.gated(turn, cause);
+                return Step::Next;
+            }
         };
         // No agent I/O: the harness-process slot is released first.
         drop(connection);

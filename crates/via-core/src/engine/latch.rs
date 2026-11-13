@@ -102,6 +102,10 @@ pub(super) enum FailureSite {
     Read,
     /// A queued turn's frozen row is present but unparseable (§7.3).
     CorruptRow,
+    /// A tree operation's own metadata write (ownership §3.8): its result
+    /// and `done`, a root's closure, a join's escalation; one known not
+    /// committed is retried once.
+    TreeOp,
 }
 
 impl FailureSite {
@@ -125,7 +129,8 @@ impl FailureSite {
             | Self::Journal
             | Self::Absence
             | Self::Read
-            | Self::CorruptRow => true,
+            | Self::CorruptRow
+            | Self::TreeOp => true,
             // The escalation: a turn's one resolution write failed.
             Self::Resolution | Self::Batch => false,
         }
@@ -137,7 +142,7 @@ impl FailureSite {
     /// turn's.
     fn scope(self) -> &'static str {
         match self {
-            Self::Receipt | Self::RequestCancel | Self::Closing => "request",
+            Self::Receipt | Self::RequestCancel | Self::Closing | Self::TreeOp => "request",
             Self::Closed | Self::SessionClosed | Self::Absence | Self::SessionEvent => "session",
             Self::Submission
             | Self::Event
@@ -286,7 +291,8 @@ fn failure_kind(site: FailureSite, outcome: WriteOutcome) -> &'static str {
             | FailureSite::Closing
             | FailureSite::Closed
             | FailureSite::ForcedTerminal
-            | FailureSite::Batch => "commit_failed",
+            | FailureSite::Batch
+            | FailureSite::TreeOp => "commit_failed",
             FailureSite::Evidence => "evidence_failed",
             FailureSite::Journal | FailureSite::Absence => "journal_failed",
             FailureSite::Read => "read_failed",

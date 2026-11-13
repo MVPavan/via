@@ -12,7 +12,7 @@ use super::{
     STATUS_ANCHORS, STATUS_QUEUE, STATUS_TURNS, SessionEventRecord, SessionId, SessionRoute,
     SessionSnapshot, SessionStatus, SessionSummary, SpawnKey, SpawnRecord, StatusQuery, StatusTurn,
     StepRow, StepsRecord, StoreError, StoreFailureKind, StoredEvent, StoredSpawnKey,
-    SubmissionRecord, SubmitFailedRecord, TerminalCancel, TerminalExtras, TerminalFacts,
+    SubmissionRecord, SubmitFailedRecord, Submitted, TerminalCancel, TerminalExtras, TerminalFacts,
     TerminalRecord, TransactionBehavior, TreeReceipt, TurnNumber, UnfinishedTurn, Value,
     check_schema_version, commit_anchor_identified, commit_anchor_intent, commit_arm_intent,
     commit_group_absence, commit_server_turn, commit_vendor_facts, count_unproven_anchors, fs,
@@ -27,7 +27,8 @@ use super::{
         commit_root, commit_root_closed, commit_tree_op, commit_tree_op_done,
         commit_tree_op_escalation, open_children, read_cleanup_evidence, read_mail_page,
         read_open_tree_ops, read_root, read_root_key, read_root_status, read_session_tree,
-        read_session_tree_status, read_tree_op, session_mail,
+        read_session_tree_status, read_target_turns, read_tree_op, read_tree_settle, session_mail,
+        submission_gate,
     },
 };
 use crate::{
@@ -362,6 +363,8 @@ impl Command {
                 | Self::TreeOpRead(..)
                 | Self::OpenTreeOps(..)
                 | Self::CleanupEvidence(..)
+                | Self::TreeSettle(..)
+                | Self::TargetTurns(..)
         )
     }
 
@@ -406,6 +409,8 @@ impl Command {
             Self::TreeOpRead(..) => "store.read.corrupt.tree_op",
             Self::OpenTreeOps(..) => "store.read.corrupt.open_tree_ops",
             Self::CleanupEvidence(..) => "store.read.corrupt.cleanup_evidence",
+            Self::TreeSettle(..) => "store.read.corrupt.tree_settle",
+            Self::TargetTurns(..) => "store.read.corrupt.target_turns",
             Self::Spawn(..)
             | Self::Resume(..)
             | Self::Submission(..)
@@ -576,6 +581,8 @@ fn serve_read(conn: &Connection, command: Command, corruption: &ReadCorruption) 
         Command::CleanupEvidence(node, scope, reply) => {
             reply!(reply, read_cleanup_evidence(conn, &node, scope));
         }
+        Command::TreeSettle(node, reply) => reply!(reply, read_tree_settle(conn, &node)),
+        Command::TargetTurns(turns, reply) => reply!(reply, read_target_turns(conn, &turns)),
         // `is_read` returned every other command above.
         command @ (Command::Spawn(..)
         | Command::Resume(..)
@@ -811,6 +818,8 @@ fn serve_mutation(conn: &mut Connection, command: Command) {
         | Command::TreeOpRead(..)
         | Command::OpenTreeOps(..)
         | Command::CleanupEvidence(..)
+        | Command::TreeSettle(..)
+        | Command::TargetTurns(..)
         | Command::VerifyBlobs(..)
         | Command::SweepBlobs(..)
         | Command::SteerIntentsResolved(..) => {}
@@ -1436,12 +1445,21 @@ fn read_next_seq(conn: &Connection, session: &SessionId) -> Result<Option<u64>, 
         .transpose()
 }
 
-fn commit_submission(conn: &mut Connection, record: &SubmissionRecord) -> Result<(), StoreError> {
+fn commit_submission(
+    conn: &mut Connection,
+    record: &SubmissionRecord,
+) -> Result<Submitted, StoreError> {
     let session = &record.session_id;
     let at = event_at(&record.event)?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sql_error)?;
+    // Ownership §3.8, §7.1: the submission gate, under the single writer,
+    // so an intent committed first refuses this turn; dropping `tx` rolls
+    // back, with nothing written.
+    if let Some(gate) = submission_gate(&tx, session)? {
+        return Ok(Submitted::Gated(gate));
+    }
     // Design §7.1: the turn's evidence folder, relative to the State
     // directory, commits with `turn.submitted`.
     let changed = tx
@@ -1460,7 +1478,8 @@ fn commit_submission(conn: &mut Connection, record: &SubmissionRecord) -> Result
     }
     insert_event(&tx, session, &record.event)?;
     before_commit!("store.commit.submission");
-    commit(tx)
+    commit(tx)?;
+    Ok(Submitted::Committed)
 }
 
 fn commit_acceptance(conn: &mut Connection, record: &AcceptanceRecord) -> Result<(), StoreError> {
@@ -2342,7 +2361,7 @@ fn read_result_text(
 
 /// A committed terminal's state and `cancel`, extracted by SQLite from the
 /// stored envelope (design §6.7): no value is built from it.
-fn read_terminal_facts(
+pub(super) fn read_terminal_facts(
     conn: &Connection,
     session: &SessionId,
     turn: TurnNumber,

@@ -228,6 +228,10 @@ POINTS = [
     "store.read.corrupt.root_key",
     "store.read.corrupt.session_tree",
     "store.read.corrupt.tree_op",
+    # via-dz3.5 (ownership O4): the tree-settled and target-turn reads.
+    "store.read.corrupt.target_turns",
+    "store.read.corrupt.tree_settle",
+    "core.tree_op.before_target",
     # via-dz3.1 r2: points added before this list was checked for
     # completeness (scan_points below), listed so they are armed too.
     "adapter.codex.admitted",

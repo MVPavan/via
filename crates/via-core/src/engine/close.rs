@@ -92,6 +92,9 @@ impl Engine {
                 .map_err(|_| ApiError::STORE)?
                 .ok_or(ApiError::STORE);
         }
+        // Ownership §3.8: a session an open tree close covers is closed by
+        // that operation's owner, deepest first, never by a plain close.
+        self.tree_op_fence(&session, true)?;
         // Step 4: the stop fence [r1.5, r3.2]: final shutdown was entered,
         // whatever the stop mode, or an idle or force stop was accepted.
         if self.final_shutdown()
@@ -206,7 +209,7 @@ impl Engine {
     /// Subscribes to the close attempt under `admission`, releases it, and
     /// awaits the outcome [r4.6]. The attempt's watch retains its outcome,
     /// so a publication before the subscription still counts [r5.8, r6.6].
-    async fn await_close(
+    pub(super) async fn await_close(
         &self,
         watch: CloseWatch,
         admission: Admission<'_>,

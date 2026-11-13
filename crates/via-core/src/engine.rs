@@ -45,6 +45,10 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 mod tree;
+mod tree_op;
+mod tree_replay;
+mod tree_result;
+mod tree_wait;
 
 pub use batch::FailureBatches;
 #[cfg(feature = "test-support")]
@@ -173,6 +177,13 @@ pub struct Engine {
     /// work ends, so diagnostics hold at most [`DIAGNOSTIC_STEPS`] of the
     /// Store's blob-step slots and turn work keeps the rest.
     diagnostics: Arc<tokio::sync::Semaphore>,
+    /// This daemon's tree operations by tree (ownership §3.8): open ones
+    /// with their owner task, and ones errored or stopped in this daemon,
+    /// which joins answer. A `std` mutex, taken alone.
+    tree_ops: StdMutex<HashMap<via_store::RootId, Arc<tree_op::LiveOp>>>,
+    /// Owner tasks running: unfinished work for idle exit, `--drain` and a
+    /// plain stop (ownership §8.5). A watch, so daemon main re-checks.
+    tree_owners: watch::Sender<usize>,
     /// Test-only in-process Store fault backend; production builds have none.
     #[cfg(test)]
     faults: Faults,
@@ -460,6 +471,8 @@ impl Engine {
             open_sessions: AtomicUsize::new(open_sessions),
             data_size: tokio::sync::Mutex::new(None),
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
+            tree_ops: StdMutex::new(HashMap::new()),
+            tree_owners: watch::Sender::new(0),
             #[cfg(test)]
             faults: Faults::default(),
         }))

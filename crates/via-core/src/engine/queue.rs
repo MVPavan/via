@@ -531,6 +531,32 @@ impl Slot {
         self.wake();
     }
 
+    /// A `Claimed` turn the submission gate refused (ownership §3.8): it
+    /// is still durably `queued`, and becomes `Cancelling{dispatcher}` with
+    /// `cause`, dated by its attached order if any, else now. Dropping its
+    /// stop channels releases any waiter, which re-reads the claim. Wakes:
+    /// a claim change.
+    pub(super) fn gated(&self, turn: TurnNumber, cause: CancelCause) {
+        {
+            let mut state = lock(&self.state);
+            if let Some(entry) = state.entry(turn)
+                && entry.claim == Claim::Claimed
+            {
+                let requested_at = entry
+                    .stop
+                    .take()
+                    .and_then(|stop| stop.order.borrow().clone())
+                    .map_or_else(
+                        || rfc3339(std::time::SystemTime::now()),
+                        |order| order.requested_at,
+                    );
+                entry.claim = Claim::Cancelling(Owner::Dispatcher);
+                entry.cause = Some((cause, requested_at));
+            }
+        }
+        self.wake();
+    }
+
     /// The `Claimed → running` transition (design §2): the turn leaves the
     /// queue and its stop channels, with any attached order, move to the run
     /// loop. Returns Route's order receiver and the run loop's own.
@@ -1014,12 +1040,30 @@ impl Slot {
     /// A second close with `mode: force` escalates the attempt to force now
     /// (design §4 step 5). Wakes: an order attached.
     pub(super) fn escalate_close(&self) {
+        self.escalate_close_to(CloseMode::Force, None);
+    }
+
+    /// Escalates the close attempt monotonically (ownership §3.8, a joining
+    /// tree close): `force` replaces `graceful`, and an earlier `deadline`
+    /// replaces a later one, never the reverse; the stop orders are
+    /// re-attached, so each keeps its earlier times. Wakes: an order
+    /// attached.
+    pub(super) fn escalate_close_to(
+        &self,
+        mode: CloseMode,
+        deadline: Option<tokio::time::Instant>,
+    ) {
         {
             let mut state = lock(&self.state);
             let Some(close) = state.close.as_mut() else {
                 return;
             };
-            close.mode = CloseMode::Force;
+            if mode == CloseMode::Force {
+                close.mode = CloseMode::Force;
+            }
+            if let Some(deadline) = deadline {
+                close.deadline = close.deadline.min(deadline);
+            }
             let spec = close.spec();
             let requested_at = close.requested_at.clone();
             if let Some(running) = state.running.as_ref().filter(|running| !running.settling) {

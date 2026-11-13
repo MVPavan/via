@@ -123,7 +123,8 @@ pub use api::{
     DEFAULT_FORCE_AFTER_MS, DEFAULT_WAIT_MS, DaemonStatusParams, DaemonStopParams,
     EVENTS_WAIT_MAX_MS, EventsParams, ListParams, LogsParams, MailAckParams, MailboxParams, Named,
     REQUEST_LINE_MAX, ReadParams, ReceiptOutcome, ResumeParams, RootOpenParams, SpawnParams,
-    StatusParams, SteerParams, Unpersisted, WaitParams, hash_handle, parse_address, retry_identity,
+    StatusParams, SteerParams, TreeCancelParams, TreeCloseParams, Unpersisted, WaitParams,
+    WaitTreeParams, hash_handle, parse_address, retry_identity, tree_request,
 };
 pub use api::{DescribeParams, FreeFloor, ModelsParams};
 

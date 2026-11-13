@@ -1223,7 +1223,10 @@ pub(crate) enum Command {
         TurnNumber,
         oneshot::Sender<Result<Predecessors, StoreError>>,
     ),
-    Submission(SubmissionRecord, oneshot::Sender<Result<(), StoreError>>),
+    Submission(
+        SubmissionRecord,
+        oneshot::Sender<Result<Submitted, StoreError>>,
+    ),
     Acceptance(AcceptanceRecord, oneshot::Sender<Result<(), StoreError>>),
     Event(EventRecord, oneshot::Sender<Result<(), StoreError>>),
     SessionEvent(SessionEventRecord, oneshot::Sender<Result<(), StoreError>>),
@@ -1420,6 +1423,14 @@ pub(crate) enum Command {
         Node,
         EvidenceScope,
         oneshot::Sender<Result<CleanupEvidence, StoreError>>,
+    ),
+    TreeSettle(
+        Node,
+        oneshot::Sender<Result<Option<TreeSettle>, StoreError>>,
+    ),
+    TargetTurns(
+        Vec<(SessionId, TurnNumber)>,
+        oneshot::Sender<Result<Vec<TargetTurn>, StoreError>>,
     ),
 }
 
@@ -1753,7 +1764,16 @@ impl Command {
             Self::Root(root, _) | Self::RootStatus(root, _) => (root.as_str().len(), 0, 0),
             Self::AuthenticateNode(node, _, _)
             | Self::MailAck(node, _, _)
-            | Self::CleanupEvidence(node, _, _) => (node.as_str().len(), 0, 0),
+            | Self::CleanupEvidence(node, _, _)
+            | Self::TreeSettle(node, _) => (node.as_str().len(), 0, 0),
+            Self::TargetTurns(turns, _) => (
+                turns
+                    .iter()
+                    .map(|(session, _)| session.as_str().len() + 4)
+                    .sum(),
+                0,
+                0,
+            ),
             Self::MailPage(query, _) => (query.owner.as_str().len(), 0, 0),
             Self::TreeOp(intent, _) => (intent.bytes(), 0, 0),
             Self::RootClosed(closure, _) => (closure.bytes(), 0, 0),
@@ -2331,8 +2351,14 @@ impl StoreClient {
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 
-    /// Commits submission intent before any agent I/O is authorized.
-    pub async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
+    /// Commits submission intent before any agent I/O is authorized, unless
+    /// the submission gate refuses the turn (ownership §3.8): its session
+    /// is `closing`, or in the subtree of an open tree operation's node.
+    /// A gated turn stays `queued`, with nothing written.
+    pub async fn commit_submission(
+        &self,
+        record: SubmissionRecord,
+    ) -> Result<Submitted, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::Submission(record, reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
@@ -3091,8 +3117,9 @@ pub use tree::{
     Bounds, ChildCounts, ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
     EvidenceScope, MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX,
     RootClosure, RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
-    SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent,
-    TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeReceipt, TreeRefusal, TreeTargets,
+    SessionTreeStatus, StoredRootKey, SubmissionGate, Submitted, TREE_SESSIONS, TargetTurn,
+    TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
+    TreeReceipt, TreeRefusal, TreeSettle, TreeTargets,
 };
 
 use anchor::{

@@ -23,7 +23,8 @@ use via_core::{
     ApiError, CancelParams, CloseParams, DaemonStatusParams, DaemonStopParams, DescribeParams,
     Engine, EventsParams, HelloParams, ListParams, LogsParams, MailAckParams, MailboxParams,
     ModelsParams, REQUEST_LINE_MAX, ReadParams, Receipted, ResumeParams, RootOpenParams,
-    SpawnParams, StatusParams, SteerParams, WaitParams, json_limits,
+    SpawnParams, StatusParams, SteerParams, TreeCancelParams, TreeCloseParams, WaitParams,
+    WaitTreeParams, json_limits, tree_request,
 };
 
 use super::Client;
@@ -430,13 +431,25 @@ async fn dispatch(method: &str, params: &str, client: &Client) -> Result<Box<Raw
         }
         // A keyed steer's retry identity is the params' exact bytes.
         "steer" => raw(&engine.steer(typed::<SteerParams>(params)?, params).await?),
+        // Ownership §3.9, §3.10: `tree` or `root` makes a tree operation,
+        // whose keyed retry identity is the params' exact bytes.
+        "cancel" if tree_request(params) => raw(&engine
+            .tree_cancel(typed::<TreeCancelParams>(params)?, params)
+            .await?),
         "cancel" => raw(&engine.cancel(typed::<CancelParams>(params)?).await?),
+        "close" if tree_request(params) => raw(&engine
+            .tree_close(typed::<TreeCloseParams>(params)?, params)
+            .await?),
         "close" => {
             // A keyed close's retry identity is the params' exact bytes.
             raw(&engine.close(typed::<CloseParams>(params)?, params).await?)
         }
         // Design §4.1: the stored envelope, written as stored.
         "result" => Ok(engine.result(&typed::<ReadParams>(params)?.address).await?),
+        // Ownership §3.7: a tree-settled wait.
+        "wait" if tree_request(params) => {
+            raw(&engine.wait_tree(typed::<WaitTreeParams>(params)?).await?)
+        }
         "wait" => Ok(engine.wait(typed::<WaitParams>(params)?).await?),
         "list" => raw(&engine.list(typed::<ListParams>(params)?).await?),
         "logs" => raw(&engine.logs(typed::<LogsParams>(params)?).await?),

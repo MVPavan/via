@@ -14,8 +14,9 @@ use super::{
         Bounds, ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
         EvidenceScope, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure,
         RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
-        SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId,
-        TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
+        SessionTreeStatus, StoredRootKey, SubmissionGate, TREE_SESSIONS, TargetTurn, TreeGuard,
+        TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
+        TreeRefusal, TreeSettle, TreeTargets,
     },
 };
 use crate::{Node, RootId};
@@ -162,6 +163,45 @@ fn operation_covers_resume(
             ancestors.contains(&node) || (close && node == session.as_str())
         }
     })
+}
+
+/// The submission gate (§3.8, §7.1), inside the submission transaction:
+/// a session with admission `closing`, then a tree session in the subtree
+/// of its tree's open operation's node (the node itself only for a close,
+/// whose node is already `closing`; a cancel never gates its node's own
+/// turns). The Store walks at most three parents. One check, so a further
+/// condition (the tree deadline, §6.3) joins it here.
+pub(super) fn submission_gate(
+    tx: &rusqlite::Transaction<'_>,
+    session: &SessionId,
+) -> Result<Option<SubmissionGate>, StoreError> {
+    let (admission, root): (String, Option<String>) = tx
+        .query_row(
+            "SELECT admission,tree_root FROM sessions WHERE id=?1",
+            [session.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(sql_error)?
+        .ok_or(StoreError::Constraint("session does not exist"))?;
+    if admission == "closing" {
+        return Ok(Some(SubmissionGate::Closing));
+    }
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let Some((node, close)) = open_operation(tx, &root)? else {
+        return Ok(None);
+    };
+    let covered = match &node {
+        None => true,
+        Some(node) => session_ancestors(tx, session.as_str())?.contains(node),
+    };
+    Ok(covered.then_some(if close {
+        SubmissionGate::TreeClose
+    } else {
+        SubmissionGate::TreeCancel
+    }))
 }
 
 /// Live children of a parent (§6.2): `sessions_children` seeks the open
@@ -883,11 +923,11 @@ pub(super) const SUBTREE_OPEN: &str = "SELECT x.id FROM sessions x
      ORDER BY x.depth DESC, x.id";
 
 fn subtree_open(
-    tx: &rusqlite::Transaction<'_>,
+    conn: &Connection,
     root: &str,
     node: Option<&str>,
 ) -> Result<Vec<String>, StoreError> {
-    let mut statement = tx.prepare_cached(SUBTREE_OPEN).map_err(sql_error)?;
+    let mut statement = conn.prepare_cached(SUBTREE_OPEN).map_err(sql_error)?;
     statement
         .query_map(params![root, node], |row| row.get(0))
         .map_err(sql_error)?
@@ -1310,6 +1350,120 @@ pub(super) fn read_cleanup_evidence(
         total,
         incomplete,
     })
+}
+
+/// A session's latest turn's state.
+const LATEST_STATE: &str =
+    "SELECT state FROM turns WHERE session_id=?1 ORDER BY number DESC LIMIT 1";
+
+/// A session's queued and running turns, through `turns_live`.
+const LIVE_COUNTS: &str = "SELECT coalesce(sum(state='queued'),0),coalesce(sum(state='running'),0)
+     FROM turns WHERE session_id=?1 AND state IN ('queued','running')";
+
+/// Tree `wait`'s read (§3.7): the node's open descendants, read through
+/// `sessions_tree` and `turns_live` only, so closed history is never read.
+pub(super) fn read_tree_settle(
+    conn: &Connection,
+    node: &Node,
+) -> Result<Option<TreeSettle>, StoreError> {
+    let Some(mail) = read_cursor(conn, node)? else {
+        return Ok(None);
+    };
+    let (root, session) = match node {
+        Node::Root(root) => (root.as_str().to_owned(), None),
+        Node::Session(session) => {
+            let root: Option<String> = conn
+                .query_row(
+                    "SELECT tree_root FROM sessions WHERE id=?1",
+                    [session.as_str()],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            let Some(root) = root else {
+                // Outside every tree: no subtree, no operation.
+                return Ok(Some(TreeSettle {
+                    mail,
+                    ..TreeSettle::default()
+                }));
+            };
+            (root, Some(session.as_str()))
+        }
+    };
+    // One on the root covers every node; one on a session, that session
+    // and its subtree, never the root.
+    let operation_open = match (open_operation(conn, &root)?, session) {
+        (Some((None, _)), _) => true,
+        (Some((Some(op_node), _)), Some(session)) => {
+            op_node == session || session_ancestors(conn, session)?.contains(&op_node)
+        }
+        (None, _) | (Some((Some(_), _)), None) => false,
+    };
+    let mut settle = TreeSettle {
+        operation_open,
+        mail,
+        ..TreeSettle::default()
+    };
+    let mut latest = conn.prepare_cached(LATEST_STATE).map_err(sql_error)?;
+    let mut live = conn.prepare_cached(LIVE_COUNTS).map_err(sql_error)?;
+    for member in subtree_open(conn, &root, session)? {
+        settle.open_sessions += 1;
+        let state: Option<String> = latest
+            .query_row([member.as_str()], |row| row.get(0))
+            .optional()
+            .map_err(sql_error)?;
+        match state.as_deref() {
+            Some("completed") => settle.completed += 1,
+            Some("failed") => settle.failed += 1,
+            Some("cancelled") => settle.cancelled += 1,
+            Some("unknown") => settle.unknown += 1,
+            Some("queued" | "running") | None => {}
+            Some(_) => return Err(StoreError::CorruptEvidence),
+        }
+        let (queued, running): (u32, u32) = live
+            .query_row([member.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(sql_error)?;
+        settle.queued += queued;
+        settle.running += running;
+    }
+    Ok(Some(settle))
+}
+
+/// Captured cancel targets as they stand (§3.9): each turn's state, whether
+/// it has a durable submission, and its terminal's `cancel`.
+pub(super) fn read_target_turns(
+    conn: &Connection,
+    turns: &[(SessionId, TurnNumber)],
+) -> Result<Vec<TargetTurn>, StoreError> {
+    let mut row = conn
+        .prepare_cached(
+            "SELECT state,submitted_at IS NOT NULL FROM turns WHERE session_id=?1 AND number=?2",
+        )
+        .map_err(sql_error)?;
+    let mut targets = Vec::with_capacity(turns.len());
+    for (session, turn) in turns {
+        let (state, submitted): (String, bool) = row
+            .query_row(params![session.as_str(), turn.get()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()
+            .map_err(sql_error)?
+            .ok_or(StoreError::CorruptEvidence)?;
+        let cancel = if matches!(state.as_str(), "queued" | "running") {
+            None
+        } else {
+            super::sql::read_terminal_facts(conn, session, *turn)?
+                .ok_or(StoreError::CorruptEvidence)?
+                .cancel
+        };
+        targets.push(TargetTurn {
+            session: session.clone(),
+            turn: *turn,
+            state,
+            submitted,
+            cancel,
+        });
+    }
+    Ok(targets)
 }
 
 #[cfg(test)]

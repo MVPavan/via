@@ -114,7 +114,7 @@ impl Governed {
 }
 
 /// Unix milliseconds of `at`.
-fn unix_ms(at: SystemTime) -> i64 {
+pub(super) fn unix_ms(at: SystemTime) -> i64 {
     at.duration_since(SystemTime::UNIX_EPOCH)
         .ok()
         .and_then(|since| i64::try_from(since.as_millis()).ok())
@@ -635,7 +635,7 @@ impl Engine {
                 },
                 "node": op.node.as_str(),
                 "state": "open",
-                "error": null,
+                "error": self.tree_op_error(root, op.id),
             })
         });
         Ok(json!({

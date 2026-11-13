@@ -91,6 +91,7 @@ impl Main {
         let idle_exit = idle_exit_interval();
         let engine = Arc::clone(&self.engine);
         let mut forced = engine.force_signal();
+        let mut operations = engine.tree_operations_changed();
         let mut entering: Option<(Entering<'_>, Bound)> = None;
         let mut idle_since: Option<Instant> = None;
         loop {
@@ -100,8 +101,12 @@ impl Main {
             if entering.is_none() {
                 let enter = match stopping {
                     Some(StopMode::Force) => true,
+                    // Ownership §8.5: an open tree operation is unfinished
+                    // work, which drain runs to its end.
                     Some(StopMode::Drain | StopMode::Idle) => {
-                        engine.active() == 0 && self.drives.is_empty()
+                        engine.active() == 0
+                            && self.drives.is_empty()
+                            && engine.tree_operations() == 0
                     }
                     None => false,
                 };
@@ -131,6 +136,8 @@ impl Main {
                     engine.retry_starts();
                 }
                 () = self.stop.notified(), if serving => {}
+                // An owner task ended: drain and idle re-check.
+                Ok(()) = operations.changed(), if serving => {}
                 _ = forced.wait_for(Option::is_some),
                     if serving && stopping != Some(StopMode::Force) => {}
                 Some(request) = self.idle_requests.recv() => self.idle_stop(request).await,
@@ -200,7 +207,8 @@ impl Main {
 
     /// The idle predicate (design §6.4), evaluated only by daemon main:
     /// no connected client beyond `excluded` (the requester of §6.2), no
-    /// active turn or dispatcher, an empty durable closing set, no pending
+    /// active turn or dispatcher, an empty durable closing set, no open
+    /// tree operation's owner task (ownership §8.5), no pending
     /// start, and no Host control or close task still owning a group this
     /// daemon launched. Host's early-stop task is not pending cleanup
     /// [r6.2]; settled `uncertain` cleanup and groups an earlier daemon
@@ -211,6 +219,7 @@ impl Main {
             && engine.active() == 0
             && self.drives.is_empty()
             && engine.closing_sessions() == 0
+            && engine.tree_operations() == 0
             && !engine.starts_pending()
             && self.starts.is_empty()
             && engine.pending_cleanup() == 0

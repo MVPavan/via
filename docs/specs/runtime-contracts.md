@@ -1432,7 +1432,13 @@ Without `drain` or `force`, a stop with active turns is refused
   them on every acquisition failure or abandonment.
 - **Drain** keeps serving reads while accepted turns finish under their own
   existing work deadlines; the drain phase gets no invented 10 s deadline.
-  When accepted and active work has settled, final shutdown begins.
+  When accepted and active work has settled, final shutdown begins. An open
+  tree operation (C1 §3.18) is accepted work: drain runs it to the end, and
+  it may still accept one. Idle and force stops refuse a new one
+  (`daemon_stopping`); a forced stop ends an open one's owner task within
+  the final shutdown bound without completing its row, which the next start
+  replays (§6.3). Idle exit waits for an open operation too; one errored in
+  this daemon (C1 §3.18) is not unfinished work.
 - Daemon shutdown produces no leftover report (C2 §4.2 limitation).
 
 Final shutdown has **one absolute 10 s deadline** covering client closes,
@@ -1494,6 +1500,58 @@ rotated by size: a line that would take it past 10 MiB first renames it
 the daemon runs as at its start; one earlier file is kept. When the new
 `via.log` cannot be opened (no file descriptor left, say), lines go on to
 `via.log.1` and each later line retries the open.
+
+### 6.3 Tree operations: submission gate and restart replay
+
+The ownership schema's `tree_ops` row (above) is a tree operation's intent
+(C1 §3.18). Two Store rules make it safe:
+
+- **Submission gate.** The submission transaction (the commit of
+  `submitted_at` and `turn.submitted` before any vendor I/O) runs one
+  Store-side check first, the single place a later admission condition is
+  added: the session's admission is `closing`, or an open tree operation's
+  node is the session's root or one of its ancestors (at most three parent
+  reads). A gated submission is reported as refused, known not committed,
+  with nothing written and no Store failure; Core hands the still-`queued`
+  turn to its cancellation owner, which commits it `cancelled` with cause
+  `close` (a `closing` session or a tree close) or `cancel`, and its notice.
+- **Intent and closure.** The intent batch captures the targets (turn
+  addresses for cancel; open session ids deepest first for close), the
+  absolute deadline and, for close, the `closing` marks, in one
+  transaction. A root's `closed` state, its `close_result`, the operation's
+  result and `done` commit in one transaction, refused while a session of
+  the tree is open.
+
+**Restart order.** Startup recovers before admission opens, in this order:
+
+1. Turn recovery (§7, C1 §7.5): submitted turns become `unknown`, queued
+   successors of `unknown` turns are cancelled, each terminal with its
+   notice.
+2. **Open tree operations**, paged through `tree_ops_open`, before the
+   generic `closing` completion, so a tree's sessions never close in the
+   wrong order. One pass over the queued turns cancels each captured cancel
+   target still queued (cause `cancel`) and every queued turn of a tree
+   close's target sessions **and its selected session N** (cause `close`),
+   each with its notice: the restart close helper needs a session's queued
+   turns already ended. Then a cancel's targets are all terminal, so its
+   result is rebuilt from their rows and committed with `done` and
+   `recovered: true`. A close's targets not yet closed are closed deepest
+   first through the restart close helper, each by the operation's
+   remaining deadline bounded by the restart close allowance, and then N
+   **only while N is still open** (a forced stop may have closed it, or its
+   close committed before the crash): a closed N is never closed again.
+   Once every target and N are closed, the operation completes (a root's
+   closure in one transaction). A session that did not close in time leaves
+   the operation open, its `closing` marks in place, for its owner task.
+   An operation metadata write known not committed twice errors the
+   operation in this daemon (C1 §3.18); any other Store failure fails
+   startup.
+3. Aggregate deadline expiry (ownership §6.3; with the aggregate deadline).
+4. The generic queued pass and the completion of sessions left `closing`,
+   **excluding** every session a tree close targets or selects, open or
+   completed in step 2. Turns cancelled in step 2 are not handed to
+   dispatch.
+5. Admission opens; the owner tasks of the operations left open start.
 
 ## 7. F12: persistent Store failure and crash reconciliation
 
@@ -1610,6 +1668,7 @@ payload limits count encoded bytes plus separately bounded decoded structure.
 | `vendor_args` (C1 §4) | 64 arguments, 16 KiB in total (UTF-8), no NUL | `invalid_params` naming `vendor_args` before any receipt; a launch past Host's 64 KiB request is refused by its route (C2 §6.3) |
 | Queued turns | 8/session, 128 daemon-wide | `queue_full` / `admission_refused` before commit |
 | Ownership trees (C1 §3.2, §3.15–§3.17) | Per root: `max_children` open children, at most 32; `max_depth` 1–4 (default 1); 256 open sessions per tree. A notice is at most 4 KiB; a mailbox page at most 1,000 notices and 1 MiB | A child spawn past a cap is `tree_limit`, checked in its receipt transaction; a page stops at its count or bytes. Tree counts read open sessions only, through `sessions_tree` and `sessions_children` |
+| Tree operations (C1 §3.18) | One open operation per tree; one absolute deadline per operation shared by its targets; a cancel result lists at most 64 turns; an outstanding-cleanup-evidence read examines at most 4,096 evidence rows daemon-wide and names at most 64 sessions | Another request on the tree joins or is `tree_operation`; a target reached after the deadline gets the expired behaviour; past the scan bound the read is `incomplete` and never proves quiescence |
 | Session lanes (resident actors) | 320 daemon-wide, each counted from its creation until it has ended, whether serving, idle or retiring; at most 32 idle: no turn running or queued and a drained observation channel | Checked whenever a lane becomes idle: past 32, the least recently used idle lanes retire at once, their drivers closed gracefully within 3 s (C2 §3, idle lanes). A dispatch that needs a new lane while 320 exist counts the lanes already ending, retires further least recently used idle lanes (even within 32) when the waiters need more, and waits, its turn still queued, until a lane has ended or the turn is cancelled, closed, forced or failed by the Store; a dispatch to a retiring lane waits for its end, then reopens the session from its stored identity |
 | Unresolved turns (receipted, no terminal known durable: in flight or failed to persist) | 256 daemon-wide | When full, `spawn` first forgets failed turns whose terminal a Store read now finds durable; still full of in-flight turns is `admission_refused` ("too many unresolved turns"), while a retained failed turn keeps refusal and its reads `store_error` |
 | Client sockets / in-flight requests | 32 / 1 per socket | Extra connection refused; parser stops accepting the next request until current response admission |
@@ -1633,7 +1692,7 @@ payload limits count encoded bytes plus separately bounded decoded structure.
 | Socket response serialization | 1 MiB per response (a page, `status` or an envelope) plus 512 B, LF included | Each reply is encoded whole into one buffer, bounded by construction: page reads stop on bytes as well as count. A reply line that would still exceed the bound is replaced by `admission_refused` (C1 -32012), never written over-size, in every build; each reply written within 10 s of being ready, else the socket closes |
 | Envelope | 1 MiB by construction (C1 §5): final text over 256 KiB goes to a file of at most 64 MiB; the denied and declined lists keep 1,000 entries each | Never fails the turn |
 | Work deadlines | wall 1 h, idle 10 min | C1 deadline disposition; idle resets on normalized meaningful progress, not stderr/noise, timed by when the progress was decoded: progress decoded before the deadline still resets it when Core reads it later |
-| Cleanup / daemon idle | §5 (3 s OS cleanup); daemon 60 s idle | No idle exit with a live client, running/queued work or pending cleanup; an idle shared server (no running turn) is not pending cleanup |
+| Cleanup / daemon idle | §5 (3 s OS cleanup); daemon 60 s idle | No idle exit with a live client, running/queued work, pending cleanup or an open tree operation (§6.3); an idle shared server (no running turn) is not pending cleanup |
 | Leftover scan (§5, C2 §4.2) | Absolute deadline `min(close_by, scan_started + 1 s)`; one scanner task per report; 256 KiB per environment (plus one lookahead byte); at most 16 listed processes | No budget left: `incomplete`, nothing read; at the deadline the task is cancelled and the report is `incomplete`; an over-cap environment counts as no match and sets `incomplete` |
 
 Large C1 prompts are persisted from the bounded request buffer. Store command

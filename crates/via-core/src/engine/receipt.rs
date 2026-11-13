@@ -793,6 +793,8 @@ impl Engine {
         if self.store_failed() {
             return Err(ApiError::STORE);
         }
+        // Ownership §3.4: a target of an open tree operation is not steered.
+        self.tree_op_fence(&params.session, false)?;
         let frozen = Frozen::of(&snapshot.route);
         match retry_key(params.op_key.as_deref())?.map(str::to_owned) {
             Some(key) => {

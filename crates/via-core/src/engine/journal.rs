@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use tokio::sync::{Mutex, MutexGuard, watch};
 use via_store::{
     BlobRef, EventRecord, QueuedTurn, SessionEventRecord, SessionIdentity, SteerOutcome,
-    StoreClient, StoreError, StoredEvent, SubmissionRecord, TerminalExtras, TerminalFacts,
-    TerminalRecord,
+    StoreClient, StoreError, StoredEvent, SubmissionRecord, Submitted, TerminalExtras,
+    TerminalFacts, TerminalRecord,
 };
 
 use super::latch::{FailureSite, Signal, WriteOutcome};
@@ -29,11 +29,12 @@ use crate::{ApiError, SessionId, TurnNumber, TurnState};
 /// Core's narrow Store port for one turn: `StoreClient` in production, a closed
 /// fault backend in unit tests.
 pub(super) trait TurnJournal: Sync {
-    /// Commits submission intent with `turn.submitted`.
+    /// Commits submission intent with `turn.submitted`, unless the
+    /// submission gate refuses the turn (ownership §3.8).
     fn commit_submission(
         &self,
         record: SubmissionRecord,
-    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+    ) -> impl Future<Output = Result<Submitted, StoreError>> + Send;
     /// Commits one event of a running turn.
     fn commit_event(
         &self,
@@ -93,7 +94,7 @@ pub(super) trait TurnJournal: Sync {
 }
 
 impl TurnJournal for StoreClient {
-    async fn commit_submission(&self, record: SubmissionRecord) -> Result<(), StoreError> {
+    async fn commit_submission(&self, record: SubmissionRecord) -> Result<Submitted, StoreError> {
         Self::commit_submission(self, record).await
     }
 

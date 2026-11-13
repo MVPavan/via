@@ -86,6 +86,10 @@ pub(super) enum SubmitFailure {
     /// the same write, and no Store write failed (design §7.3). No
     /// queueing when Store itself could not parse the row.
     Corrupt(Option<Queueing>),
+    /// The submission gate refused the turn (ownership §3.8): nothing was
+    /// written and it is not a Store failure; its cancellation owner
+    /// cancels it with the gate's cause.
+    Gated(via_store::SubmissionGate),
 }
 
 /// A queued turn's dispatch decision from its predecessors' durable state.
@@ -2844,7 +2848,12 @@ impl Engine {
             })
             .await;
         match committed {
-            Ok(()) => head.committed(1),
+            Ok(via_store::Submitted::Committed) => head.committed(1),
+            // Nothing was written: the sequence stays the session's next.
+            Ok(via_store::Submitted::Gated(gate)) => {
+                drop(head);
+                return Err(SubmitFailure::Gated(gate));
+            }
             Err(error) => {
                 let outcome = WriteOutcome::of(&error);
                 if outcome.head_unknown() {
