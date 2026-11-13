@@ -835,8 +835,7 @@ shutdown ends a long-poll that found nothing `daemon_stopping`.
 default when it is `null`) until Ctrl-C. Reading changes nothing; a closed
 root's mailbox stays readable. Errors: `invalid_params`,
 `root_not_found`, `session_not_found`, `admission_refused` (the Store's
-read lane is full), `store_error` (a Store read failed, or after the
-Store latch), `daemon_stopping` (final shutdown, as above).
+read lane is full), `store_error` (a Store read failed), `daemon_stopping` (final shutdown, as above).
 
 ### 3.17 `mailbox/ack` — acknowledge notices
 

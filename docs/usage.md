@@ -673,7 +673,7 @@ via mailbox r_9c2kq7m1zt4a --wait-ms 30000
 ```
 
 Each time a child's turn ends, however it ends (completed, failed,
-cancelled, closed, or `unknown` after a daemon restart), the root's mailbox
+cancelled, including by `close`, or `unknown` after a daemon restart), the root's mailbox
 gets one notice. A notice says only that the turn ended and how; read the
 result with `via result <turn>`. If an `unknown` turn is later revised, a
 second notice with `revision: 1` follows. Without `--after`, `mailbox`

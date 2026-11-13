@@ -495,7 +495,7 @@ replay. `mailbox` is N's. Errors as `close`, plus `root_not_found` and §3.8.
 
 > **Moved to C1 §8.1 (O2, via-dz3.2):** `root_not_found`, `tree_limit`,
 > `tree_deadline_passed` (reserved) and the reused kinds. Still here:
-> `bound_exceeds_parent` (O3), `children_open` (O4), `deadline_tree` (O5).
+> `bound_exceeds_parent` (O3), `children_open` (O3), `deadline_tree` (O5).
 
 | Code | `kind` | When |
 |---|---|---|
