@@ -67,8 +67,8 @@ pub struct SpawnParams {
     /// Raw vendor CLI arguments (C1 §4 `vendor_args`), frozen per session.
     #[serde(default, deserialize_with = "raw")]
     pub(crate) vendor_args: Option<Box<RawValue>>,
-    /// The new session's owner (ownership §3.3): a root `r_…`; a session
-    /// parent is refused until session parents land.
+    /// The new session's immediate parent (ownership §3.3): a root `r_…`
+    /// or a session `s_…` in a tree.
     #[serde(default, deserialize_with = "given")]
     pub parent: Option<String>,
     /// The parent's handle or an ancestor's, required with `parent`.

@@ -544,7 +544,8 @@ Abbreviated:
 
 Poll `status` to watch a running turn. `--after-step N` and `--limit N`
 (default 100, max 1000) page the step history. A child's status adds
-`parent`, `root`, `depth`, `children` and `mailbox`.
+`parent` (its immediate parent, the root or a session), `root`, `depth`,
+`children` (its own) and `mailbox` (its own, for its children's notices).
 
 `via status r_…` shows a root instead: its `limits`, open `children`, the
 tree's open sessions and live turns, and its mailbox cursor:
@@ -592,9 +593,10 @@ Pass `next_cursor` back as `--cursor` for the next page. `--since` matches
 `last_active_at` and takes any RFC 3339 timestamp: `2026-10-01T00:00:00Z`,
 with fractional seconds (`2026-10-01T00:00:00.000Z`, as VIA prints them) or
 with an offset (`2026-10-01T02:00:00+02:00`). Session states are `idle`,
-`active` and `closed`. `--root r_…` lists every child of a root, closed ones
-included; `--parent ID` lists the direct children of a root or session.
-Each summary also has `parent` and `depth`.
+`active` and `closed`. `--root r_…` lists every session of a root's tree, at every
+depth, closed ones included; `--parent ID` lists the direct children of a
+root or session. Each summary also has `parent` (the immediate parent) and
+`depth`.
 
 ### `events`: durable lifecycle events
 

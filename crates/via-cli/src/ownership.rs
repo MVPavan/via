@@ -31,7 +31,7 @@ pub(crate) struct RootOpenArgs {
     /// Label for the root
     #[arg(long)]
     label: Option<String>,
-    /// Most open child sessions at once (1 to 32, default 32)
+    /// Most open children of each parent at once (1 to 32, default 32)
     #[arg(long, value_name = "N")]
     max_children: Option<u32>,
     /// Deepest level of child sessions (1 to 4, default 1)

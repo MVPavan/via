@@ -719,8 +719,8 @@ mod tests {
     use super::refused;
 
     /// Ownership §3.12, §6.2: the receipt transaction's refusals map to
-    /// their C1 errors. The 256-session tree cap cannot be reached through
-    /// C1 in O2 (at most 32 children at depth 1); its Store refusal is O1's.
+    /// their C1 errors. The 256-session tree cap needs a tree deeper than
+    /// one level to reach through C1; its Store refusal is O1's.
     #[test]
     fn tree_refusals_map_to_their_errors() {
         let tree = refused(TreeRefusal::TreeSessions, None);

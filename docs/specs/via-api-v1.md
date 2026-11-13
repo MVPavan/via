@@ -581,10 +581,13 @@ whatever it contains; VIA never claims a suppression it has not verified. `warni
 differs from the verified requested state, and `vendor_passthrough` while
 the session has `vendor_args` (§4).
 
-Ownership fields (ownership §3.11): `parent` and `root` (the root id, or
-`null` outside every tree), `depth` (0 outside a tree, 1 for a child of a
-root), `children: {open, active}` (the session's open children; 0 until
-session parents land) and `mailbox: {head, acked_through}`.
+Ownership fields (ownership §3.11): `parent` (the immediate parent, a
+root id for a child of the root or a session id for a deeper one), `root`
+(the tree's root id; both `null` outside every tree), `depth` (0 outside a
+tree, 1 for a child of the root, up to the root's `max_depth`),
+`children: {open, active}` (the session's own open children and those
+with a live turn) and `mailbox: {head, acked_through}` (the session's own
+mailbox, holding its children's notices).
 
 With `root`, the result is the root's:
 
@@ -633,8 +636,8 @@ matches the filters then; sessions created later are not returned. A page
 examines at most 1000 sessions, so it can be short or empty while
 `next_cursor` is not `null`. Each summary is `{session_id, state,
 admission, harness, model, label, created_at, last_active_at, parent,
-depth}`; `parent` is the root id of a child (`null` outside a tree) and
-`depth` as in `status`. `parent` filters on direct children of a root or
+depth}`; `parent` is the immediate parent, a root id or a session id
+(`null` outside a tree), and `depth` is as in `status`. `parent` filters on direct children of a root or
 session, `root` on every session of the tree, closed ones included; both
 together are `invalid_params`.
 `last_active_at` is the time of the session's latest durable event, and
