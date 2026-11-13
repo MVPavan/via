@@ -12,6 +12,7 @@ Routing map: read a path only when its trigger applies.
 | Internal C2 adapter contract | `docs/specs/adapter-contract.md` |
 | Parent/child ownership, mailbox, tree operations (proposed) | `docs/specs/ownership.md`; boundary in `docs/brainstorms/ownership-decision.md`; slices in `docs/workstreams/ownership/roadmap.md` |
 | Writing Rust code: coding standard | `.repo-context/coding-style.md` |
+| Agent-facing MCP server `via mcp`, injection into children (proposed) | `docs/specs/mcp.md`; decision `docs/brainstorms/mcp-decision.md`; slices `docs/workstreams/mcp/roadmap.md` |
 | Choosing a route (CLI, SDK, RPC, ACP) for an adapter | `docs/brainstorms/access-methods.md` §1, §3, §6 |
 | Defining the envelope, session/turn records or capabilities | `docs/specs/via-api-v1.md`, `docs/specs/adapter-contract.md`; historical rationale in `docs/brainstorms/access-methods.md` §5 |
 | Judging whether a route fits the subscription/credential rule | `docs/brainstorms/access-methods.md` §7; `docs/brainstorms/README.md` §7 |
