@@ -73,8 +73,11 @@ Apply First Principles Thinking to every problem; deliver correct work with the 
   Runtime configuration owns model settings and enforcement.
 - VIA is an open-source, cross-harness CLI and per-user daemon, written in Rust:
   one static binary that runs a prompt on any coding-agent harness with
-  explicit parameters and returns a structured result envelope (roles are
-  caller policy). First release: Claude Code, Codex, OpenCode and Pi. Design
+  explicit parameters and returns a structured result envelope (roles and
+  delegation policy are the caller's; ownership facts, meaning which root or
+  session owns each child, its completion notices and their acknowledgement,
+  and a tree's limits, are Core's: `docs/brainstorms/ownership-decision.md`).
+  First release: Claude Code, Codex, OpenCode and Pi. Design
   record: `docs/brainstorms/README.md` §15–§16,
   `.repo-context/invariants.md` and `docs/specs/`.
 - Prototypes need owner discussion before they start.

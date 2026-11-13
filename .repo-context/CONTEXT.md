@@ -91,7 +91,7 @@ Bearer authority for every mutation of its session: resume, queue, steer, cancel
 _Avoid_: public session id as authority
 
 **Role**:
-Caller policy for choosing explicit VIA parameters, not a VIA entity. VIA accepts harness/model, effort, instructions, permission bound, cwd, output schema and namespaced vendor options; a model catalog maps model to harness.
+Caller policy for choosing explicit VIA parameters, not a VIA entity. VIA accepts harness/model, effort, instructions, permission bound, cwd, output schema and namespaced vendor options; a model catalog maps model to harness. Who delegates what to whom is caller policy too; which session owns which child is an ownership fact (`docs/brainstorms/ownership-decision.md`).
 
 **Envelope**:
 The structured result for a turn: session id and turn number, adapter and version, route, vendor session id, model/effort, terminal state, exit code, stop reason, final text, usage, cost with provenance, timestamps, evidence locations, tree pins, denied actions and auto-declined requests.
@@ -168,3 +168,49 @@ Each adapter's per-verb mark: `native`, `partial` (with stated semantics), or `u
 **Named refusal**:
 The error VIA returns, naming the verb and adapter, when a verb is unsupported or a requested bound cannot be expressed.
 _Avoid_: fallback, emulation
+
+## Ownership
+
+**Root**:
+The caller-held top of an ownership tree. It has a caller handle, the tree's limits, an optional permission ceiling and a mailbox, but no agent and no turns.
+_Avoid_: group, crew, project
+
+**Child**:
+A session spawned under a parent. Its parent is fixed at spawn. A session spawned without a parent belongs to no tree.
+_Avoid_: subagent (the vendor's own delegated agents), worker (a caller role)
+
+**Parent**:
+The root or session that owns a child. A session can be a parent only inside a tree.
+_Avoid_: owner session, coordinator (a caller role)
+
+**Tree**:
+A root and every session below it. Every tree has exactly one root.
+_Avoid_: cohort, family
+
+**Subtree**:
+A node's descendants, not the node itself.
+
+**Mailbox**:
+A parent's ordered list of completion notices from its direct children, with an acknowledgement cursor. The parent reads it; VIA never pushes it into a turn.
+_Avoid_: inbox, queue (a session's queue holds turns)
+
+**Notice**:
+The record that a child's turn reached a terminal state, or that an unknown turn was revised. Identified by turn address and revision together. It carries the outcome's metadata; the envelope stays with the turn.
+_Avoid_: report, message (reserved for vendor messages), event (reserved for durable session records)
+
+**Acknowledgement**:
+The parent moving its mailbox cursor past the notices it has handled. Until then every read returns them again.
+
+**Ancestor bound check**:
+The rule that new work in a tree (a spawn or a resume) is admitted only within the current permission bound of every ancestor and the root's ceiling: refused, never clamped. Turns already accepted keep the bound frozen at their receipt.
+_Avoid_: child ceiling (it is checked at admission, not continuously)
+
+**Aggregate deadline**:
+One absolute time after which no turn in a tree runs; it survives retries, resumes and restarts.
+_Avoid_: budget (vendor and cost budgets)
+
+**Tree operation**:
+A subtree cancel or close, recorded as a durable intent before it acts. A tree has at most one open at a time.
+
+**Outstanding cleanup**:
+Durable evidence that work in a tree has not been proved stopped, such as a process group without a proof of absence. Closing a session does not clear it; only proof of absence does.

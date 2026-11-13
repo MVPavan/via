@@ -106,6 +106,17 @@ implementation develops.
 
     Do not add machinery for these. VIA's own adapter versions and stored
     state remain ours (invariant 2). Owner decision, 2026-10-02.
+14. **Ownership in Core, policy with the caller.** Core records and
+    enforces ownership facts: the owner of each child session, fixed at
+    spawn; each owner's completion notices and acknowledgement cursor; a
+    tree's limits. Every new spawn or resume in a tree is admitted only if
+    its bound is within the current bound of every ancestor and the root's
+    ceiling, refused and never clamped; accepted turns keep their frozen
+    bound. Who does what (harness, model, prompt, role, effort, steps,
+    output schema, turn deadlines, review, merge, when to delegate) stays
+    caller policy. VIA never authors a prompt in a session or chooses
+    parameters for a caller. Source:
+    `docs/brainstorms/ownership-decision.md`. Owner decision, 2026-11-13.
 
 ## Contract status and remaining decisions
 

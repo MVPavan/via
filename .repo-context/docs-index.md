@@ -10,6 +10,7 @@ Routing map: read a path only when its trigger applies.
 | Checking what the owner has decided | `docs/brainstorms/README.md` §15–§16; summary in `.repo-context/invariants.md` |
 | Public C1 VIA API contract | `docs/specs/via-api-v1.md` |
 | Internal C2 adapter contract | `docs/specs/adapter-contract.md` |
+| Parent/child ownership, mailbox, tree operations (proposed) | `docs/specs/ownership.md`; boundary in `docs/brainstorms/ownership-decision.md`; slices in `docs/workstreams/ownership/roadmap.md` |
 | Writing Rust code: coding standard | `.repo-context/coding-style.md` |
 | Choosing a route (CLI, SDK, RPC, ACP) for an adapter | `docs/brainstorms/access-methods.md` §1, §3, §6 |
 | Defining the envelope, session/turn records or capabilities | `docs/specs/via-api-v1.md`, `docs/specs/adapter-contract.md`; historical rationale in `docs/brainstorms/access-methods.md` §5 |
