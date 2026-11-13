@@ -103,8 +103,9 @@ pub(super) enum FailureSite {
     /// A queued turn's frozen row is present but unparseable (§7.3).
     CorruptRow,
     /// A tree operation's own metadata write (ownership §3.8): its result
-    /// and `done`, a root's closure, a join's escalation; one known not
-    /// committed is retried once.
+    /// and `done`, or a root's closure; one known not committed is retried
+    /// once. A join's escalation is not retried: it fails as a receipt
+    /// does, the join's `store_error`.
     TreeOp,
 }
 

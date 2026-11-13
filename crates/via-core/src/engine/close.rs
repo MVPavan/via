@@ -94,7 +94,7 @@ impl Engine {
         }
         // Ownership §3.8: a session an open tree close covers is closed by
         // that operation's owner, deepest first, never by a plain close.
-        self.tree_op_fence(&session, true)?;
+        self.tree_op_fence(&session, true, &admission).await?;
         // Step 4: the stop fence [r1.5, r3.2]: final shutdown was entered,
         // whatever the stop mode, or an idle or force stop was accepted.
         if self.final_shutdown()
@@ -276,12 +276,18 @@ impl Engine {
                 }
             }
         }
+        // The order again: a joining tree close may have escalated its mode
+        // or deadline (ownership §3.8) while the sweep ran. The slot's order
+        // is the one control state; read here, before any cleanup starts.
+        let task = slot.close_task().unwrap_or(task);
         // Step 4: the bounded absence check, selecting on force [r5.9].
         // C2 §2 Close: the session's driver closes first, releasing any
         // connection it holds, by the same bound.
         let bound = task
             .deadline
             .min(tokio::time::Instant::now() + CLOSE_ALLOWANCE);
+        #[cfg(test)]
+        lock(&self.faults.close_cleanup).push((task.mode, bound));
         let mode = match task.mode {
             CloseMode::Graceful => via_adapters::CloseMode::Graceful,
             CloseMode::Force => via_adapters::CloseMode::Force,
@@ -302,6 +308,12 @@ impl Engine {
             _ = force.wait_for(Option::is_some) => return Some(Step::Next),
             _report = self.close_lane(session, mode, Deadline::at(bound)) => {}
         }
+        // An escalation during the driver close shortens the absence
+        // check's bound; the driver close keeps the mode it started with
+        // (C2 §3: a lane's ending is set once).
+        let bound = slot
+            .close_task()
+            .map_or(bound, |task| bound.min(task.deadline));
         tokio::select! {
             biased;
             _ = force.wait_for(Option::is_some) => return Some(Step::Next),

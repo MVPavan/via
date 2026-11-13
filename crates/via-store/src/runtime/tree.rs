@@ -384,6 +384,10 @@ pub enum TreeOpLookup {
     Key(RootId, String),
     /// The tree's open operation.
     Open(RootId),
+    /// The open operation whose coverage holds a `resume` or `steer` of
+    /// this session (ownership §3.8): one on its root or an ancestor, or a
+    /// close on the session itself. None for a session in no tree.
+    Covering(SessionId),
 }
 
 /// A root close's completion (ownership §3.10, §7.1): the root's `closed`
@@ -529,6 +533,7 @@ impl TreeOpLookup {
         match self {
             Self::Key(root, key) => root.as_str().len() + key.len(),
             Self::Open(root) => root.as_str().len(),
+            Self::Covering(session) => session.as_str().len(),
         }
     }
 }

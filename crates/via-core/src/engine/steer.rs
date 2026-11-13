@@ -53,6 +53,10 @@ fn stored_refusal(error: &ApiError) -> Option<Value> {
         ("admission_refused", Some(reason @ "control_lane_full")) => {
             Some(json!({"refused": error.kind, "reason": reason}))
         }
+        ("admission_refused", Some(reason @ "tree_operation")) => {
+            let operation = error.detail.as_ref()?.get("operation")?;
+            Some(json!({"refused": error.kind, "reason": reason, "operation": operation}))
+        }
         ("steer_failed", Some(reason)) => {
             let delivery = error
                 .named
@@ -79,6 +83,13 @@ fn replay(stored: Value, frozen: &Frozen) -> Result<Value, ApiError> {
         (Some("turn_mismatch"), _) => ApiError::TURN_MISMATCH,
         (Some("unsupported_verb"), _) => intake::unsupported_on(Verb::Steer, frozen),
         (Some("admission_refused"), Some("control_lane_full")) => ApiError::CONTROL_LANE_FULL,
+        (Some("admission_refused"), Some("tree_operation")) => {
+            let operation = stored.get("operation").ok_or(ApiError::STORE)?;
+            ApiError {
+                detail: Some(Box::new(json!({ "operation": operation }))),
+                ..ApiError::TREE_OPERATION
+            }
+        }
         (Some("steer_failed"), Some(reason)) => {
             let reason = match reason {
                 "not_steerable" => "not_steerable",
@@ -200,6 +211,19 @@ impl Engine {
                     return replay(stored, frozen);
                 }
                 None => {
+                    // Ownership §3.4, §3.8: a fresh steer of a session an
+                    // open tree operation covers is refused, under
+                    // `admission` with acceptance, and the refusal is the
+                    // key's stored answer, as any refusal is.
+                    let fenced = match self.tree_op_fence(&key.0, false, &admission).await {
+                        Ok(()) => None,
+                        Err(error) => match stored_refusal(&error) {
+                            Some(refusal) if error.reason == Some("tree_operation") => {
+                                Some(refusal)
+                            }
+                            _ => return Err(error),
+                        },
+                    };
                     let mut owner = Some(self.keyed_steers.begin(key.clone()));
                     let intent = SteerIntent {
                         session_id: key.0.clone(),
@@ -208,6 +232,11 @@ impl Engine {
                     };
                     if let Err(error) = self.store.commit_steer_intent(intent).await {
                         return Err(self.steer_write_failed(&error, Some(&admission)).await);
+                    }
+                    if let Some(refusal) = fenced {
+                        let stored = self.record_outcome(&key, refusal, Some(&admission)).await;
+                        drop(owner);
+                        return stored.and_then(|stored| replay(stored, frozen));
                     }
                     drop(admission);
                     let handed = Some((key.1.as_str(), &mut owner));

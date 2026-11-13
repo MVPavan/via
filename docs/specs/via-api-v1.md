@@ -362,7 +362,8 @@ outcome of its durable intent. The key is looked up after the session and
 handle are authenticated, the Store latch is checked (once latched, every
 steer is `store_error`, a repeat included) and the params are validated
 (an invalid `op_key` is `invalid_params`). The look-up comes before the
-capability check (`unsupported_verb`) and every current-turn check:
+capability check (`unsupported_verb`), the tree fence (§3.18) and every
+current-turn check:
 
 - the same key with other params, or a key another verb holds, is
   `invalid_params` with `kind2: idempotency_conflict`;
@@ -374,7 +375,8 @@ input goes to the vendor. It then commits the outcome exactly once:
 
 - a success, in the same transaction as its `steer.delivered` event;
 - any refusal of this section, `unsupported_verb` and
-  `admission_refused` (`control_lane_full`) included, on its own.
+  `admission_refused` (`control_lane_full`, and `tree_operation` with its
+  `data.operation`) included, on its own.
 
 That stored outcome is the key's answer, even when the first caller never
 received it. Some cases:
@@ -1018,8 +1020,8 @@ the requesting connection: a disconnect releases only that waiter.
   operation_state: "open"}`, and root `status` shows `operation.error:
   "store"`. The intent row, its fences and its `closing` marks stay, and
   the next daemon start replays it (runtime §6.3). The running daemon does
-  not retry further; an errored operation is not unfinished work for idle
-  exit or drain.
+  not retry further. Its intent stays open, so it is still unfinished work
+  for idle exit and drain (ownership §8.5).
 - An uncertain write latches (runtime §7).
 - Shutdown: idle exit and `daemon/stop` drain wait for an open operation;
   `force` ends its task within the final shutdown bound and leaves the row

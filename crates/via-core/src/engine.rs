@@ -63,6 +63,7 @@ pub use stop::{EngineShutdown, FinalEntry, StopMode};
 pub use terminal::envelope_at_maximum;
 #[cfg(feature = "test-support")]
 pub use terminal::turn_usage;
+pub use tree_op::TreeReply;
 
 /// A committed receipt and, when this request created or adopted the turn,
 /// that turn, now queued with its session's dispatcher. A replayed retry
@@ -181,8 +182,9 @@ pub struct Engine {
     /// with their owner task, and ones errored or stopped in this daemon,
     /// which joins answer. A `std` mutex, taken alone.
     tree_ops: StdMutex<HashMap<via_store::RootId, Arc<tree_op::LiveOp>>>,
-    /// Owner tasks running: unfinished work for idle exit, `--drain` and a
-    /// plain stop (ownership §8.5). A watch, so daemon main re-checks.
+    /// Open tree operations of this daemon, errored ones included:
+    /// unfinished work for idle exit, `--drain` and a plain stop (ownership
+    /// §8.5). A watch, so daemon main re-checks.
     tree_owners: watch::Sender<usize>,
     /// Test-only in-process Store fault backend; production builds have none.
     #[cfg(test)]
@@ -272,6 +274,24 @@ struct Faults {
     steer_key_waiting: tokio::sync::Notify,
     /// Steer inputs handed to a driver.
     steer_calls: AtomicUsize,
+    /// Each close pass's cleanup mode and bound, as it starts the driver
+    /// close.
+    close_cleanup: std::sync::Mutex<Vec<(crate::CloseMode, tokio::time::Instant)>>,
+    /// The next tree join waits for `release` first, holding `admission`.
+    hold_before_join: AtomicBool,
+    /// The next tree operation owner waits for `release` before its
+    /// result and `done` write.
+    hold_before_done: AtomicBool,
+    /// Counts down on each tree close target; the one taking it to zero
+    /// waits for `release` first, holding no lock.
+    hold_before_target: AtomicUsize,
+    /// Notified when a tree request is about to take `admission`.
+    tree_op_admission: tokio::sync::Notify,
+    /// Notified when a cancel owner waits for a queued target's
+    /// cancellation owner before its early reply.
+    tree_cancel_settling: tokio::sync::Notify,
+    /// Tree `wait` reads that found the subtree unsettled.
+    tree_wait_unsettled: AtomicUsize,
 }
 
 /// Committed facts of a turn whose execution a force stop abandoned.

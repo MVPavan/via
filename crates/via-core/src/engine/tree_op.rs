@@ -57,10 +57,9 @@ pub(super) struct LiveOp {
     root: RootId,
     node: Node,
     close: bool,
-    /// The sessions a `steer`, and for a close a plain `close`, of is
-    /// refused while the operation is open: a cancel's target turns'
-    /// sessions; a close's target sessions and a session node.
-    covered: HashSet<SessionId>,
+    /// A close's sessions in the durable closing set while it is open: its
+    /// target sessions and a session node. Empty for a cancel.
+    closing: HashSet<SessionId>,
     control: StdMutex<Control>,
     /// The final reply, retained for later subscribers.
     reply: watch::Sender<Option<OpReply>>,
@@ -81,19 +80,19 @@ impl LiveOp {
             TreeOpKind::Close(via_store::CloseMode::Graceful) => (true, CloseMode::Graceful),
             TreeOpKind::Close(via_store::CloseMode::Force) => (true, CloseMode::Force),
         };
-        let mut covered: HashSet<SessionId> = match &row.targets {
-            TreeTargets::Turns(turns) => turns.iter().map(|(session, _)| session.clone()).collect(),
+        let mut closing: HashSet<SessionId> = match &row.targets {
+            TreeTargets::Turns(_) => HashSet::new(),
             TreeTargets::Sessions(sessions) => sessions.iter().cloned().collect(),
         };
         if let (true, Node::Session(node)) = (close, &row.node) {
-            covered.insert(node.clone());
+            closing.insert(node.clone());
         }
         Arc::new(Self {
             id: row.id,
             root: row.root.clone(),
             node: row.node.clone(),
             close,
-            covered,
+            closing,
             control: StdMutex::new(Control {
                 mode,
                 deadline,
@@ -111,11 +110,6 @@ impl LiveOp {
     pub(super) fn mark_errored(&self) {
         self.errored.store(true, Ordering::Release);
         self.reply.send_replace(Some(Err(errored(self.id))));
-    }
-
-    /// The `data.operation` of a `tree_operation` refusal (§3.8).
-    fn named(&self) -> Value {
-        json!({"id": self.id.0, "kind": kind_name(self.close), "node": self.node.as_str()})
     }
 }
 
@@ -139,14 +133,15 @@ enum Accepted {
     Live(Arc<LiveOp>),
 }
 
-/// A tree request's facts, checked before `admission`.
+/// A tree request's facts, checked before `admission`. The operation
+/// deadline is `after_ms` from acceptance, taken at the acceptance
+/// transaction (a join's escalation at its own acceptance).
 struct Request {
     node: Node,
     root: RootId,
     kind: TreeOpKind,
     key: Option<TreeOpKey>,
-    deadline: tokio::time::Instant,
-    deadline_ms: i64,
+    after_ms: i64,
 }
 
 fn kind_name(close: bool) -> &'static str {
@@ -161,6 +156,16 @@ fn store_mode(mode: CloseMode) -> via_store::CloseMode {
     match mode {
         CloseMode::Graceful => via_store::CloseMode::Graceful,
         CloseMode::Force => via_store::CloseMode::Force,
+    }
+}
+
+/// The `tree_operation` refusal naming the open operation `row` (§3.8).
+fn tree_operation(row: &TreeOpRow) -> ApiError {
+    let operation = json!({"id": row.id.0, "kind": kind_name(is_close(row.kind)),
+        "node": row.node.as_str()});
+    ApiError {
+        detail: Some(Box::new(json!({ "operation": operation }))),
+        ..ApiError::TREE_OPERATION
     }
 }
 
@@ -179,7 +184,21 @@ pub(super) fn errored(id: TreeOpId) -> ApiError {
 /// when it has passed (§3.8: each target gets the remaining time).
 pub(super) fn instant_at(deadline_ms: i64) -> tokio::time::Instant {
     let left = deadline_ms.saturating_sub(unix_ms(SystemTime::now()));
-    tokio::time::Instant::now() + Duration::from_millis(u64::try_from(left).unwrap_or(0))
+    let now = tokio::time::Instant::now();
+    now.checked_add(Duration::from_millis(u64::try_from(left).unwrap_or(0)))
+        .unwrap_or_else(|| now + FAR)
+}
+
+/// A deadline beyond any operation's: an unrepresentable instant's stand-in.
+const FAR: Duration = Duration::from_hours(100 * 365 * 24);
+
+/// Now and the deadline `after_ms` from now, both Unix ms: an operation's
+/// `created_ms` and `deadline_ms` (ownership §3.8), taken at acceptance.
+fn deadline_after(after_ms: i64) -> Result<(i64, i64), ApiError> {
+    let now = unix_ms(SystemTime::now());
+    now.checked_add(after_ms)
+        .map(|deadline| (now, deadline))
+        .ok_or(ApiError::INVALID_PARAMS)
 }
 
 impl Engine {
@@ -191,6 +210,18 @@ impl Engine {
         params: TreeCancelParams,
         raw_params: &str,
     ) -> Result<Value, ApiError> {
+        self.tree_cancel_accepted(params, raw_params)
+            .await?
+            .reply()
+            .await
+    }
+
+    /// [`Self::tree_cancel`]'s acceptance, whose reply is still to come.
+    pub async fn tree_cancel_accepted(
+        &self,
+        params: TreeCancelParams,
+        raw_params: &str,
+    ) -> Result<TreeReply, ApiError> {
         let node = params.node()?;
         let force_after = params.force_after_ms.unwrap_or(DEFAULT_FORCE_AFTER_MS);
         let request = self
@@ -201,26 +232,11 @@ impl Engine {
                 raw_params,
             )
             .await?;
-        let op = match self.accept_tree_op(request).await? {
-            Accepted::Reply(reply) => return Ok(reply),
-            Accepted::Live(op) => op,
-        };
-        if params.wait {
-            return final_reply(&op).await;
-        }
-        let mut reply = op.reply.subscribe();
-        let mut sent = op.sent.subscribe();
-        tokio::select! {
-            biased;
-            ended = reply.wait_for(Option::is_some) => match ended {
-                Ok(ended) => ended.clone().unwrap_or(Err(ApiError::DAEMON_STOPPING)),
-                Err(_) => Err(ApiError::DAEMON_STOPPING),
-            },
-            early = sent.wait_for(Option::is_some) => match early {
-                Ok(early) => Ok(early.clone().unwrap_or(Value::Null)),
-                Err(_) => Err(ApiError::DAEMON_STOPPING),
-            },
-        }
+        Ok(TreeReply(match self.accept_tree_op(request).await? {
+            Accepted::Reply(reply) => Waiting::Now(reply),
+            Accepted::Live(op) if params.wait => Waiting::Final(op),
+            Accepted::Live(op) => Waiting::Early(op),
+        }))
     }
 
     /// The ownership §3.10 subtree or root `close`: acceptance (§3.8), then
@@ -230,6 +246,18 @@ impl Engine {
         params: TreeCloseParams,
         raw_params: &str,
     ) -> Result<Value, ApiError> {
+        self.tree_close_accepted(params, raw_params)
+            .await?
+            .reply()
+            .await
+    }
+
+    /// [`Self::tree_close`]'s acceptance, whose reply is still to come.
+    pub async fn tree_close_accepted(
+        &self,
+        params: TreeCloseParams,
+        raw_params: &str,
+    ) -> Result<TreeReply, ApiError> {
         let node = params.node()?;
         let deadline_ms = params.deadline_ms.unwrap_or(DEFAULT_CLOSE_DEADLINE_MS);
         if deadline_ms == 0 {
@@ -243,17 +271,17 @@ impl Engine {
                 raw_params,
             )
             .await?;
-        match self.accept_tree_op(request).await? {
-            Accepted::Reply(reply) => Ok(reply),
-            Accepted::Live(op) => final_reply(&op).await,
-        }
+        Ok(TreeReply(match self.accept_tree_op(request).await? {
+            Accepted::Reply(reply) => Waiting::Now(reply),
+            Accepted::Live(op) => Waiting::Final(op),
+        }))
     }
 
     /// A tree request's checks before `admission`, in C1 §3.2 order: the
     /// node exists (`root_not_found`, `session_not_found`), the handle is
     /// the node's or an ancestor's (`invalid_handle`), a session node is in
     /// a tree (`invalid_params` naming `session`); then the key and the
-    /// absolute operation deadline, `after_ms` from now.
+    /// operation's `after_ms`, whose absolute deadline acceptance takes.
     async fn tree_request(
         &self,
         node: Node,
@@ -306,21 +334,14 @@ impl Engine {
                 })
             })
             .transpose()?;
-        let after = Duration::from_millis(after_ms);
-        let deadline = tokio::time::Instant::now()
-            .checked_add(after)
-            .ok_or(ApiError::INVALID_PARAMS)?;
-        let deadline_ms = i64::try_from(after_ms)
-            .ok()
-            .and_then(|after| unix_ms(SystemTime::now()).checked_add(after))
-            .ok_or(ApiError::INVALID_PARAMS)?;
+        let after_ms = i64::try_from(after_ms).map_err(|_| ApiError::INVALID_PARAMS)?;
+        deadline_after(after_ms)?;
         Ok(Request {
             node,
             root,
             kind,
             key,
-            deadline,
-            deadline_ms,
+            after_ms,
         })
     }
 
@@ -332,6 +353,8 @@ impl Engine {
     /// targets and, for close, the `closing` marks, and the owner's start.
     /// No request waits while holding `admission`.
     async fn accept_tree_op(&self, request: Request) -> Result<Accepted, ApiError> {
+        #[cfg(test)]
+        self.faults.tree_op_admission.notify_one();
         let admission = self.admission.lock().await;
         if self.store_failed() {
             return Err(ApiError::STORE);
@@ -375,21 +398,19 @@ impl Engine {
             if is_close(row.kind) == close && row.node == request.node && request.key.is_none() {
                 return self.join(&row, &request, &admission).await;
             }
-            let operation = json!({"id": row.id.0, "kind": kind_name(is_close(row.kind)),
-                "node": row.node.as_str()});
-            return Err(ApiError {
-                detail: Some(Box::new(json!({ "operation": operation }))),
-                ..ApiError::TREE_OPERATION
-            });
+            return Err(tree_operation(&row));
         }
+        // The deadline runs from acceptance, not from the request's arrival:
+        // time spent waiting for `admission` is not the operation's.
+        let (created_ms, deadline_ms) = deadline_after(request.after_ms)?;
         let committed = self
             .store
             .commit_tree_op(TreeOpIntent {
                 node: request.node.clone(),
                 kind: request.kind,
                 key: request.key.clone(),
-                deadline_ms: request.deadline_ms,
-                created_ms: unix_ms(SystemTime::now()),
+                deadline_ms,
+                created_ms,
             })
             .await;
         let row = match committed {
@@ -397,7 +418,7 @@ impl Engine {
             Err(StoreError::WalFull) => return Err(ApiError::WAL_FULL),
             Err(error) => return Err(self.receipt_failed(&error, &admission)),
         };
-        let op = LiveOp::of(&row, request.deadline);
+        let op = LiveOp::of(&row, instant_at(row.deadline_ms));
         self.start_owner(&op, &row, false, &admission);
         Ok(Accepted::Live(op))
     }
@@ -450,15 +471,21 @@ impl Engine {
 
     /// Joins the open operation `row` (ownership §3.8), under `admission`:
     /// an errored one is `store_error`; a joining close may only escalate,
-    /// `force` over `graceful` and an earlier deadline over a later one,
-    /// committed before the in-progress target's order is escalated; a
-    /// joining cancel takes the operation's parameters.
+    /// `force` over `graceful` and an earlier deadline (from this
+    /// acceptance) over a later one, committed before the in-progress
+    /// target's order is escalated; a joining cancel takes the operation's
+    /// parameters. Its owner retires the operation under `admission` only,
+    /// so an open row read here has its live operation; one whose `done`
+    /// committed meanwhile refuses the escalation, and the join gets the
+    /// committed result its owner is about to publish.
     async fn join(
         &self,
         row: &TreeOpRow,
         request: &Request,
         admission: &Admission<'_>,
     ) -> Result<Accepted, ApiError> {
+        #[cfg(test)]
+        self.hold(&self.faults.hold_before_join).await;
         let op = lock(&self.tree_ops)
             .get(&row.root)
             .filter(|op| op.id == row.id)
@@ -470,10 +497,11 @@ impl Engine {
         let TreeOpKind::Close(mode) = request.kind else {
             return Ok(Accepted::Live(op));
         };
+        let (_, requested_ms) = deadline_after(request.after_ms)?;
         let (escalated, deadline_ms, current) = {
             let control = lock(&op.control);
             let force = mode == via_store::CloseMode::Force && control.mode != CloseMode::Force;
-            let earlier = request.deadline_ms < control.deadline_ms;
+            let earlier = requested_ms < control.deadline_ms;
             (
                 (force || earlier).then(|| {
                     if force {
@@ -482,19 +510,23 @@ impl Engine {
                         store_mode(control.mode)
                     }
                 }),
-                request.deadline_ms.min(control.deadline_ms),
+                requested_ms.min(control.deadline_ms),
                 control.current.clone(),
             )
         };
         let Some(escalated) = escalated else {
             return Ok(Accepted::Live(op));
         };
-        if let Err(error) = self
+        match self
             .store
             .commit_tree_op_escalation(op.id, escalated, deadline_ms)
             .await
         {
-            return Err(self.receipt_failed(&error, admission));
+            Ok(_) => {}
+            // `done` committed after acceptance read the row open: the
+            // owner publishes that result once it gets `admission`.
+            Err(StoreError::Constraint(_)) => return Ok(Accepted::Live(op)),
+            Err(error) => return Err(self.receipt_failed(&error, admission)),
         }
         let (mode, deadline) = {
             let mut control = lock(&op.control);
@@ -503,7 +535,7 @@ impl Engine {
             }
             if deadline_ms < control.deadline_ms {
                 control.deadline_ms = deadline_ms;
-                control.deadline = control.deadline.min(request.deadline);
+                control.deadline = control.deadline.min(instant_at(deadline_ms));
             }
             (control.mode, control.deadline)
         };
@@ -514,7 +546,7 @@ impl Engine {
     }
 
     /// Registers `op` and starts its supervised owner task (ownership
-    /// §3.8), under `admission`: a close's covered sessions join the durable
+    /// §3.8), under `admission`: a close's sessions join the durable
     /// closing set, which a plain stop and idle exit count. `recovered`
     /// marks a task restart replay started.
     #[expect(
@@ -529,7 +561,7 @@ impl Engine {
         _admission: &Admission<'_>,
     ) {
         if op.close {
-            lock(&self.closing).extend(op.covered.iter().cloned());
+            lock(&self.closing).extend(op.closing.iter().cloned());
         }
         lock(&self.tree_ops).insert(op.root.clone(), Arc::clone(op));
         self.tree_owners.send_modify(|owners| *owners += 1);
@@ -538,15 +570,19 @@ impl Engine {
         let targets = row.targets.clone();
         self.tracker.spawn(async move {
             let ended = engine.own(&op, &targets, recovered).await;
-            engine.end_owner(&op, ended);
+            engine.end_owner(&op, ended).await;
         });
     }
 
-    /// Publishes an owner task's end (ownership §3.8): a committed result
-    /// retires the operation; an errored or stopped one stays for joins
-    /// in this daemon, its sessions leaving the closing set so the daemon
-    /// may idle, and the next start replays it.
-    fn end_owner(&self, op: &Arc<LiveOp>, ended: Ended) {
+    /// Publishes an owner task's end (ownership §3.8), under `admission`,
+    /// which a join holds from its read of the open row to its answer: a
+    /// committed result retires the operation; an errored one stays open,
+    /// for joins in this daemon and the next start's replay, and with its
+    /// closing marks stays unfinished work for idle exit and `--drain`
+    /// (§8.5), as does one a refused close stopped; one a force or the
+    /// latch stopped leaves the count.
+    async fn end_owner(&self, op: &Arc<LiveOp>, ended: Ended) {
+        let _admission = self.admission.lock().await;
         let reply = match ended {
             Ended::Done(result) => {
                 let mut ops = lock(&self.tree_ops);
@@ -557,34 +593,53 @@ impl Engine {
             }
             Ended::Errored => {
                 op.errored.store(true, Ordering::Release);
-                Err(errored(op.id))
+                op.reply.send_replace(Some(Err(errored(op.id))));
+                return;
             }
-            Ended::Stopped(error) => Err(error),
+            // A refused close leaves its intent open: unfinished work, as
+            // an errored one is.
+            Ended::Stopped(error) if !self.forced() && !self.store_failed() => {
+                op.reply.send_replace(Some(Err(error)));
+                return;
+            }
+            Ended::Stopped(error) => {
+                if op.close {
+                    let mut closing = lock(&self.closing);
+                    for session in &op.closing {
+                        closing.remove(session);
+                    }
+                }
+                Err(error)
+            }
         };
-        if reply.is_err() && op.close {
-            let mut closing = lock(&self.closing);
-            for session in &op.covered {
-                closing.remove(session);
-            }
-        }
         op.reply.send_replace(Some(reply));
         self.tree_owners
             .send_modify(|owners| *owners = owners.saturating_sub(1));
     }
 
-    /// The owner task's body, ended early by a force stop or the latch.
+    /// The owner task's body. A force stop or the latch is honoured only
+    /// between its steps and in its pure waits: a step that owns a turn's
+    /// cancellation or writes the operation runs to its reconciled end.
     async fn own(&self, op: &LiveOp, targets: &TreeTargets, recovered: bool) -> Ended {
+        match targets {
+            TreeTargets::Turns(turns) => self.own_cancel(op, turns, recovered).await,
+            TreeTargets::Sessions(sessions) => self.own_close(op, sessions, recovered).await,
+        }
+    }
+
+    /// Whether a force stop or the latch asks the owner to stop.
+    fn forced(&self) -> bool {
+        self.signal.force.borrow().is_some()
+    }
+
+    /// `wait` unless a force stop or the latch comes first: for a wait
+    /// that owns nothing, so dropping it loses nothing.
+    async fn unless_forced<T>(&self, wait: impl Future<Output = T>) -> Result<T, Ended> {
         let mut force = self.signal.force.subscribe();
-        let work = async {
-            match targets {
-                TreeTargets::Turns(turns) => self.own_cancel(op, turns, recovered).await,
-                TreeTargets::Sessions(sessions) => self.own_close(op, sessions, recovered).await,
-            }
-        };
         tokio::select! {
             biased;
-            _ = force.wait_for(Option::is_some) => Ended::Stopped(self.stopped()),
-            ended = work => ended,
+            _ = force.wait_for(Option::is_some) => Err(Ended::Stopped(self.stopped())),
+            done = wait => Ok(done),
         }
     }
 
@@ -597,11 +652,22 @@ impl Engine {
         }
     }
 
+    /// An owner's end on a Store error: a stop after the latch, else the
+    /// operation errors (§3.8).
+    fn failed_on_store(&self) -> Ended {
+        if self.store_failed() {
+            Ended::Stopped(ApiError::STORE)
+        } else {
+            Ended::Errored
+        }
+    }
+
     /// A cancel's owner (ownership §3.9): each queued target is cancelled
     /// through its cancellation owner (this task, or the dispatcher whose
-    /// claim the gate refused), each running target gets the cancel order
-    /// with the operation's `force_at`; then the early reply; once every
-    /// target is terminal, the result and `done`.
+    /// claim the gate refused, or whose rolled-back claim it refuses), each
+    /// running target gets the cancel order with the operation's absolute
+    /// `force_at`; once every queued target is terminal, the early reply;
+    /// once every target is terminal, the result and `done`.
     async fn own_cancel(
         &self,
         op: &LiveOp,
@@ -610,11 +676,14 @@ impl Engine {
     ) -> Ended {
         let force_at = lock(&op.control).deadline;
         for (session, turn) in targets {
+            if self.forced() {
+                return Ended::Stopped(self.stopped());
+            }
             let Some(slot) = self.slot(session) else {
                 continue;
             };
-            let force_after = force_at.saturating_duration_since(tokio::time::Instant::now());
-            if let CancelStep::Queued = slot.cancel_step(*turn, StopSpec::Cancel { force_after }) {
+            if let CancelStep::Queued = slot.cancel_step(*turn, StopSpec::CancelAt { force_at }) {
+                // Owns the turn's cancellation: runs to its outcome.
                 let cause = Some((CancelCause::Cancel, rfc3339(SystemTime::now())));
                 let cancelled = self
                     .cancel_queued(&slot, session, (*turn, Owner::Request), false, cause)
@@ -624,6 +693,24 @@ impl Engine {
                     // submission and the dispatcher cancels it.
                     slot.cancel_failed(*turn, cancelled.published());
                 }
+            }
+        }
+        // The early reply waits for every queued target's cancellation
+        // owner: this task's, a joined one's, or the dispatcher's whose
+        // claim or rolled-back turn the gate refuses.
+        let Ok(rows) = self.store.target_turns(targets.to_vec()).await else {
+            return self.failed_on_store();
+        };
+        for row in rows.iter().filter(|row| !row.submitted && !terminal(row)) {
+            #[cfg(test)]
+            self.faults.tree_cancel_settling.notify_one();
+            match self
+                .unless_forced(self.await_terminal(&row.session, row.turn))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Ended::Stopped(error),
+                Err(ended) => return ended,
             }
         }
         match self.store.target_turns(targets.to_vec()).await {
@@ -638,19 +725,25 @@ impl Engine {
                 })));
             }
             Ok(_) => {}
-            Err(_) => return Ended::Errored,
+            Err(_) => return self.failed_on_store(),
         }
         for (session, turn) in targets {
-            if let Err(error) = self.await_terminal(session, *turn).await {
-                return Ended::Stopped(error);
+            match self
+                .unless_forced(self.await_terminal(session, *turn))
+                .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => return Ended::Stopped(error),
+                Err(ended) => return ended,
             }
         }
         let Ok(result) = self
             .cancel_result(op.id, &op.node, targets, recovered)
             .await
         else {
-            return Ended::Errored;
+            return self.failed_on_store();
         };
+        self.before_done().await;
         let done_ms = unix_ms(SystemTime::now());
         match self
             .metadata_write(|| {
@@ -675,21 +768,37 @@ impl Engine {
             Node::Root(_) => None,
         };
         for session in targets.iter().chain(node) {
-            if let Err(error) = self.close_target(op, session).await {
-                return if error.kind == ApiError::STORE.kind {
-                    Ended::Errored
-                } else {
-                    Ended::Stopped(error)
-                };
+            if self.forced() {
+                return Ended::Stopped(self.stopped());
+            }
+            if let Err(ended) = self.close_target(op, session).await {
+                return ended;
             }
         }
         let Ok(result) = self.close_result(op.id, &op.node, targets, recovered).await else {
-            return Ended::Errored;
+            return self.failed_on_store();
         };
+        self.before_done().await;
         match self.finish_close_op(op.id, &op.node, &result).await {
             Ok(()) => Ended::Done(result),
             Err(ended) => ended,
         }
+    }
+
+    /// Test seams before an owner's result and `done` write: an open
+    /// operation with nothing else left to do.
+    #[cfg_attr(
+        not(any(test, feature = "test-failpoints")),
+        expect(
+            clippy::unused_async,
+            reason = "async in test builds, where the seams await"
+        )
+    )]
+    async fn before_done(&self) {
+        #[cfg(test)]
+        self.hold(&self.faults.hold_before_done).await;
+        #[cfg(feature = "test-failpoints")]
+        let _ = via_store::failpoint::hit_async("core.tree_op.before_done").await;
     }
 
     /// Commits a close operation's end: a root's closure in one
@@ -725,28 +834,36 @@ impl Engine {
     /// order is published with the operation's mode and remaining deadline,
     /// the `closing` mark being that close's admission step, and the close
     /// path runs as for a C1 `close`. A plain close already in progress is
-    /// joined and escalated instead.
-    async fn close_target(&self, op: &LiveOp, session: &SessionId) -> Result<(), ApiError> {
+    /// joined and escalated instead. The close is the slot's: the wait for
+    /// it owns nothing and a force ends it.
+    async fn close_target(&self, op: &LiveOp, session: &SessionId) -> Result<(), Ended> {
         // The owner between targets, holding no lock: a test seam for an
         // open operation with no running work.
         #[cfg(feature = "test-failpoints")]
         let _ = via_store::failpoint::hit_async("core.tree_op.before_target").await;
+        #[cfg(test)]
+        if self.faults.hold_before_target.fetch_update(
+            Ordering::AcqRel,
+            Ordering::Acquire,
+            |left| left.checked_sub(1),
+        ) == Ok(1)
+        {
+            self.faults.granted.notify_one();
+            self.faults.release.notified().await;
+        }
         let admission = self.admission.lock().await;
         if self.store_failed() {
-            return Err(ApiError::STORE);
+            return Err(Ended::Stopped(ApiError::STORE));
         }
-        let snapshot = self
-            .store
-            .session_snapshot(session)
-            .await
-            .map_err(|_| ApiError::STORE)?
-            .ok_or(ApiError::STORE)?;
+        let Ok(Some(snapshot)) = self.store.session_snapshot(session).await else {
+            return Err(self.failed_on_store());
+        };
         if snapshot.closed {
             lock(&self.closing).remove(session);
             return Ok(());
         }
         if self.final_shutdown() || *lock(&self.signal.stop) == Some(StopMode::Force) {
-            return Err(ApiError::DAEMON_STOPPING);
+            return Err(Ended::Stopped(ApiError::DAEMON_STOPPING));
         }
         let (mode, deadline) = {
             let mut control = lock(&op.control);
@@ -766,7 +883,14 @@ impl Engine {
             watch
         };
         drop(slot);
-        self.await_close(watch, admission).await.map(drop)
+        match self
+            .unless_forced(self.await_close(watch, admission))
+            .await?
+        {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind == ApiError::STORE.kind => Err(self.failed_on_store()),
+            Err(error) => Err(Ended::Stopped(error)),
+        }
     }
 
     /// An operation metadata write (ownership §3.8): one known not
@@ -795,23 +919,36 @@ impl Engine {
         Err(Ended::Errored)
     }
 
-    /// Whether an open tree operation of this daemon refuses a `steer` of
-    /// `session`, or with `close` a plain `close` of it (ownership §3.4,
-    /// §3.8): `tree_operation` naming the operation. A close's order for a
+    /// Whether an open tree operation refuses a `steer` of `session`, or
+    /// with `close` a plain `close` of it (ownership §3.4, §3.8):
+    /// `tree_operation` naming the operation. Coverage is by ancestry from
+    /// the Store, idle sessions included, and read under `admission`, the
+    /// lock acceptance commits the intent under. A close's order for a
     /// target is published only when its owner reaches it, deepest first,
     /// so a plain close of a covered session is refused too.
-    pub(super) fn tree_op_fence(&self, session: &SessionId, close: bool) -> Result<(), ApiError> {
-        let ops = lock(&self.tree_ops);
-        match ops
-            .values()
-            .find(|op| (op.close || !close) && op.covered.contains(session))
-        {
-            Some(op) => Err(ApiError {
-                detail: Some(Box::new(json!({ "operation": op.named() }))),
-                ..ApiError::TREE_OPERATION
-            }),
-            None => Ok(()),
+    pub(super) async fn tree_op_fence(
+        &self,
+        session: &SessionId,
+        close: bool,
+        _admission: &Admission<'_>,
+    ) -> Result<(), ApiError> {
+        let covering = self
+            .store
+            .tree_op(TreeOpLookup::Covering(session.clone()))
+            .await
+            .map_err(|_| ApiError::STORE)?;
+        match covering {
+            Some(row) if is_close(row.kind) || !close => Err(tree_operation(&row)),
+            _ => Ok(()),
         }
+    }
+
+    /// The live deadline of `root`'s operation in this daemon.
+    #[cfg(test)]
+    pub(super) fn tree_op_deadline(&self, root: &RootId) -> Option<tokio::time::Instant> {
+        lock(&self.tree_ops)
+            .get(root)
+            .map(|op| lock(&op.control).deadline)
     }
 
     /// Root `status`'s `operation.error` (ownership §3.11): `"store"` once
@@ -823,8 +960,9 @@ impl Engine {
             .map(|_| "store")
     }
 
-    /// Open tree operations whose owner task runs: unfinished work for idle
-    /// exit, `--drain` and a plain stop (ownership §8.5).
+    /// Open tree operations of this daemon, an errored one included, whose
+    /// intent stays open: unfinished work for idle exit, `--drain` and a
+    /// plain stop (ownership §8.5). A force or the latch ends the count.
     pub fn tree_operations(&self) -> usize {
         *self.tree_owners.borrow()
     }
@@ -833,6 +971,45 @@ impl Engine {
     /// re-checks its drain and idle conditions on each.
     pub fn tree_operations_changed(&self) -> watch::Receiver<usize> {
         self.tree_owners.subscribe()
+    }
+}
+
+/// An accepted tree operation's reply (ownership §3.8): a wait that owns
+/// nothing, so a caller that goes away may drop it; the operation and its
+/// owner task are unaffected.
+pub struct TreeReply(Waiting);
+
+enum Waiting {
+    /// A stored result.
+    Now(Value),
+    /// The operation's end.
+    Final(Arc<LiveOp>),
+    /// A cancel's early reply, or its end if that comes first.
+    Early(Arc<LiveOp>),
+}
+
+impl TreeReply {
+    /// The reply, once it is due.
+    pub async fn reply(self) -> Result<Value, ApiError> {
+        match self.0 {
+            Waiting::Now(reply) => Ok(reply),
+            Waiting::Final(op) => final_reply(&op).await,
+            Waiting::Early(op) => {
+                let mut reply = op.reply.subscribe();
+                let mut sent = op.sent.subscribe();
+                tokio::select! {
+                    biased;
+                    ended = reply.wait_for(Option::is_some) => match ended {
+                        Ok(ended) => ended.clone().unwrap_or(Err(ApiError::DAEMON_STOPPING)),
+                        Err(_) => Err(ApiError::DAEMON_STOPPING),
+                    },
+                    early = sent.wait_for(Option::is_some) => match early {
+                        Ok(early) => Ok(early.clone().unwrap_or(Value::Null)),
+                        Err(_) => Err(ApiError::DAEMON_STOPPING),
+                    },
+                }
+            }
+        }
     }
 }
 

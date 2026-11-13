@@ -1437,8 +1437,8 @@ Without `drain` or `force`, a stop with active turns is refused
   it may still accept one. Idle and force stops refuse a new one
   (`daemon_stopping`); a forced stop ends an open one's owner task within
   the final shutdown bound without completing its row, which the next start
-  replays (§6.3). Idle exit waits for an open operation too; one errored in
-  this daemon (C1 §3.18) is not unfinished work.
+  replays (§6.3). Idle exit waits for an open operation too, one errored in
+  this daemon (C1 §3.18) included: its intent stays open.
 - Daemon shutdown produces no leftover report (C2 §4.2 limitation).
 
 Final shutdown has **one absolute 10 s deadline** covering client closes,

@@ -1125,11 +1125,12 @@ fn fail_persistent(dir: &Path, point: &str) -> std::path::PathBuf {
     points.join(format!("{point}.json"))
 }
 
-/// Ownership §3.8, §8.4, roadmap O4 failure: an operation metadata write
-/// known not committed twice errors the operation: the waiting request and
-/// a later join get `store_error` naming it, root `status` reports
-/// `operation.error: "store"`, the intent and its fences stay, the daemon
-/// does not count it as unfinished work, and the next start replays it.
+/// Ownership §3.8, §8.4, §8.5, roadmap O4 failure: an operation metadata
+/// write known not committed is tried exactly twice, then errors the
+/// operation: the waiting request and a later join get `store_error` naming
+/// it, root `status` reports `operation.error: "store"`, the intent and its
+/// fences stay, it is still unfinished work for idle exit and drain, and
+/// the next start replays it.
 #[cfg(feature = "test-failpoints")]
 #[test]
 fn a_twice_failed_metadata_write_errors_the_operation() {
@@ -1162,7 +1163,13 @@ fn a_twice_failed_metadata_write_errors_the_operation() {
             let refused = spawn_refused(&engine, (&root, ROOT_HANDLE)).await;
             assert_eq!(refused.data()["reason"], "tree_operation");
             assert!(!engine.store_failed(), "a scoped failure");
-            assert_eq!(engine.tree_operations(), 0, "the owner task stopped");
+            let points = dir.join("failpoints");
+            let attempt = |n: u32| points.join(format!("store.commit.tree_op_done.{n}.ack"));
+            assert!(
+                attempt(1).exists() && attempt(2).exists() && !attempt(3).exists(),
+                "exactly two attempts"
+            );
+            assert_eq!(engine.tree_operations(), 1, "its intent stays open");
             assert_eq!(engine.closing_sessions(), 0);
             root
         };
@@ -1232,5 +1239,663 @@ fn a_failed_cancel_commit_inside_an_operation_follows_runtime_7() {
             !engine.store_failed(),
             "a known-not-committed cancel never latches"
         );
+    });
+}
+
+/// Ownership §3.8, roadmap O4 failure: an operation metadata write known
+/// not committed once is retried, and the retry's success completes the
+/// operation: one failed attempt, the result, nothing errored or latched.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_once_failed_metadata_write_completes_on_its_retry() {
+    use std::os::unix::fs::DirBuilderExt;
+    let Some(dir) = child("tree_ops::a_once_failed_metadata_write_completes_on_its_retry") else {
+        return;
+    };
+    let points = dir.join("failpoints");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&points)
+        .unwrap();
+    let command = json!({"token":super::FAILPOINT_TOKEN,"occurrence":1,"action":"fail_io"});
+    std::fs::write(
+        points.join("store.commit.tree_op_done.json"),
+        command.to_string(),
+    )
+    .unwrap();
+    via_store::failpoint::activate(&points, super::FAILPOINT_TOKEN).unwrap();
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"wait":true});
+        let result = tree_cancel(&engine, &raw).await.unwrap();
+        assert_eq!(result["state"], "done", "{result}");
+        assert_eq!(result["outcomes"]["cancelled"], 1, "{result}");
+        assert!(points.join("store.commit.tree_op_done.1.ack").exists());
+        assert!(!points.join("store.commit.tree_op_done.2.ack").exists());
+        let row = op_row(&engine, TreeOpLookup::Key(root_id(&root), String::new())).await;
+        assert!(row.is_none());
+        assert!(
+            op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+                .await
+                .is_none(),
+            "done committed"
+        );
+        assert_eq!(engine.tree_operations(), 0);
+        assert!(!engine.store_failed());
+    });
+}
+
+/// Ends `session`'s turn 1 `unknown`, with its notice, as a tree
+/// session's terminal is: the session is idle.
+async fn idle(engine: &Engine, session: &SessionId) {
+    end_turn_one(engine, session, None).await;
+    end_unknown(engine, (session, 1), (Value::Null, None), json!({})).await;
+}
+
+/// Real time a [`Still`] or a [`spin_until`] lasts at most: a liveness cap
+/// for a stuck test, never part of what a test measures.
+const CAP: Duration = Duration::from_secs(10);
+
+/// Runs `body` on a current-thread runtime whose clock starts paused.
+fn paused<T>(body: impl Future<Output = T>) -> T {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(body)
+}
+
+/// Keeps the paused clock from auto-advancing while Store answers on its
+/// own thread: Tokio does not auto-advance while a blocking task runs. Only
+/// the test's `advance` moves the clock meanwhile.
+struct Still {
+    stop: std::sync::mpsc::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Still {
+    fn hold() -> Self {
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let task = tokio::task::spawn_blocking(move || {
+            let _ = stopped.recv_timeout(CAP);
+        });
+        Self { stop, task }
+    }
+
+    async fn release(self) {
+        drop(self.stop);
+        self.task.await.unwrap();
+    }
+}
+
+/// Yields until `ready`, so other tasks run, without moving the clock.
+async fn spin_until(mut ready: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !ready() {
+        assert!(started.elapsed() < CAP, "the condition was never reached");
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Waits for `notify`, within a bound.
+async fn notified(notify: &tokio::sync::Notify) {
+    tokio::time::timeout(CAP, notify.notified())
+        .await
+        .expect("notified");
+}
+
+/// Tree `wait` reads so far that found a subtree unsettled.
+fn unsettled_reads(engine: &Engine) -> usize {
+    engine.faults.tree_wait_unsettled.load(Ordering::Acquire)
+}
+
+/// A tree `wait` on the paused clock held still; `then` runs once the wait
+/// read the subtree unsettled and waits for a change.
+async fn wait_then(
+    engine: &Engine,
+    raw: Value,
+    then: impl Future<Output = ()>,
+) -> Result<Value, ApiError> {
+    let before = unsettled_reads(engine);
+    let (reply, ()) = tokio::join!(wait_tree(engine, raw), async {
+        spin_until(|| unsettled_reads(engine) > before).await;
+        then.await;
+    });
+    reply
+}
+
+/// The tree `wait`'s recheck: a reply before it came from a wake.
+const RECHECK: Duration = Duration::from_secs(5);
+
+/// Ownership §3.7, roadmap O4 tree `wait`, on a paused clock held still:
+/// the wait wakes on the commit of the last descendant terminal, before any
+/// recheck could run; a session node's own running turn never blocks it;
+/// an open operation alone, with no queued or running turn, keeps the
+/// subtree unsettled (`wait_timeout` with `{queued: 0, running: 0}`), and
+/// its `done` commit wakes the wait.
+#[test]
+fn tree_wait_wakes_on_commits_and_counts_an_open_operation() {
+    let Some(dir) = child("tree_ops::tree_wait_wakes_on_commits_and_counts_an_open_operation")
+    else {
+        return;
+    };
+    paused(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 2).await;
+        let p = spawn_under(&engine, (&root, ROOT_HANDLE), P_HANDLE).await;
+        end_turn_one(&engine, &p, None).await;
+        let a = spawn_under(&engine, (p.as_str(), P_HANDLE), A_HANDLE).await;
+        let b = spawn_under(&engine, (p.as_str(), P_HANDLE), B_HANDLE).await;
+        end_turn_one(&engine, &a, None).await;
+        end_turn_one(&engine, &b, None).await;
+        let still = Still::hold();
+        let short = json!({"session":p,"tree":true,"timeout_ms":1000});
+        let error = wait_then(&engine, short.clone(), async {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (
+                error.kind,
+                error.data()["queued"].clone(),
+                error.data()["running"].clone()
+            ),
+            ("wait_timeout", json!(0), json!(2)),
+            "{:?}",
+            error.data()
+        );
+        let started = tokio::time::Instant::now();
+        let node = json!({"session":p,"tree":true,"timeout_ms":60_000});
+        let settled = wait_then(&engine, node, async {
+            end_unknown(&engine, (&a, 1), (Value::Null, None), json!({})).await;
+            end_unknown(&engine, (&b, 1), (Value::Null, None), json!({})).await;
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() < RECHECK, "woken by the commit");
+        assert_eq!(settled["settled"], true, "{settled}");
+        assert_eq!(settled["open_sessions"], 2, "{settled}");
+        assert_eq!(
+            settled["latest"],
+            json!({"completed":0,"failed":0,"cancelled":0,"unknown":2})
+        );
+        assert_eq!(settled["mailbox"]["head"], 2, "{settled}");
+        // P's own running turn blocks the root's subtree only.
+        let error = wait_then(
+            &engine,
+            json!({"root":root,"tree":true,"timeout_ms":1000}),
+            async {
+                tokio::time::advance(Duration::from_secs(1)).await;
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.data()["running"], 1, "{:?}", error.data());
+        // An open operation alone keeps P's subtree unsettled.
+        commit_intent(&engine, Node::Session(p.clone()), TreeOpKind::Cancel, None).await;
+        let error = wait_then(&engine, short, async {
+            tokio::time::advance(Duration::from_secs(1)).await;
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(
+            (
+                error.kind,
+                error.data()["queued"].clone(),
+                error.data()["running"].clone()
+            ),
+            ("wait_timeout", json!(0), json!(0)),
+            "{:?}",
+            error.data()
+        );
+        let id = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+            .await
+            .unwrap()
+            .id;
+        let started = tokio::time::Instant::now();
+        let node = json!({"session":p,"tree":true,"timeout_ms":60_000});
+        let settled = wait_then(&engine, node, async {
+            engine
+                .store
+                .commit_tree_op_done(id, json!({}), unix_ms())
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(started.elapsed() < RECHECK, "woken by the done commit");
+        assert_eq!(settled["settled"], true, "{settled}");
+        still.release().await;
+    });
+}
+
+/// Ownership §3.8, roadmap O4 deadline: the operation deadline runs from
+/// acceptance. A tree close blocked behind `admission` for 20 s of a 30 s
+/// deadline still gets all 30 s, live and stored, once accepted.
+#[test]
+fn the_operation_deadline_runs_from_acceptance() {
+    let Some(dir) = child("tree_ops::the_operation_deadline_runs_from_acceptance") else {
+        return;
+    };
+    paused(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        // Nothing dispatches A: its close waits, the operation stays open.
+        spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let still = Still::hold();
+        let admission = engine.admission.lock().await;
+        let request = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            let raw = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":30_000});
+            async move { tree_close(&engine, &raw).await }
+        });
+        notified(&engine.faults.tree_op_admission).await;
+        tokio::time::advance(Duration::from_secs(20)).await;
+        drop(admission);
+        spin_until(|| engine.tree_operations() == 1).await;
+        let left = engine
+            .tree_op_deadline(&root_id(&root))
+            .unwrap()
+            .saturating_duration_since(tokio::time::Instant::now());
+        assert!(left > Duration::from_secs(29), "{left:?} left of 30 s");
+        let row = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+            .await
+            .unwrap();
+        assert_eq!(row.deadline_ms - row.created_ms, 30_000);
+        request.abort();
+        still.release().await;
+    });
+}
+
+/// Ownership §3.8, §3.10, roadmap O4 deadline "slow siblings share one
+/// budget; an expired budget gives the expired-close behaviour", on a
+/// paused clock: the owner is held before its second target until the
+/// clock is past the stored deadline. The first target's cleanup is bounded
+/// by the close allowance within the deadline; the second's by the
+/// deadline itself, already passed when its close starts, so it closes at
+/// once, with no fresh budget.
+#[test]
+fn a_target_reached_after_the_deadline_closes_at_once() {
+    let Some(dir) = child("tree_ops::a_target_reached_after_the_deadline_closes_at_once") else {
+        return;
+    };
+    paused(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let b = spawn_under(&engine, (&root, ROOT_HANDLE), B_HANDLE).await;
+        idle(&engine, &a).await;
+        idle(&engine, &b).await;
+        let server = serve_starts(&engine);
+        engine.faults.hold_before_target.store(2, Ordering::Release);
+        let still = Still::hold();
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":10_000});
+        let (closed, (deadline, released)) = tokio::join!(tree_close(&engine, &raw), async {
+            notified(&engine.faults.granted).await;
+            let deadline = engine.tree_op_deadline(&root_id(&root)).unwrap();
+            tokio::time::advance(Duration::from_secs(11)).await;
+            let released = tokio::time::Instant::now();
+            engine.faults.release.notify_one();
+            (deadline, released)
+        });
+        let closed = closed.unwrap();
+        assert_eq!(closed["state"], "closed", "{closed}");
+        assert_eq!(closed["closed_sessions"], 2, "{closed}");
+        let cleanup = super::super::lock(&engine.faults.close_cleanup).clone();
+        assert_eq!(cleanup.len(), 2, "{cleanup:?}");
+        assert!(cleanup[0].1 < deadline, "the first within the deadline");
+        assert_eq!(cleanup[1].1, deadline, "the second by the spent budget");
+        assert!(cleanup[1].1 < released, "already passed at its close");
+        assert!(session_closed(&engine, &a).await && session_closed(&engine, &b).await);
+        server.abort();
+        still.release().await;
+        assert!(!engine.store_failed());
+    });
+}
+
+/// Ownership §3.8, roadmap O4 overlap: a joining `force` close reaches a
+/// target's close pass whose queued-cancellation sweep is paused: the pass
+/// reads its order again before cleanup and starts the driver close with
+/// `force`, not the `graceful` mode it began with.
+#[test]
+fn a_joined_escalation_reaches_a_close_pass_paused_in_its_sweep() {
+    let Some(dir) = child("tree_ops::a_joined_escalation_reaches_a_close_pass_paused_in_its_sweep")
+    else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        engine
+            .faults
+            .hold_cancel_read
+            .store(true, Ordering::Release);
+        let graceful = json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":60_000});
+        let force = json!({"root":root,"handle":ROOT_HANDLE,"mode":"force"});
+        let mode = |engine: &Engine| {
+            engine
+                .slot(&a)
+                .and_then(|slot| slot.close_task())
+                .map(|task| task.mode)
+        };
+        let (first, (joined, server)) = tokio::join!(tree_close(&engine, &graceful), async {
+            until(|| mode(&engine).is_some()).await;
+            let server = serve_starts(&engine);
+            // A's close pass holds before its sweep's first read.
+            notified(&engine.faults.granted).await;
+            let (joined, ()) = tokio::join!(tree_close(&engine, &force), async {
+                until(|| mode(&engine) == Some(crate::CloseMode::Force)).await;
+                engine.faults.release.notify_one();
+            });
+            (joined, server)
+        });
+        let first = first.unwrap();
+        assert_eq!(first["state"], "closed", "{first}");
+        assert_eq!(joined.unwrap(), first);
+        let cleanup = super::super::lock(&engine.faults.close_cleanup).clone();
+        assert_eq!(cleanup.len(), 1, "{cleanup:?}");
+        assert_eq!(cleanup[0].0, crate::CloseMode::Force);
+        assert_eq!(cancel_cause(&dir, &a, 1).as_deref(), Some("close"));
+        server.abort();
+        assert!(!engine.store_failed());
+    });
+}
+
+/// Ownership §3.9, roadmap O4 "cancel without `wait` replies once its
+/// queued targets are cancelled": the early reply waits for each queued
+/// target's cancellation owner, whichever it is: a dispatcher that claimed
+/// the head (the order is `Ordered`), a plain `cancel` that owns it
+/// (`Joined`), and the dispatcher after this owner's own cancellation
+/// rolled back. Each reply comes after the target is `cancelled`; with no
+/// running target left, it is the result.
+#[test]
+fn an_early_cancel_reply_waits_for_every_queued_target() {
+    let Some(dir) = child("tree_ops::an_early_cancel_reply_waits_for_every_queued_target") else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let cancel = |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"tree":true});
+        let settled = |reply: &Result<Value, ApiError>| {
+            let reply = reply.as_ref().unwrap();
+            assert_eq!(reply["state"], "done", "{reply}");
+            assert_eq!(reply["outcomes"]["cancelled"], 1, "{reply}");
+        };
+        // A dispatcher claimed the head, held before its submission commit.
+        let claimed_root = open_root(&engine, 1).await;
+        let claimed = spawn_under(&engine, (&claimed_root, ROOT_HANDLE), A_HANDLE).await;
+        let cancel_claimed_root = cancel(&claimed_root);
+        engine
+            .faults
+            .hold_after_grant
+            .store(true, Ordering::Release);
+        let ((), reply) = tokio::join!(dispatch(&engine, &claimed), async {
+            notified(&engine.faults.granted).await;
+            engine
+                .faults
+                .hold_after_grant
+                .store(false, Ordering::Release);
+            let (reply, ()) = tokio::join!(tree_cancel(&engine, &cancel_claimed_root), async {
+                notified(&engine.faults.tree_cancel_settling).await;
+                engine.faults.release.notify_one();
+            });
+            reply
+        });
+        settled(&reply);
+        assert_eq!(cancel_cause(&dir, &claimed, 1).as_deref(), Some("cancel"));
+        // A plain cancel owns the queued turn, held before its first read.
+        let joined_root = open_root(&engine, 1).await;
+        let joined = spawn_under(&engine, (&joined_root, ROOT_HANDLE), A_HANDLE).await;
+        engine
+            .faults
+            .hold_cancel_read
+            .store(true, Ordering::Release);
+        let plain = json!({"session":joined,"handle":A_HANDLE,"turn":1});
+        let cancel_joined_root = cancel(&joined_root);
+        let (plain, reply) = tokio::join!(
+            engine.cancel(serde_json::from_value(plain).unwrap()),
+            async {
+                notified(&engine.faults.granted).await;
+                let (reply, ()) = tokio::join!(tree_cancel(&engine, &cancel_joined_root), async {
+                    notified(&engine.faults.tree_cancel_settling).await;
+                    engine.faults.release.notify_one();
+                });
+                reply
+            }
+        );
+        plain.unwrap();
+        settled(&reply);
+        // This owner's own cancellation fails, known not committed, and
+        // rolls back: the dispatcher's gate refusal settles the head.
+        let rolled_root = open_root(&engine, 1).await;
+        let rolled = spawn_under(&engine, (&rolled_root, ROOT_HANDLE), A_HANDLE).await;
+        engine.faults.cancel_fails.store(1, Ordering::Release);
+        let cancel_rolled_root = cancel(&rolled_root);
+        let (reply, server) = tokio::join!(tree_cancel(&engine, &cancel_rolled_root), async {
+            notified(&engine.faults.tree_cancel_settling).await;
+            serve_starts(&engine)
+        });
+        settled(&reply);
+        assert_eq!(cancel_cause(&dir, &rolled, 1).as_deref(), Some("cancel"));
+        assert!(submitted_at(&engine, &rolled, 1).await.is_null());
+        server.abort();
+        assert!(!engine.store_failed());
+    });
+}
+
+/// Ownership §3.8, roadmap O4 joins: a join that read the operation open
+/// while its owner committed `done` gets the committed result, never a
+/// spurious `store_error`: an unkeyed join, a keyed one, and a joining
+/// close whose escalation meets the completed row. The join holds
+/// `admission` from its read; the owner commits `done` meanwhile.
+#[test]
+fn joins_at_completion_get_the_committed_result() {
+    let Some(dir) = child("tree_ops::joins_at_completion_get_the_committed_result") else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let unkeyed =
+            |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"wait":true});
+        let keyed = |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"wait":true,"op_key":"k-1"});
+        let graceful = |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":60_000});
+        let force = |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"mode":"force"});
+        for (first, join, close) in [
+            (
+                unkeyed as fn(&str) -> Value,
+                unkeyed as fn(&str) -> Value,
+                false,
+            ),
+            (keyed, keyed, false),
+            (graceful, force, true),
+        ] {
+            let root = open_root(&engine, 1).await;
+            let request = |raw: Value| {
+                let engine = &engine;
+                async move {
+                    if close {
+                        tree_close(engine, &raw).await
+                    } else {
+                        tree_cancel(engine, &raw).await
+                    }
+                }
+            };
+            engine
+                .faults
+                .hold_before_done
+                .store(true, Ordering::Release);
+            let (owned, joined) = tokio::join!(request(first(&root)), async {
+                // The owner holds before its `done`.
+                notified(&engine.faults.granted).await;
+                engine
+                    .faults
+                    .hold_before_join
+                    .store(true, Ordering::Release);
+                let (joined, ()) = tokio::join!(request(join(&root)), async {
+                    // The join holds `admission`, the row read open.
+                    notified(&engine.faults.granted).await;
+                    engine.faults.release.notify_one();
+                    until_async(|| async {
+                        op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+                            .await
+                            .is_none()
+                    })
+                    .await;
+                    engine.faults.release.notify_one();
+                });
+                joined
+            });
+            let owned = owned.unwrap();
+            assert_eq!(joined.unwrap(), owned, "close {close}");
+            assert_eq!(engine.tree_operations(), 0);
+        }
+        assert!(!engine.store_failed());
+    });
+}
+
+/// A keyed steer's stored success under `raw`'s key, as a delivered steer
+/// leaves it (C1 §3.4): its intent, then its outcome.
+async fn store_delivered(
+    engine: &Engine,
+    session: &SessionId,
+    (raw, handle): (&Value, &str),
+    result: &Value,
+) {
+    let op_key = raw["op_key"].as_str().unwrap().to_owned();
+    let identity = retry_identity(&raw.to_string(), &hash_handle(handle).unwrap(), None).unwrap();
+    engine
+        .store
+        .commit_steer_intent(via_store::SteerIntent {
+            session_id: session.clone(),
+            op_key: op_key.clone(),
+            identity,
+        })
+        .await
+        .unwrap();
+    let outcome = via_store::SteerOutcome {
+        op_key,
+        result: result.clone(),
+    };
+    engine
+        .store
+        .commit_steer_outcome(session, outcome)
+        .await
+        .unwrap();
+}
+
+/// Ownership §3.4, §3.8, roadmap O4 fences, steer: an open operation covers
+/// every session below its node by ancestry, idle ones included, from its
+/// committed intent on (here one with no owner task yet). A keyed steer is
+/// looked up first: a stored success or refusal replays and another use of
+/// its key is `idempotency_conflict`, while covered. A fresh keyed steer's
+/// `tree_operation` refusal, with its operation, is its key's stored answer,
+/// also after the operation ended. (The fake route takes no steer: an
+/// unfenced steer is `unsupported_verb`.)
+#[test]
+fn the_steer_fence_follows_keyed_replay_and_covers_idle_descendants() {
+    let Some(dir) =
+        child("tree_ops::the_steer_fence_follows_keyed_replay_and_covers_idle_descendants")
+    else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 2).await;
+        let p = spawn_under(&engine, (&root, ROOT_HANDLE), P_HANDLE).await;
+        idle(&engine, &p).await;
+        let a = spawn_under(&engine, (p.as_str(), P_HANDLE), A_HANDLE).await;
+        idle(&engine, &a).await;
+        let steer_raw = |session: &SessionId, handle: &str, key: Option<&str>| {
+            let mut raw = json!({"session":session,"handle":handle,"text":"s"});
+            if let Some(key) = key {
+                raw["op_key"] = json!(key);
+            }
+            raw
+        };
+        // Before the operation: a stored refusal and a stored success.
+        let refused = steer_raw(&p, P_HANDLE, Some("k-refused"));
+        let error = super::steer(&engine, &refused).await.unwrap_err();
+        assert_eq!(error.kind, "unsupported_verb");
+        let delivered = steer_raw(&p, P_HANDLE, Some("k-delivered"));
+        let success = json!({"turn":format!("{p}/1"),"delivery":"injected"});
+        store_delivered(&engine, &p, (&delivered, P_HANDLE), &success).await;
+        // An intent committed with no owner task: the fence is the Store's.
+        commit_intent(
+            &engine,
+            Node::Root(root_id(&root)),
+            TreeOpKind::Cancel,
+            None,
+        )
+        .await;
+        assert_eq!(engine.tree_operations(), 0);
+        for (session, handle) in [(&p, P_HANDLE), (&a, A_HANDLE)] {
+            let error = super::steer(&engine, &steer_raw(session, handle, None))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.data()["reason"],
+                "tree_operation",
+                "{:?}",
+                error.data()
+            );
+            assert_eq!(error.data()["operation"]["kind"], "cancel");
+        }
+        // Keyed steers replay first.
+        let error = super::steer(&engine, &refused).await.unwrap_err();
+        assert_eq!(error.kind, "unsupported_verb");
+        assert_eq!(super::steer(&engine, &delivered).await.unwrap(), success);
+        let mut other = delivered.clone();
+        other["text"] = json!("other");
+        let error = super::steer(&engine, &other).await.unwrap_err();
+        assert_eq!(
+            error.data()["kind2"],
+            "idempotency_conflict",
+            "{:?}",
+            error.data()
+        );
+        // A fresh keyed steer's refusal is stored under its key.
+        let fresh = steer_raw(&a, A_HANDLE, Some("k-fresh"));
+        let error = super::steer(&engine, &fresh).await.unwrap_err();
+        assert_eq!(
+            error.data()["reason"],
+            "tree_operation",
+            "{:?}",
+            error.data()
+        );
+        let operation = error.data()["operation"].clone();
+        let stored = engine
+            .store
+            .keyed_operation(&a, "k-fresh")
+            .await
+            .unwrap()
+            .unwrap()
+            .result
+            .unwrap();
+        assert_eq!(
+            stored,
+            json!({"refused":"admission_refused","reason":"tree_operation","operation":operation})
+        );
+        let id = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+            .await
+            .unwrap()
+            .id;
+        engine
+            .store
+            .commit_tree_op_done(id, json!({}), unix_ms())
+            .await
+            .unwrap();
+        let error = super::steer(&engine, &fresh).await.unwrap_err();
+        assert_eq!(error.data()["reason"], "tree_operation", "replayed");
+        assert_eq!(error.data()["operation"], operation);
+        let error = super::steer(&engine, &steer_raw(&a, A_HANDLE, None))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, "unsupported_verb", "the fence lifted");
+        assert!(!engine.store_failed());
     });
 }

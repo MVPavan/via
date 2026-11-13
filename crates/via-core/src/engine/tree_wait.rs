@@ -49,6 +49,10 @@ impl Engine {
                 }));
             }
             last = Some(settle);
+            #[cfg(test)]
+            self.faults
+                .tree_wait_unsettled
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             if finalized {
                 return Err(ApiError::DAEMON_STOPPING);
             }

@@ -207,14 +207,15 @@ pub(super) async fn handle_client(stream: UnixStream, mut client: Client) -> any
                 Ok(_) => failure(id, &error_data(VERSION_MISMATCH.into())),
                 Err(refusal) => failure(id, &error_data(refusal)),
             }
-        } else if method == "wait" || method == "events" || method == "mailbox" {
-            // C1 §3.8, §3.11, ownership §3.5: closing the connection of a
-            // pending `wait`, `events` or `mailbox` long-poll releases only
-            // that waiter, and this connection's socket slot.
+        } else if watches_peer(&method, params) {
+            // C1 §3.8, §3.11, ownership §3.5, §3.8: closing the connection of a
+            // pending long-poll, or of an accepted tree operation's request,
+            // releases only that waiter, and this connection's socket slot.
             let served = match method.as_str() {
                 "wait" => watched(dispatch(&method, params, &client), &mut read).await,
                 "events" => events(params, &client, &mut read).await,
-                _ => mailbox(params, &client, &mut read).await,
+                "mailbox" => mailbox(params, &client, &mut read).await,
+                _ => tree_operation(&method, params, &client, &mut read).await,
             };
             match served {
                 Some(Ok(result)) => success(id, &result),
@@ -296,6 +297,43 @@ async fn mailbox<R: AsyncRead + Unpin>(
         client.engine.mailbox(mailbox).await
     };
     Some(served.map_err(Refusal::from).and_then(|page| raw(&page)))
+}
+
+/// Whether `method` is served [`watched`]: a `wait`, `events` or `mailbox`
+/// long-poll, or a tree `cancel` or `close` after its acceptance.
+fn watches_peer(method: &str, params: &str) -> bool {
+    matches!(method, "wait" | "events" | "mailbox")
+        || (matches!(method, "cancel" | "close") && tree_request(params))
+}
+
+/// Serves an ownership §3.9 or §3.10 tree operation, whose keyed retry
+/// identity is the params' exact bytes. Acceptance runs to its end
+/// whatever the connection does; the wait for the reply after it is
+/// [`watched`] (`None` once its connection ended), and the operation's
+/// owner task carries on.
+async fn tree_operation<R: AsyncRead + Unpin>(
+    method: &str,
+    params: &str,
+    client: &Client,
+    read: &mut BufReader<R>,
+) -> Option<Result<Box<RawValue>, Refusal>> {
+    let engine = &client.engine;
+    let accepted = if method == "cancel" {
+        match typed::<TreeCancelParams>(params) {
+            Ok(typed) => engine.tree_cancel_accepted(typed, params).await,
+            Err(refusal) => return Some(Err(refusal)),
+        }
+    } else {
+        match typed::<TreeCloseParams>(params) {
+            Ok(typed) => engine.tree_close_accepted(typed, params).await,
+            Err(refusal) => return Some(Err(refusal)),
+        }
+    };
+    let reply = match accepted {
+        Ok(accepted) => watched(accepted.reply(), read).await?,
+        Err(error) => Err(error),
+    };
+    Some(reply.map_err(Refusal::from).and_then(|reply| raw(&reply)))
 }
 
 /// Writes one reply within `reply_write` of its being ready (design §4,
@@ -431,15 +469,8 @@ async fn dispatch(method: &str, params: &str, client: &Client) -> Result<Box<Raw
         }
         // A keyed steer's retry identity is the params' exact bytes.
         "steer" => raw(&engine.steer(typed::<SteerParams>(params)?, params).await?),
-        // Ownership §3.9, §3.10: `tree` or `root` makes a tree operation,
-        // whose keyed retry identity is the params' exact bytes.
-        "cancel" if tree_request(params) => raw(&engine
-            .tree_cancel(typed::<TreeCancelParams>(params)?, params)
-            .await?),
+        // A tree `cancel` or `close` is served by [`tree_operation`].
         "cancel" => raw(&engine.cancel(typed::<CancelParams>(params)?).await?),
-        "close" if tree_request(params) => raw(&engine
-            .tree_close(typed::<TreeCloseParams>(params)?, params)
-            .await?),
         "close" => {
             // A keyed close's retry identity is the params' exact bytes.
             raw(&engine.close(typed::<CloseParams>(params)?, params).await?)

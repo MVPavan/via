@@ -1265,6 +1265,25 @@ pub(super) fn read_tree_op(
         TreeOpLookup::Open(root) => {
             read_tree_op_row(conn, "root=?1 AND done_ms IS NULL", params![root.as_str()])
         }
+        TreeOpLookup::Covering(session) => {
+            let root: Option<String> = conn
+                .query_row(
+                    "SELECT tree_root FROM sessions WHERE id=?1",
+                    [session.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(sql_error)?
+                .flatten();
+            let Some(root) = root else {
+                return Ok(None);
+            };
+            let ancestors = session_ancestors(conn, session.as_str())?;
+            if !operation_covers_resume(conn, &root, session, &ancestors)? {
+                return Ok(None);
+            }
+            read_tree_op_row(conn, "root=?1 AND done_ms IS NULL", params![root])
+        }
     }
 }
 

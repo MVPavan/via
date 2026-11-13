@@ -97,7 +97,7 @@ pub use engine::idle_progress;
 pub use engine::turn_usage;
 pub use engine::{
     DaemonCounts, Engine, EngineShutdown, FailureBatches, FinalEntry, Handoff, HarnessProcesses,
-    Limits, Receipted, StopMode,
+    Limits, Receipted, StopMode, TreeReply,
 };
 
 /// Test builds only: the named failpoint controller (runtime-contracts §11),

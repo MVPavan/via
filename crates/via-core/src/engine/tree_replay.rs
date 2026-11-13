@@ -202,6 +202,8 @@ impl Engine {
                 let op = LiveOp::of(row, instant_at(row.deadline_ms));
                 op.mark_errored();
                 super::lock(&self.tree_ops).insert(row.root.clone(), op);
+                // Its intent stays open: unfinished work (§8.5).
+                self.tree_owners.send_modify(|owners| *owners += 1);
                 Ok(())
             }
             Err(Ended::Stopped(_) | Ended::Done(_)) => Err(format!(

@@ -2,9 +2,10 @@
 //! (ownership §3.8–§3.10, §8.2–§8.5): a tree cancel's early reply and its
 //! `--wait` form, a blocking tree close that outlives its requester, the
 //! idle exit and `--drain` waiting for an open operation, `--force` leaving
-//! it for replay, a crash half-way through a tree close, and the one
-//! deadline a close's targets share. Waits are bounded waits on Store rows,
-//! fake gates, failpoint acknowledgements or process exit.
+//! it for replay, and a crash half-way through a tree close. Waits are
+//! bounded polls of Store rows, fake gates, failpoint acknowledgements,
+//! counted daemon decisions or process exit; no test waits a fixed time or
+//! measures one (the operation deadline is Core's, on a paused clock).
 #![cfg(feature = "test-failpoints")]
 
 #[path = "support/daemon.rs"]
@@ -13,6 +14,8 @@ mod daemon;
 #[path = "support/failpoints.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
 mod failpoints;
+#[path = "support/hits.rs"]
+mod hits;
 #[path = "support/outer_cleanup.rs"]
 mod outer_cleanup;
 #[path = "support/process.rs"]
@@ -114,11 +117,6 @@ fn natural(turn: u32, prompt: &str) -> Value {
             terminal(turn, "completed"),
         ],
     )
-}
-
-/// Ignores every interrupt until it is killed.
-fn hangs(turn: u32, prompt: &str) -> Value {
-    script(turn, prompt, &[accepted(turn), json!({"action":"hang"})])
 }
 
 /// Runs `body` against a fresh sandbox, then collects its evidence.
@@ -576,20 +574,28 @@ fn o4_tree_close_blocks_and_outlives_its_requester() -> TestResult {
     })
 }
 
-/// Ownership §8.3, §8.5, roadmap O4 "idle exit waits for it" and
-/// "`--drain` waits for it": the tree close's owner is held between targets
-/// with no turn running anywhere. The daemon outlives several idle-exit
-/// intervals, and a drain accepted meanwhile keeps it serving; once the
-/// owner continues, the root closes and the drained daemon exits.
+/// Ownership §3.8, §8.3, §8.5, roadmap O4 "requester disconnect", "idle
+/// exit waits for it" and "`--drain` waits for it": a `cancel --tree
+/// --wait` whose requester disconnects at once, its owner held before its
+/// `done` with no target, no turn running and no session closing. The
+/// gone requester frees its connection, so the open operation alone keeps
+/// the daemon from idling out, counted at daemon main's decisions rather
+/// than waited for; a drain accepted meanwhile is held by it too. Once the
+/// owner continues, the operation completes and the drained daemon exits.
 #[test]
 fn o4_idle_exit_and_drain_wait_for_an_open_operation() -> TestResult {
-    const IDLE_EXIT_MS: u64 = 300;
+    const BEFORE_DONE: &str = "core.tree_op.before_done";
+    const IDLE_HELD: &str = "daemon.idle.held_by_operation";
+    const DRAIN_HELD: &str = "daemon.drain.held_by_operation";
     let scripts = [completes(1, "a1")];
     scenario("o4_idle_and_drain", &scripts, |sandbox, evidence| {
         let failpoints = Failpoints::new(&sandbox_root(sandbox)?).map_err(infra)?;
+        let dir = sandbox_root(sandbox)?.join("failpoints");
+        hits::count(&dir, IDLE_HELD).map_err(infra)?;
+        hits::count(&dir, DRAIN_HELD).map_err(infra)?;
         let daemon = Daemon::start_with(sandbox, evidence, |command| {
             failpoints.activate(command);
-            command.env("VIA_TEST_IDLE_EXIT_MS", IDLE_EXIT_MS.to_string());
+            command.env("VIA_TEST_IDLE_EXIT_MS", "300");
         })?;
         let pid = daemon.pid();
         let root = root_open(sandbox, evidence)?;
@@ -599,17 +605,28 @@ fn o4_idle_exit_and_drain_wait_for_an_open_operation() -> TestResult {
             &format!("SELECT count(*) FROM turns WHERE session_id='{a}' AND state='completed'"),
             1,
         )?;
-        failpoints.arm(BEFORE_TARGET, 1, "pause").map_err(infra)?;
-        let closing = Pending::start(
-            sandbox,
-            "close_root",
-            &["close", &root, "--handle", ROOT_HANDLE, "--json"],
-        )?;
+        failpoints.arm(BEFORE_DONE, 1, "pause").map_err(infra)?;
+        Raw::open(sandbox)?.send_and_drop(&request(
+            1,
+            "cancel",
+            &json!({"root":root,"tree":true,"wait":true,"handle":ROOT_HANDLE}),
+        ))?;
         failpoints
-            .wait_ack(BEFORE_TARGET, 1, "pause", pid, Duration::from_secs(10))
+            .wait_ack(BEFORE_DONE, 1, "pause", pid, Duration::from_secs(10))
             .map_err(infra)?;
-        // Several idle-exit intervals with nothing running but the owner.
-        thread::sleep(Duration::from_millis(IDLE_EXIT_MS * 4));
+        // Daemon main decides, more than once, that only the operation
+        // keeps it serving: the requester's connection is gone.
+        let held = |point: &str, at_least: u64| -> Result<(), ScenarioError> {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while hits::hits(&dir, point).map_err(infra)? < at_least {
+                if Instant::now() >= deadline {
+                    return Err(failure(format!("{point} was never decided")));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Ok(())
+        };
+        held(IDLE_HELD, 3)?;
         check(serving_pid(&sandbox.runtime) == Some(pid), || {
             "the daemon idled out under an open operation".to_owned()
         })?;
@@ -622,22 +639,18 @@ fn o4_idle_exit_and_drain_wait_for_an_open_operation() -> TestResult {
         check(stop["stopping"] == true, || {
             format!("unexpected stop: {stop}")
         })?;
-        thread::sleep(Duration::from_millis(IDLE_EXIT_MS * 2));
+        held(DRAIN_HELD, 1)?;
         check(!process::exited(pid).map_err(infra)?, || {
             "the drain did not wait for the operation".to_owned()
         })?;
-        failpoints.release(BEFORE_TARGET, 1).map_err(infra)?;
-        let (ok, closed) = closing.finish(evidence)?;
-        check(ok && closed["state"] == "closed", || {
-            format!("unexpected root close result: {closed}")
+        check(sandbox.count(OPEN_OPS)? == 1, || {
+            "the operation ended while held".to_owned()
         })?;
+        failpoints.release(BEFORE_DONE, 1).map_err(infra)?;
         await_exit(pid)?;
-        check(
-            sandbox.count(&format!(
-                "SELECT count(*) FROM roots WHERE id='{root}' AND state='closed'"
-            ))? == 1,
-            || "the root is not closed".to_owned(),
-        )?;
+        check(sandbox.count(DONE_OPS)? == 1, || {
+            "the drained daemon did not complete the operation".to_owned()
+        })?;
         drop(daemon);
         Ok(())
     })
@@ -804,63 +817,5 @@ fn o4_restart_completes_a_tree_close_after_a_crash_halfway() -> TestResult {
         check(status["state"] == "closed", || {
             format!("the root is not closed: {status}")
         })
-    })
-}
-
-/// Ownership §3.8, roadmap O4 deadline "slow siblings share one budget; an
-/// expired budget gives the expired-close behaviour": two siblings whose
-/// turns ignore every interrupt. A graceful close forces a running turn
-/// the close allowance (3 s) before its deadline: with a 5 s deadline the
-/// first target is forced after 2 s and the second at once after it, its
-/// share of the budget already spent, so the whole close takes about 2 s,
-/// not 4 s.
-#[test]
-fn o4_a_tree_close_spends_one_deadline_across_its_targets() -> TestResult {
-    const DEADLINE_MS: u64 = 5000;
-    const FORCED_AFTER_MS: u64 = 2000;
-    let scripts = [hangs(1, "a1"), hangs(1, "b1")];
-    scenario("o4_one_deadline", &scripts, |sandbox, evidence| {
-        let _daemon = Daemon::start(sandbox, evidence)?;
-        let root = root_open(sandbox, evidence)?;
-        let a = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("a1", A_HANDLE))?;
-        let b = spawn_under(sandbox, evidence, (&root, ROOT_HANDLE), ("b1", B_HANDLE))?;
-        await_accepted(sandbox, &a, 1)?;
-        await_accepted(sandbox, &b, 1)?;
-        let deadline = DEADLINE_MS.to_string();
-        let started = Instant::now();
-        let closed = cli(
-            sandbox,
-            evidence,
-            "close_root",
-            &[
-                "close",
-                &root,
-                "--deadline-ms",
-                &deadline,
-                "--handle",
-                ROOT_HANDLE,
-                "--json",
-            ],
-        )?;
-        let took = started.elapsed();
-        check(
-            closed["state"] == "closed" && closed["cancelled_turns"] == 2,
-            || format!("unexpected close result: {closed}"),
-        )?;
-        check(
-            took >= Duration::from_millis(FORCED_AFTER_MS)
-                && took < Duration::from_millis(2 * FORCED_AFTER_MS),
-            || format!("the close took {took:?} for one {DEADLINE_MS} ms deadline"),
-        )?;
-        for session in [&a, &b] {
-            let state = store_text(
-                sandbox,
-                &format!("SELECT state FROM turns WHERE session_id='{session}' AND number=1"),
-            )?;
-            check(state.as_deref() == Some("cancelled"), || {
-                format!("{session}/1 ended {state:?}")
-            })?;
-        }
-        Ok(())
     })
 }

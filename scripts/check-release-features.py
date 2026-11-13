@@ -232,6 +232,9 @@ POINTS = [
     "store.read.corrupt.target_turns",
     "store.read.corrupt.tree_settle",
     "core.tree_op.before_target",
+    "core.tree_op.before_done",
+    "daemon.idle.held_by_operation",
+    "daemon.drain.held_by_operation",
     # via-dz3.1 r2: points added before this list was checked for
     # completeness (scan_points below), listed so they are armed too.
     "adapter.codex.admitted",

@@ -116,6 +116,8 @@ impl Main {
                 }
             }
             self.reap_clients();
+            #[cfg(feature = "test-failpoints")]
+            self.held_by_operation(stopping);
             idle_since = match (stopping.is_none() && self.idle(0), idle_since) {
                 (true, None) => Some(Instant::now()),
                 (true, since) => since,
@@ -214,15 +216,38 @@ impl Main {
     /// [r6.2]; settled `uncertain` cleanup and groups an earlier daemon
     /// left do not count [r1.16].
     fn idle(&self, excluded: usize) -> bool {
+        self.idle_but_operations(excluded) && self.engine.tree_operations() == 0
+    }
+
+    /// [`Self::idle`] without its open tree operations.
+    fn idle_but_operations(&self, excluded: usize) -> bool {
         let engine = &self.engine;
         self.clients.len() <= excluded
             && engine.active() == 0
             && self.drives.is_empty()
             && engine.closing_sessions() == 0
-            && engine.tree_operations() == 0
             && !engine.starts_pending()
             && self.starts.is_empty()
             && engine.pending_cleanup() == 0
+    }
+
+    /// Test builds: a hit each time an open tree operation alone keeps the
+    /// daemon from idling out, or a drain from final shutdown (ownership
+    /// §8.5), so a test counts the decisions instead of waiting.
+    #[cfg(feature = "test-failpoints")]
+    fn held_by_operation(&self, stopping: Option<StopMode>) {
+        let engine = &self.engine;
+        if engine.tree_operations() == 0 {
+            return;
+        }
+        let point = match stopping {
+            None if self.idle_but_operations(0) => "daemon.idle.held_by_operation",
+            Some(StopMode::Drain) if engine.active() == 0 && self.drives.is_empty() => {
+                "daemon.drain.held_by_operation"
+            }
+            _ => return,
+        };
+        let _ = via_core::failpoint::hit(point);
     }
 
     /// A version-mismatched client's stop (design §6.2): accepted only when

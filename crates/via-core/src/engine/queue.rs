@@ -159,6 +159,9 @@ impl TurnStop {
 pub(super) enum StopSpec {
     /// A caller `cancel` with its grace.
     Cancel { force_after: Duration },
+    /// A tree cancel's order (ownership §3.9): the operation's absolute
+    /// `force_at`, shared by every target, never re-sampled at attach.
+    CancelAt { force_at: tokio::time::Instant },
     /// A session `close`.
     Close {
         mode: CloseMode,
@@ -185,6 +188,10 @@ impl StopSpec {
         let (cause, force_at, close_by) = match self {
             Self::Cancel { force_after } => {
                 let force_at = cap(now + force_after);
+                (StopCause::Cancel, force_at, force_at + CLOSE_ALLOWANCE)
+            }
+            Self::CancelAt { force_at } => {
+                let force_at = cap(force_at.max(now));
                 (StopCause::Cancel, force_at, force_at + CLOSE_ALLOWANCE)
             }
             Self::Idle => {
