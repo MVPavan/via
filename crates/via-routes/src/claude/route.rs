@@ -21,6 +21,7 @@ use super::messages::{
     Block, ControlRequest, DecodeError, Message, ResultMessage, UserContent, control_decline,
     decode, interrupt_request, user_start, user_steer,
 };
+use super::steer::{SteerFence, SteerWrite};
 use crate::private::{
     self, AfterTerminal, Closed, Failed, Hop, Interrupt, PrivateProtocol, Serving, pending,
     protocol,
@@ -31,8 +32,8 @@ use crate::{
     StopSources, StopWatch, TurnNumber,
 };
 use via_wire::{
-    ExitReport, OutboundMessage, PendingWrite, WireCleanup, WireCloseReport, WireError,
-    WireMessages, WireSender, WriteBounds,
+    ExitReport, OutboundMessage, WireCleanup, WireCloseReport, WireError, WireMessages, WireSender,
+    WriteBounds,
 };
 
 /// The packet §6 bound on answering a control request: its decline's
@@ -150,7 +151,10 @@ impl ClaudeRoute {
             watch::Receiver<Option<tokio::time::Instant>>,
             (StopWatch, StopSources),
         ),
-        (end, steer): (oneshot::Sender<ClaudeTurn>, mpsc::Receiver<SteerRequest>),
+        (end, steer): (
+            oneshot::Sender<ClaudeTurn>,
+            (mpsc::Receiver<SteerRequest>, SteerFence),
+        ),
     ) -> Retirement {
         private::turn::<ClaudeLane>(&self.runtime, process, start, hop, signals, (end, steer)).await
     }
@@ -168,8 +172,11 @@ pub(crate) struct ClaudeLane {
     /// closed.
     requests: Option<mpsc::Receiver<SteerRequest>>,
     /// The steer line being written, kept pinned while other waits run:
-    /// one at a time.
-    writing: Option<PendingWrite>,
+    /// one at a time. Declared before `steers`, so dropped first: an
+    /// unstarted write is withdrawn before its caller's reply goes.
+    writing: Option<SteerWrite>,
+    /// The turn's steer fence, which `run_turn` closes when it ends.
+    fence: SteerFence,
     /// The steers written, or being written, that are not answered yet.
     steers: Vec<Steer>,
     /// A steer was still unreplayed at the result: Claude may already
@@ -257,14 +264,19 @@ impl ClaudeLane {
         let writing = self.writing.is_some();
         tokio::select! {
             biased;
-            written = pending(self.writing.as_mut()), if writing => SteerEvent::Written(written),
+            written = pending(self.writing.as_mut().map(|write| &mut write.pending)), if writing => {
+                SteerEvent::Written(written)
+            }
             request = recv(self.requests.as_mut()), if !writing => SteerEvent::Request(request),
             else => std::future::pending().await,
         }
     }
 
-    /// The steer line's write answered: one not written whole is refused
-    /// at once, one written is answered once Claude replayed it.
+    /// The steer line's write answered: one with nothing written (its
+    /// first byte's deadline passed, or the writer ended or refused it at
+    /// its end) is `NotActive`; one that may have reached Claude in part is
+    /// `NotWritten` (undelivered); one written whole is answered once
+    /// Claude replayed it.
     fn steer_written(&mut self, outcome: &Result<SendOutcome, WireError>) {
         self.writing = None;
         // The steer being written is the one whose write never answered;
@@ -272,8 +284,8 @@ impl ClaudeLane {
         let Some(at) = self.steers.iter().position(|steer| !steer.written) else {
             return;
         };
-        if !matches!(outcome, Ok(SendOutcome::Written)) {
-            self.steers.remove(at).answer(Err(SteerRefused::NotWritten));
+        if let Some(refused) = unwritten_answer(outcome) {
+            self.steers.remove(at).answer(Err(refused));
         } else if self.steers[at].replayed {
             self.steers.remove(at).answer(Ok(()));
         } else {
@@ -301,10 +313,41 @@ impl ClaudeLane {
         Some(token)
     }
 
-    /// The result was read: a steer Claude replayed is delivered; one not
+    /// Registers the write of `steer` with the turn's fence, which marks
+    /// its write started: false once the fence closed (`run_turn` ended),
+    /// the write then withdrawn as it is dropped, never queued, and `steer`
+    /// answered `NotActive`.
+    fn register(&mut self, write: SteerWrite, steer: Steer) -> bool {
+        if !self.fence.hold(&write) {
+            drop(write);
+            steer.answer(Err(SteerRefused::NotActive));
+            return false;
+        }
+        self.writing = Some(write);
+        self.steers.push(steer);
+        true
+    }
+
+    /// Withdraws the steer write unless its first byte was written: true
+    /// when it was, which answers its steer `NotActive` (C2 §2: nothing of
+    /// it reaches Claude). A started or answered write is left as it is.
+    fn withdraw(&mut self) -> bool {
+        if !self.writing.as_ref().is_some_and(SteerWrite::withdraw) {
+            return false;
+        }
+        self.writing = None;
+        if let Some(at) = self.steers.iter().position(|steer| !steer.written) {
+            self.steers.remove(at).answer(Err(SteerRefused::NotActive));
+        }
+        true
+    }
+
+    /// The result was read: an unstarted steer write is withdrawn
+    /// (`NotActive`); a steer Claude replayed is delivered; one not
     /// replayed lost the race (packet §5): it is `NotDelivered`, since
     /// Claude may hold it, and the process gets no exit grace.
     fn result_read(&mut self) {
+        self.withdraw();
         for steer in self.steers.drain(..) {
             if steer.replayed {
                 steer.answer(Ok(()));
@@ -427,14 +470,16 @@ impl ClaudeLane {
             return;
         }
         let uuid = fresh_uuid(serving.turn, token);
-        progress.mark_write_started();
-        let written = serving.hop.made(ClaudeItem::SteerWritten);
-        serving.hold((written, 0));
-        serving.lane.writing = Some(serving.sender.write(
-            user_steer(text, &uuid),
-            WriteBounds::CutAt(serving.deadline),
-        ));
-        serving.lane.steers.push(Steer {
+        let pending = serving
+            .sender
+            .write(user_steer(text, &uuid), steer_bounds(serving.deadline));
+        let sender = serving.sender.clone();
+        let write = SteerWrite::new(
+            pending,
+            Arc::new(move |ticket| sender.withdraw(ticket)),
+            Arc::clone(&progress),
+        );
+        let steer = Steer {
             uuid,
             token,
             reply,
@@ -442,7 +487,33 @@ impl ClaudeLane {
             written: false,
             replayed: false,
             _permit: permit,
-        });
+        };
+        if serving.lane.register(write, steer) {
+            let written = serving.hop.made(ClaudeItem::SteerWritten);
+            serving.hold((written, 0));
+        }
+    }
+}
+
+/// A steer line's write bounds: a withdrawable data write (C2 §2), not
+/// queued until polled and taken back before its first byte when the turn
+/// ends first; one started is finished whole by the turn's `deadline`.
+fn steer_bounds(deadline: Deadline) -> WriteBounds {
+    WriteBounds::StartBy {
+        start_by: deadline,
+        finish_by: deadline,
+    }
+}
+
+/// The refusal of a steer whose write answered `outcome` with nothing
+/// established as written whole: `NotActive` when nothing of it was
+/// written, `NotWritten` when it may have reached Claude in part; `None`
+/// for a write answered `Written`.
+fn unwritten_answer(outcome: &Result<SendOutcome, WireError>) -> Option<SteerRefused> {
+    match outcome {
+        Ok(SendOutcome::Written) => None,
+        Ok(SendOutcome::NotWritten) => Some(SteerRefused::NotActive),
+        Ok(SendOutcome::Indeterminate) | Err(_) => Some(SteerRefused::NotWritten),
     }
 }
 
@@ -493,7 +564,10 @@ fn fresh_uuid(turn: TurnNumber, token: u64) -> String {
 
 /// Claude Code's protocol over the private lifecycle.
 impl PrivateProtocol for ClaudeLane {
-    type Input = (oneshot::Sender<ClaudeTurn>, mpsc::Receiver<SteerRequest>);
+    type Input = (
+        oneshot::Sender<ClaudeTurn>,
+        (mpsc::Receiver<SteerRequest>, SteerFence),
+    );
     type Start = ClaudeStart;
     type Payload = Message;
     type Message = ClaudeItem;
@@ -506,12 +580,13 @@ impl PrivateProtocol for ClaudeLane {
     const READ_AHEAD: usize = READ_AHEAD;
     const UNTERMINATED: &'static str = "vendor stdout ended inside a message";
 
-    fn open((end, requests): Self::Input) -> Self {
+    fn open((end, (requests, fence)): Self::Input) -> Self {
         Self {
             end,
             result: None,
             requests: Some(requests),
             writing: None,
+            fence,
             steers: Vec::new(),
             lost: false,
             tools: ToolCalls::default(),
@@ -682,6 +757,9 @@ impl PrivateProtocol for ClaudeLane {
     /// Packet §7: the interrupt control request under an ID Route
     /// allocates, handed to the Adapter before any later message.
     fn interrupt(serving: &mut Serving<'_, Self>) -> OutboundMessage {
+        // An unstarted steer write is withdrawn first (`NotActive`): input
+        // written after the interrupt would start a turn of its own.
+        serving.lane.withdraw();
         let id = format!("via-interrupt-{}", serving.turn.get());
         let bytes = interrupt_request(&id);
         let sent = serving.hop.made(ClaudeItem::InterruptSent(id));
@@ -736,6 +814,11 @@ impl PrivateProtocol for ClaudeLane {
 
     fn keeps_server(_serving: &Serving<'_, Self>, _cause: &RouteError) -> Option<Infallible> {
         None
+    }
+
+    /// C2 §2: an unstarted steer write is withdrawn (`NotActive`).
+    fn abandon(serving: &mut Serving<'_, Self>) {
+        serving.lane.withdraw();
     }
 
     #[expect(
@@ -809,5 +892,232 @@ mod tests {
         assert!(!calls.running());
         calls.started("t0");
         assert!(!calls.running());
+    }
+
+    /// One admitted steer, as Route takes it from the driver's lane: the
+    /// lane over the steer lane's receiver and `fence`, the steer, its
+    /// progress and the caller's answer.
+    fn admitted(
+        fence: super::SteerFence,
+    ) -> (
+        super::ClaudeLane,
+        super::Steer,
+        std::sync::Arc<crate::steer::SteerProgress>,
+        crate::steer::SteerAnswer,
+    ) {
+        let (sender, mut requests) = crate::steer::steer_lane(str::len);
+        let answer = sender.send("STEER".to_owned(), None, 7).unwrap();
+        let crate::steer::SteerRequest {
+            token,
+            reply,
+            progress,
+            permit,
+            ..
+        } = requests.try_recv().unwrap();
+        let (end, _) = tokio::sync::oneshot::channel();
+        let lane =
+            <super::ClaudeLane as crate::private::PrivateProtocol>::open((end, (requests, fence)));
+        let steer = super::Steer {
+            uuid: "u-7".to_owned(),
+            token,
+            reply,
+            progress: std::sync::Arc::clone(&progress),
+            written: false,
+            replayed: false,
+            _permit: permit,
+        };
+        (lane, steer, progress, answer)
+    }
+
+    /// Review rv-steer-xroute row 3: a write answered with nothing written
+    /// is `NotActive` (the caller's `no_active_turn`); one that may have
+    /// reached Claude in part stays `NotWritten` (`not_delivered`,
+    /// uncertain).
+    #[test]
+    fn an_unwritten_steer_is_not_active_a_cut_one_uncertain() {
+        use crate::SendOutcome;
+        use crate::steer::SteerRefused;
+        for (outcome, want) in [
+            (Ok(SendOutcome::NotWritten), SteerRefused::NotActive),
+            (Ok(SendOutcome::Indeterminate), SteerRefused::NotWritten),
+            (Err(via_wire::WireError::Woken), SteerRefused::NotWritten),
+        ] {
+            let (mut lane, steer, _, mut answer) = admitted(super::SteerFence::default());
+            lane.steers.push(steer);
+            lane.steer_written(&outcome);
+            assert_eq!(answer.reply.try_recv().unwrap(), Err(want), "{outcome:?}");
+        }
+        let (mut lane, steer, _, mut answer) = admitted(super::SteerFence::default());
+        lane.steers.push(steer);
+        lane.steer_written(&Ok(SendOutcome::Written));
+        assert!(
+            answer.reply.try_recv().is_err(),
+            "written: waits for its replay"
+        );
+    }
+
+    /// Wire's test pipes for a lane's steer writes: the input (shared with
+    /// the write's withdrawal), the vendor's end of stdin, the stdout
+    /// writer kept open, and the scratch folder.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    struct Pipes {
+        input: std::sync::Arc<via_wire::testing::TestInput>,
+        stdin: tokio::io::DuplexStream,
+        _stdout: tokio::io::DuplexStream,
+        /// Kept open: dropped, it ends the connection.
+        _messages: via_wire::WireMessages,
+        folder: std::path::PathBuf,
+    }
+
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    impl Pipes {
+        fn open(name: &str) -> Self {
+            let folder = std::env::temp_dir()
+                .join(format!("via-routes-claude-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&folder).unwrap();
+            let (stdout, vendor_out) = tokio::io::duplex(1024);
+            let (vendor_in, stdin) = tokio::io::duplex(64 * 1024);
+            let pipes = via_wire::testing::pipes(vendor_out, vendor_in, folder.clone());
+            Self {
+                input: std::sync::Arc::new(pipes.input),
+                stdin,
+                _stdout: stdout,
+                _messages: pipes.messages,
+                folder,
+            }
+        }
+
+        /// The steer line's write, not yet polled, under Route's bounds.
+        fn write(
+            &self,
+            progress: &std::sync::Arc<crate::steer::SteerProgress>,
+        ) -> super::SteerWrite {
+            let deadline = crate::Deadline::at(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            );
+            let pending = self.input.write_bounded(
+                super::user_steer("STEER".to_owned(), "u-7"),
+                super::steer_bounds(deadline),
+            );
+            let input = std::sync::Arc::clone(&self.input);
+            super::SteerWrite::new(
+                pending,
+                std::sync::Arc::new(move |ticket| input.withdraw(ticket)),
+                std::sync::Arc::clone(progress),
+            )
+        }
+
+        /// Every byte Claude's stdin received, once it closed.
+        async fn received(mut self) -> Vec<u8> {
+            use tokio::io::AsyncReadExt as _;
+            let deadline = crate::Deadline::at(
+                tokio::time::Instant::now() + std::time::Duration::from_secs(10),
+            );
+            self.input.close_input(deadline).await.unwrap();
+            let mut bytes = Vec::new();
+            self.stdin.read_to_end(&mut bytes).await.unwrap();
+            let _ = std::fs::remove_dir_all(&self.folder);
+            bytes
+        }
+    }
+
+    /// Review rv-steer-xroute row 2 (C2 §2): `run_turn` dropped before
+    /// the steer's write was first polled. The fence's owner withdraws it
+    /// at once, whatever Route's task is doing: the caller, answered as the
+    /// turn's steer callers are (its reply not given), sees nothing written
+    /// (the driver's `no_active_turn`); the write, polled after, was never
+    /// queued; no byte reaches Claude's stdin.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    #[tokio::test]
+    async fn a_dropped_run_turn_withdraws_an_unpolled_steer() {
+        let pipes = Pipes::open("dropped-run-turn");
+        let (owner, fence) = crate::claude::steer_fence();
+        let (mut lane, steer, progress, mut answer) = admitted(fence);
+        assert!(lane.register(pipes.write(&progress), steer));
+        assert!(answer.write_started(), "registered: marked started");
+        drop(owner);
+        assert!(
+            answer.reply.try_recv().is_err() && !answer.write_started(),
+            "the caller sees nothing written: no_active_turn"
+        );
+        let polled = (&mut lane.writing.as_mut().unwrap().pending).await;
+        assert_eq!(polled.unwrap(), crate::SendOutcome::NotWritten);
+        drop(lane);
+        assert!(!answer.write_started());
+        assert!(
+            pipes.received().await.is_empty(),
+            "no steer byte reached Claude"
+        );
+    }
+
+    /// Review rv-steer-xroute row 3: the turn fails (the daemon force, a
+    /// deadline, a lost connection) before the steer's write was first
+    /// polled. The failure path's `abandon`, and the interrupt and the
+    /// result likewise, withdraw it: the caller is answered `NotActive`
+    /// (`no_active_turn`), never `not_delivered`, and no byte reaches
+    /// Claude.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    #[tokio::test]
+    async fn a_failed_turn_withdraws_an_unpolled_steer() {
+        let pipes = Pipes::open("failed-turn");
+        let (_owner, fence) = crate::claude::steer_fence();
+        let (mut lane, steer, progress, mut answer) = admitted(fence);
+        assert!(lane.register(pipes.write(&progress), steer));
+        assert!(lane.withdraw(), "unstarted: withdrawn");
+        assert!(lane.writing.is_none());
+        assert_eq!(
+            answer.reply.try_recv().unwrap(),
+            Err(crate::steer::SteerRefused::NotActive)
+        );
+        assert!(!answer.write_started());
+        assert!(!lane.withdraw(), "nothing left to withdraw");
+        drop(lane);
+        assert!(
+            pipes.received().await.is_empty(),
+            "no steer byte reached Claude"
+        );
+    }
+
+    /// A steer reaching Route once `run_turn` ended (its fence closed) is
+    /// never queued: answered `NotActive`, nothing written.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    #[tokio::test]
+    async fn a_closed_fence_refuses_registration() {
+        let pipes = Pipes::open("closed-fence");
+        let (owner, fence) = crate::claude::steer_fence();
+        drop(owner);
+        let (mut lane, steer, progress, mut answer) = admitted(fence);
+        let write = pipes.write(&progress);
+        let ticket = write.pending.ticket();
+        assert!(!lane.register(write, steer));
+        assert_eq!(ticket.state(), via_wire::WriteState::Withdrawn);
+        assert_eq!(
+            answer.reply.try_recv().unwrap(),
+            Err(crate::steer::SteerRefused::NotActive)
+        );
+        assert!(!answer.write_started() && lane.writing.is_none());
+        drop(lane);
+        assert!(
+            pipes.received().await.is_empty(),
+            "no steer byte reached Claude"
+        );
+    }
+
+    /// The control: the same steer, its write polled with the fence open,
+    /// reaches Claude's stdin whole, and a later withdrawal leaves it.
+    #[cfg(any(feature = "test-support", feature = "test-failpoints"))]
+    #[tokio::test]
+    async fn a_polled_steer_is_written_whole() {
+        let pipes = Pipes::open("written");
+        let (_owner, fence) = crate::claude::steer_fence();
+        let (mut lane, steer, progress, answer) = admitted(fence);
+        assert!(lane.register(pipes.write(&progress), steer));
+        let polled = (&mut lane.writing.as_mut().unwrap().pending).await;
+        assert_eq!(polled.unwrap(), crate::SendOutcome::Written);
+        assert!(!lane.withdraw(), "written: not withdrawn");
+        assert!(answer.write_started());
+        drop(lane);
+        let bytes = pipes.received().await;
+        assert!(bytes.ends_with(b"\"content\":\"STEER\"}}\n"), "{bytes:?}");
     }
 }

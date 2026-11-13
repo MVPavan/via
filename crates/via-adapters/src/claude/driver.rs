@@ -39,7 +39,8 @@ use crate::{
     StartRejected, StopCause, StopOrder, StopWatch,
 };
 use via_routes::claude::{
-    ClaudeItem, ClaudeRoute, ClaudeRouteResult, ClaudeStart, ClaudeTurn, Message, steer_line_len,
+    ClaudeItem, ClaudeRoute, ClaudeRouteResult, ClaudeStart, ClaudeTurn, Message, steer_fence,
+    steer_line_len,
 };
 use via_routes::{SteerRequest, StopSources};
 
@@ -114,7 +115,12 @@ pub(crate) async fn run_turn(
     // Route reads ahead up to its own bound; one item waits here.
     let (hop, hop_rx) = mpsc::channel::<via_routes::Decoded<ClaudeItem>>(1);
     let hop = via_routes::Hop::new(hop, activity.decode_watermark());
-    let (end, end_rx) = oneshot::channel();
+    // C2 §2: the fence's owner, held for the turn's life, withdraws a
+    // steer write not yet started, at once, when dropped by any path,
+    // `run_turn`'s drop included. Bound after `steer_turn`, so dropped
+    // before it: the withdrawn steer's caller, answered when `steer_turn`
+    // drops, learns nothing was written.
+    let ((end, end_rx), (_fence, fence)) = (oneshot::channel(), steer_fence());
     driver.tracker.spawn(turn_task(TurnTask {
         route: ClaudeRoute::new(Arc::clone(&driver.runtime)),
         process,
@@ -123,7 +129,7 @@ pub(crate) async fn run_turn(
         signals: (wall, force.clone(), stop),
         stops: (close_rx, abort_rx),
         cancel: driver.cancel.clone(),
-        end: (end, steer_rx),
+        end: (end, (steer_rx, fence)),
         reservation,
         state: Arc::clone(&driver.state),
         health: Arc::clone(&driver.health),
@@ -712,7 +718,10 @@ struct TurnTask {
     ),
     cancel: CancellationToken,
     /// Where the turn's end goes, and its steer lane's requests.
-    end: (oneshot::Sender<ClaudeTurn>, mpsc::Receiver<SteerRequest>),
+    end: (
+        oneshot::Sender<ClaudeTurn>,
+        (mpsc::Receiver<SteerRequest>, via_routes::claude::SteerFence),
+    ),
     reservation: Reservation,
     state: Arc<Mutex<DriverState>>,
     health: Arc<watch::Sender<DriverHealth>>,

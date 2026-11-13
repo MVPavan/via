@@ -151,6 +151,12 @@ impl SteerProgress {
         self.write_started.store(true, Ordering::Release);
     }
 
+    /// The input's write was withdrawn before its first byte: nothing of
+    /// it was written after all.
+    pub(crate) fn mark_unwritten(&self) {
+        self.write_started.store(false, Ordering::Release);
+    }
+
     /// The vendor acknowledged the input; marked before its report is
     /// handed over, whatever the write's answer.
     pub(crate) fn mark_acknowledged(&self) {

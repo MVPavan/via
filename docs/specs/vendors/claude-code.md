@@ -52,9 +52,11 @@ For this contract, an observed field wins over a shorthand in earlier research.
 | B7 | Environment allow-list `HOME`, `PATH`, `LANG`, plus Host-owned process marker; additions need qualification | C8 tool-free and Read succeeded with those three names |
 | B1 | General `read_only`, `workspace_write`, and `network:false` are not qualified; named refusal until §8 closes | Restricted file-tool successes are partial evidence; strict Bash sandbox failed closed for missing `socat` |
 
-Steer is taken only while a tool call runs (§5); a steer whose replay the
-result beats is `not_delivered`, and VIA stops the process, though it cannot
-prevent a vendor turn Claude already started for it. Refusing an unqualified bound
+Steer is taken only while a tool call runs (§5). Named exception (owner,
+2026-11-13): a steer that misses the turn can make Claude start a turn of
+its own, which VIA stops on reading the result; the steer is
+`not_delivered`, and its text may stay in the session history for the next
+resume. Refusing an unqualified bound
 is necessary runtime behavior but **does not complete B1's required validation**.
 The broader bound qualification gate remains open in the release graph. No
 assumption that a refusal or this specification satisfies the release goal.
@@ -561,21 +563,45 @@ at the boundary after the running tool and the same turn ends with one
 result. VIA then emits `steer.delivered` and answers the steer. A write alone
 is not delivery.
 
-The remaining window. VIA's view that a tool runs lags the tool's real end
-by the time it takes VIA to read the `tool_result`, and a turn can end after
-a tool without another model call (its step limit, `error_max_turns`). A
-steer written in that window can miss the turn: the `result` then comes with
-it unreplayed. Claude may then start a vendor turn of its own for it at once
-(sp-text: the next `system/init` 16 ms after the result; sp-late about 29 ms;
-the late turn's first assistant message 1.7 s (sp-text) and 3.4 s (sp-late)
-after its init). Once VIA read that result, it discards what the process
-writes after it (never this turn's), stops it at once with no exit grace,
-and answers `steer_failed` `not_delivered` (delivery
-uncertain). This stops the late turn as soon as VIA reads the result; it does
-not prevent Claude starting it, and the session transcript may hold the
-input, which a later explicit `resume` then sees. The window is the
-`tool_result` read latency, and the step-limit case; in sp-none/sp-next
-the replay followed the `tool_result` by 11–15 ms.
+The steer line is a withdrawable write (Wire `StartBy`, C2 §2): until its
+first byte it can be taken back, and a started line is finished whole.
+VIA withdraws an unstarted steer line when the turn ends by any path:
+- at the interrupt;
+- when the result is read;
+- when the turn fails (the daemon force, a deadline, a lost connection);
+- when the turn's `run_turn` is dropped, through a fence the turn owns, at
+  once, whatever Route is doing.
+
+A withdrawn steer reaches Claude with no byte at all; it is
+`no_active_turn`. A write answered with nothing written is
+`no_active_turn` too. One that may have reached Claude in part is
+`steer_failed` `not_delivered` (delivery uncertain).
+
+**Named exception: a steer that misses the turn (owner decision,
+2026-11-13).** Claude steer ships with this window; VIA does not close it.
+A steer can miss the turn it was taken for, and Claude can then start a turn
+of its own for it. Two ways:
+- VIA's view that a tool runs lags the tool's real end by the time it takes
+  VIA to read the `tool_result`;
+- a turn can end after a tool without another model call (its step limit,
+  `error_max_turns`).
+
+A steer written in that window misses the turn: the `result` comes with it
+unreplayed, and Claude may at once start a vendor turn of its own for the
+steer's text. Probe timings:
+- sp-text: the next `system/init` 16 ms after the result, the late turn's
+  first assistant message 1.7 s after its init;
+- sp-late: the init about 29 ms after the result, the first assistant
+  message 3.4 s after it.
+
+VIA does not prevent that turn. It stops it: on reading the result, VIA
+discards what the process writes after it (never this turn's), stops the
+process at once with no exit grace, and answers the steer `steer_failed`
+`not_delivered` (delivery uncertain). The late turn can do work until VIA
+reads the result. The steer's text may stay in Claude's session history,
+and the next explicit `resume` of the session then sees it. The window is
+the `tool_result` read latency, plus the step-limit case; in sp-none and
+sp-next the replay followed the `tool_result` by 11–15 ms.
 
 Steer has no init capability; if a version replayed at enqueue time rather
 than at the step boundary, a steer that missed the turn would read as
@@ -842,7 +868,7 @@ checked between turns, with the overshoot bounded to one turn.
 | `claude_reserved_options` | Every normalized alias for owned flags/settings/env is refused before vendor I/O; no arbitrary argv |
 | `claude_lazy_init_acceptance` | Logical open returns with internal expected UUID, public ID null/verified false and no opened event; init emitted only after input cannot deadlock; matching init confirms identity/opened but is not acceptance; sole successful terminal confirms before one acceptance token; pre-init rejection echoes UUID without confirming or opening |
 | `claude_identity_resume` | Same UUID across three children; historical confirmed ID remains visible with verified false during reopening; matching init/non-rejection result commits one reopened event and verified true; late prior-generation message cannot confirm; mismatch/missing-session rejection never reopens or creates fresh; no duplicate input after loss |
-| `claude_steer_*` (via-cli `claude_daemon`) | Admission: a steer outside a tool call (model answering, after the tool's result as VIA's status shows it, after the result, while cancelling) is `not_steerable` with nothing written; a repeated `tool_use` of a completed call, a synthetic assistant `tool_use` and a replayed `tool_result` change nothing (route `ToolCalls` unit tests add parallel closure and the 1,024-call cap, past which admission is refused for the turn); parallel calls keep admission open until the last result (delivered, then `not_steerable`); delivered mid-turn on its replay (state running, one `steer.delivered`); replay just before the result delivers; two identical-text steers get their own outcomes by `uuid` (the replayed one delivered, the other `not_delivered`); result before replay is `not_delivered` and the fake's late vendor turn is stopped before its delayed-work/output boundary; replay then cancel and cancel then replay both deliver with the cancel acknowledged; a receipt listing the waiting steer acknowledges and the steer is `not_delivered`; exit with no result, forced close, the wall (`deadline_wall`) and Wire overflow before the replay give `not_delivered`; Wire overflow after the replay keeps the delivery; a stale steer never reaches the queued successor on its resumed launch, and `expect_turn` of the ended turn is `turn_mismatch`; keyed retries replay a delivery, a refusal and an uncertain outcome. Under observation backpressure (the Adapter's delivery held, Route's 4 MiB read-ahead full of bytes, the result read with no room), a result before the replay still stops the process at once, before the fake's gate 1.5 s on and far inside the stall bound (`claude_steer_lost_under_backpressure_stops_at_once`, failpoints). Observation-channel overflow of the delivery report itself is not driven through the daemon: the session channel bounds both slots (1,024) and bytes (4 MiB), and it refuses the report only when, as the report is sent, no slot is free or the byte room left is less than the report's cost. In the scripted floods tried, one of the flood's own items stalled first (an observation stall, which ended the turn before the replay was read), so the report was never the refused item. Its shared path is `core_steer_report_overflow_is_not_recorded` (via-core `conformance_core`) and `an_unrecorded_steer_report_is_not_recorded`. Daemon shutdown and restart are the shared paths of `a_dropped_turn_answers_its_written_steer`, `a_forced_turn_answers_its_acknowledged_steer` (via-core `conformance_driver`) and `a_keyed_steer_intent_left_open_by_a_restart_is_never_sent` (via-core engine) |
+| `claude_steer_*` (via-cli `claude_daemon`) | Admission: a steer outside a tool call (model answering, after the tool's result as VIA's status shows it, after the result, while cancelling) is `not_steerable` with nothing written; a repeated `tool_use` of a completed call, a synthetic assistant `tool_use` and a replayed `tool_result` change nothing (route `ToolCalls` unit tests add parallel closure and the 1,024-call cap, past which admission is refused for the turn); parallel calls keep admission open until the last result (delivered, then `not_steerable`); delivered mid-turn on its replay (state running, one `steer.delivered`); replay just before the result delivers; two identical-text steers get their own outcomes by `uuid` (the replayed one delivered, the other `not_delivered`); result before replay is `not_delivered` and the fake's late vendor turn is stopped before its delayed-work/output boundary; replay then cancel and cancel then replay both deliver with the cancel acknowledged; a receipt listing the waiting steer acknowledges and the steer is `not_delivered`; exit with no result, forced close, the wall (`deadline_wall`) and Wire overflow before the replay give `not_delivered`; Wire overflow after the replay keeps the delivery; a stale steer never reaches the queued successor on its resumed launch, and `expect_turn` of the ended turn is `turn_mismatch`; keyed retries replay a delivery, a refusal and an uncertain outcome. Under observation backpressure (the Adapter's delivery held, Route's 4 MiB read-ahead full of bytes, the result read with no room), a result before the replay still stops the process at once, before the fake's gate 1.5 s on and far inside the stall bound (`claude_steer_lost_under_backpressure_stops_at_once`, failpoints). Observation-channel overflow of the delivery report itself is not driven through the daemon: the session channel bounds both slots (1,024) and bytes (4 MiB), and it refuses the report only when, as the report is sent, no slot is free or the byte room left is less than the report's cost. In the scripted floods tried, one of the flood's own items stalled first (an observation stall, which ended the turn before the replay was read), so the report was never the refused item. Its shared path is `core_steer_report_overflow_is_not_recorded` (via-core `conformance_core`) and `an_unrecorded_steer_report_is_not_recorded`. Daemon shutdown and restart are the shared paths of `a_dropped_turn_answers_its_written_steer`, `a_forced_turn_answers_its_acknowledged_steer` (via-core `conformance_driver`) and `a_keyed_steer_intent_left_open_by_a_restart_is_never_sent` (via-core engine). Withdrawal (route unit tests over Wire's test pipes): `run_turn` dropped before the steer's write was first polled withdraws it, the caller seeing nothing written (`no_active_turn`) and no byte reaching stdin (`a_dropped_run_turn_withdraws_an_unpolled_steer`); the failure path's withdrawal, as on the daemon force before the first poll, answers `no_active_turn` with no byte written (`a_failed_turn_withdraws_an_unpolled_steer`); a steer reaching Route after the fence closed is never queued (`a_closed_fence_refuses_registration`); a write answered `NotWritten` is `no_active_turn`, an `Indeterminate` or failed one `not_delivered` (`an_unwritten_steer_is_not_active_a_cut_one_uncertain`); the control, a polled write, reaches stdin whole (`a_polled_steer_is_written_whole`) |
 | `claude_live_steer` | `scripts/qualify/claude.py` case `steer` (`--cases steer` runs it alone; a subset pass qualifies steer on that version, never the version for `CHECKED`). The transcript scan counts unreadable, non-object, untyped and message-less user/assistant records as incomplete (`not_observable`), and the ending message must match the envelope. s1: a steer during a running Bash call is delivered before the result, the final text carries it, Claude's `queue-operation` remove `absorbed_mid_turn` holds it, one vendor turn and no assistant activity after its `end_turn`; s2: a steer during a tool-free answer is `not_steerable`, nothing written, one vendor turn, none after it, the steer nowhere; s3: a steer queued during a Bash call, then cancel: the cancel is acknowledged (so the receipt passed VIA's `still_queued` check) and the steer is `not_delivered`; no assistant output follows the steer in the transcript |
 | `claude_fifo_busy_input` | Queue two VIA turns while fake tool runs; first process receives exactly one user message; second starts only after terminal/cleanup; vendor queue count has no authority |
 | `claude_schema_replace_clear` | Disjoint schemas A/B and null across same UUID; actual structured output validated by Core; present-but-invalid output fails `structured_output_invalid`; missing output keeps `completed` with warning `structured_output_missing`; launch rejection never recreates session |
