@@ -527,13 +527,16 @@ are cancelled at once; running ones get a cancel order with one shared
 counts under its own state. Without `--wait` the reply comes once the
 orders are sent (`state: running`, `cleanup: pending`); with it, when every
 target has ended. `cleanup` covers only the turns this cancel stopped;
-`prior_uncertain` lists sessions below the node whose earlier work was
-never proved stopped. `--op-key K` makes a retry return the same
+`prior_uncertain` lists the sessions below the node (open or closed) that
+have any work not yet proved stopped, this cancel's own targets included.
+`--op-key K` makes a retry return the same
 operation, its result once done. While the cancel runs, `spawn`, `resume`
 and `steer` below the node are refused (`admission_refused`,
 `data.reason: tree_operation`). One tree cancel or close runs per tree at
-a time: an identical unkeyed request joins it; anything else is refused
-`tree_operation` with `data.operation` naming the open one.
+a time: an unkeyed request of the same kind on the same node joins it (a
+joining cancel takes the open one's parameters); anything else, a new
+`--op-key` included, is refused `tree_operation` with `data.operation`
+naming the open one.
 
 ### `close`: end the session
 
@@ -571,8 +574,9 @@ via close r_9c2kq7m1zt4a --handle-file root.handle --deadline-ms 60000
 It replies when the whole tree is closed. A parent closes only after its
 children, so its mailbox already holds their last notices. `--mode` and
 `--deadline-ms` (one deadline for the whole tree, not per session) apply
-as for a session close; a second identical close joins the first and may
-only make it stricter (`force`, an earlier deadline). Closing a closed
+as for a session close; a second unkeyed close of the same node joins the
+first and can only make it stricter (`force`, an earlier deadline), never
+looser. Closing a closed
 root returns its stored result. `cleanup: uncertain` names, in
 `uncertain_sessions`, sessions in the tree whose work was never proved
 stopped. From acceptance on, nothing new starts in the tree; `--op-key K`
@@ -900,7 +904,7 @@ Common errors (`data.kind`) and what to do:
 | `queue_full` | 8 turns already queued in the session; wait or cancel some |
 | `wait_timeout` | the turn is still running; call `wait` again or raise `--timeout-ms` |
 | `turn_not_finished` | `result` on a running turn; use `wait` |
-| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help). `data.reason: parent_changed`: an ancestor took new turns while this request was checked; retry. `data.reason: tree_operation`: a tree cancel or close (`data.operation`) covers the session or tree; wait for it (`via wait --tree`) and retry |
+| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help). `data.reason: parent_changed`: an ancestor took new turns while this request was checked; retry. `data.reason: tree_operation`: a tree cancel or close covers the session or tree; wait for it (`via wait --tree`) and retry. `data.operation` names it on a refused tree cancel or close, `steer` or `close`; a refused `spawn` or `resume` has none, so read `operation` from `via status r_…` |
 | `no_active_turn` | `steer` found no running turn; nothing was applied. Use `resume` to start a turn |
 | `turn_mismatch` | `steer --expect-turn N` named another turn than the running one; nothing was applied |
 | `steer_failed` | `data.reason: not_steerable`: the turn cannot take a steer now (nothing applied; retry later or `resume`). `not_delivered`: delivery uncertain, the agent may still act on it. `not_recorded`: delivered, but VIA could not record it. See [`steer`](#steer-input-into-the-running-turn) |

@@ -681,7 +681,8 @@ own turn** has no liveness guarantee: that turn holds a harness-process
 slot its children may need (runtime §8), so such a wait ends at its
 `timeout_ms` like any wait. A session outside every tree has an empty
 subtree and is settled at once. Errors: `root_not_found`,
-`session_not_found`, `wait_timeout`, `daemon_stopping`.
+`session_not_found`, `wait_timeout`, `daemon_stopping`, `admission_refused`
+(the Store's read lane is full), `store_error` (a Store read failed).
 
 ### 3.10 `list`
 
@@ -1126,8 +1127,9 @@ this operation included: `quiescent` only if the read was complete and
 found none; `uncertain` otherwise, also when the read was incomplete and
 found no matching session. `uncertain_sessions` lists at most 64;
 `uncertain_total` counts distinct sessions, a lower bound when
-`uncertain_incomplete`. Each session's own close result stays in its
-`status` and close replay. `mailbox` is N's.
+`uncertain_incomplete`. Each session's own close result, with its
+`leftovers`, is returned by a repeated §3.6 `close` of that session (its
+`status` shows only `process.cleanup`). `mailbox` is N's.
 
 **Closed-node rule.** A node never goes from `closed` back to `closing`. A
 **closed root** returns its stored `close_result` unchanged; no operation

@@ -15,6 +15,11 @@ one **root** that you open per run. The split of duties is fixed:
   completion notice per ended turn in the root's mailbox, your
   acknowledgement cursor, the tree's limits and deadline, and stopping or
   closing the whole tree.
+- **VIA enforces bounds in the tree:** every new spawn or resume is
+  admitted only if its bound is within the current bound of every ancestor
+  and the root's ceiling. Otherwise it is refused (`bound_exceeds_parent`),
+  never narrowed for you. Turns already accepted keep the bound frozen at
+  their receipt.
 
 A worker's report is a claim until you check it.
 
@@ -76,10 +81,19 @@ ROOT=$(jq -r .root_id "$RUN/root.json")          # r_…
 - `--max-children N` (1–32, default 32) caps the root's open children at
   once. Keep the default `--max-depth` (1): your workers do not spawn
   children of their own.
-- `--ceiling-bound B` caps every worker's bound. Set it only if every
-  planned worker fits: Claude Code, OpenCode and Pi run only
-  `full --network`, so a narrower ceiling refuses them
-  (`bound_exceeds_parent`).
+- `--ceiling-bound B` caps every worker's bound; it is fixed for the
+  root's life. A root has no `cwd`, so its only write roots are its
+  `--ceiling-allow-dir` directories (absolute, existing, repeatable), and
+  network is off unless you add `--ceiling-network`. Pick one:
+  - any Claude Code, OpenCode or Pi worker, or any Codex `full` worker: no
+    ceiling (`--ceiling-bound full --ceiling-network` is the same);
+  - Codex reviewers only: `--ceiling-bound read_only`;
+  - Codex writers whose worktrees all lie under one directory:
+    `--ceiling-bound workspace_write --ceiling-allow-dir "$WORKTREES"`,
+    plus `--ceiling-network` if any worker passes `--network`. Each
+    worker's `--cwd` and `--allow-dir` must resolve (symlinks followed)
+    inside a ceiling directory. Without `--ceiling-allow-dir`, a
+    `workspace_write` ceiling admits no writer.
 
 The **root's handle** authorizes `resume`, `steer`, `cancel` and `close`
 of every child, the mailbox `ack`, and the tree `cancel` and `close`. Pass
@@ -174,8 +188,8 @@ Spawn refusals specific to the tree:
 |---|---|
 | `tree_limit` (`data.limit: max_children`) | Close finished children (section 9), then spawn again. |
 | `tree_deadline_passed` | The run's deadline passed. Open a new root and spawn replacement sessions there. |
-| `bound_exceeds_parent` | The bound is wider than the root's ceiling; pass a narrower `--bound`. |
-| `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running (`data.operation`). `via wait "$ROOT" --tree`, then retry. |
+| `bound_exceeds_parent` (spawn or resume) | `data.ancestor` names the refusing root or session, `data.dimension` the cause: `mode`, pass a narrower `--bound`; `network`, drop `--network`; `write_roots`, move `--cwd` or `--allow-dir` inside the ceiling's directories; `unstated`, pass an explicit `--bound`; `passthrough` (`data.field: vendor_args`), drop the `-- VENDOR_ARG…`. A ceiling that is itself wrong needs a new root. |
+| `admission_refused`, `data.reason: tree_operation` | A tree cancel or close is running. A refused spawn or resume has no `data.operation`; `via status "$ROOT"` shows it (`operation`). `via wait "$ROOT" --tree`, then retry. |
 | `session_closed`, `data.field: parent` | The root is closing or closed; open a new root. |
 
 ## 6. Collect completions: the mailbox
@@ -222,6 +236,13 @@ Then update the task table from each new envelope in `$RUN/results`
   mailbox in time: read again; there is nothing to acknowledge.
 - `ack` is monotonic: a retry, or a lower `--through`, changes nothing. A
   `--through` above `head` is `invalid_params`.
+- A page read without `--after`, as above, always starts at the
+  acknowledged cursor (`acked_through`), so an unacknowledged notice comes
+  back on the next pass and after a restart. `via mailbox "$ROOT" --follow`
+  instead keeps its own cursor in memory, moving past each page it prints
+  (from the acknowledged cursor again when a page's `next_after` is null);
+  it never acknowledges, and its position is lost when it exits. Use the
+  page pass for the coordinator loop; `--follow` is only for watching.
 - Exit codes: `mailbox` and `ack` exit 0 with their result, 2 on a request
   error (JSON on stderr) and 4 when the daemon is unreachable.
 
@@ -323,8 +344,9 @@ The targets are every queued and running child turn at acceptance. The
 reply (`state: done`) has `outcomes` (targets by final state; one that
 finished on its own counts under its own state) and `cleanup`
 (`quiescent` only if every running target was proved stopped).
-`prior_uncertain.sessions` names children whose earlier work was never
-proved stopped. Each cancelled turn still gets its notice: run a mailbox
+`prior_uncertain.sessions` names every child, open or closed, with work
+not yet proved stopped, this cancel's own targets included (`total`; a
+lower bound when `incomplete`). Each cancelled turn still gets its notice: run a mailbox
 pass. To stop one worker's turn only, use
 `via cancel "$SESSION" --handle-file "$RUN/root.handle" --wait --json`.
 
@@ -334,10 +356,15 @@ pass. To stop one worker's turn only, use
 via wait "$ROOT" --tree --timeout-ms 600000 --json
 ```
 
-Exit 0 once settled, whatever the outcomes (`latest` counts the open
-children by their latest turn's state); exit 2 with `wait_timeout` (and
-`data: {queued, running}`) while work remains: run it again. Settled is a
-snapshot: a later spawn or resume unsettles it. It does not read notices
+Settled means no open session below the node has a queued or running
+turn (a turn whose cancel cleanup is still `pending` counts as running)
+and no tree cancel or close covering the node is open. Exit 0 once
+settled, whatever the outcomes (`latest` counts the open children by their
+latest turn's state). Exit 2 with `wait_timeout` means not settled at the
+bound: `data.queued` and `data.running` are the last read's counts, `null`
+when no read finished; zero counts mean an open tree operation is the
+reason (`via status "$ROOT"` shows `operation`). Run it again. Settled is
+a snapshot: a later spawn or resume unsettles it. It does not read notices
 for you; run a mailbox pass after it.
 
 **Close finished workers** during the run to free places under
