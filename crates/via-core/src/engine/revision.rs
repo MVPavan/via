@@ -30,6 +30,8 @@ struct Revised {
     revision: u32,
     /// The structured output's spill took the commit's one retry.
     retried: bool,
+    /// A tree session's notice of the revision (ownership §5.4).
+    notice: Option<Value>,
 }
 
 impl Engine {
@@ -167,7 +169,7 @@ impl Engine {
                 turn,
                 envelope: revised.envelope.clone(),
                 event: event.clone(),
-                notice: None,
+                notice: revised.notice.clone(),
             };
             let error = match self.store.commit_revision(record).await {
                 Ok(()) => {
@@ -242,11 +244,15 @@ impl Engine {
         project_invalid(retained.output_invalid, &mut terminal);
         let state = terminal.state;
         apply(&mut envelope, terminal, retained, plan, revision);
+        // Ownership §5.4: a revision appends a notice of its own, pending
+        // even when the `unknown` one was acknowledged.
+        let notice = super::tree::notice(&plan.frozen, &envelope);
         Some(Revised {
             envelope,
             state,
             revision,
             retried,
+            notice,
         })
     }
 }

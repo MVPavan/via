@@ -123,6 +123,29 @@ pub(crate) fn read_handle(
         .map_err(|error| RequestError::invalid_params("handle", error.to_string()).into())
 }
 
+/// A child spawn's `parent_handle` (ownership §3.3): from `file`, else
+/// `VIA_PARENT_HANDLE`; never from argv.
+pub(crate) fn read_parent_handle(file: Option<&Path>) -> anyhow::Result<String> {
+    let value = match file {
+        Some(file) => {
+            let mut value = String::new();
+            fs::File::open(file)
+                .and_then(|file| file.take(129).read_to_string(&mut value))
+                .map_err(|error| {
+                    RequestError::invalid_params("parent_handle", error.to_string())
+                })?;
+            value
+        }
+        None => env::var("VIA_PARENT_HANDLE").map_err(|_| {
+            RequestError::invalid_params(
+                "parent_handle",
+                "--parent needs --parent-handle-file or VIA_PARENT_HANDLE",
+            )
+        })?,
+    };
+    Ok(value.trim_end_matches(['\r', '\n']).to_owned())
+}
+
 fn read_handle_value(
     file: Option<&Path>,
     stdin: bool,

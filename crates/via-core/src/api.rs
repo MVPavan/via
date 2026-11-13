@@ -67,6 +67,13 @@ pub struct SpawnParams {
     /// Raw vendor CLI arguments (C1 §4 `vendor_args`), frozen per session.
     #[serde(default, deserialize_with = "raw")]
     pub(crate) vendor_args: Option<Box<RawValue>>,
+    /// The new session's owner (ownership §3.3): a root `r_…`; a session
+    /// parent is refused until session parents land.
+    #[serde(default, deserialize_with = "given")]
+    pub parent: Option<String>,
+    /// The parent's handle or an ancestor's, required with `parent`.
+    #[serde(default, deserialize_with = "given")]
+    pub parent_handle: Option<String>,
 }
 
 /// Strict C1 §3.3 `resume` parameters. Session-scope members are accepted
@@ -503,8 +510,13 @@ pub struct ReadParams {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StatusParams {
-    /// The session described.
-    pub session: SessionId,
+    /// The session described; exactly one of `session` and `root`.
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    /// The root described (ownership §3.11); no turn, step or limit
+    /// member with it.
+    #[serde(default)]
+    pub root: Option<via_store::RootId>,
     /// The selected turn.
     #[serde(default)]
     pub turn: Option<TurnNumber>,
@@ -729,6 +741,12 @@ pub struct ListParams {
     /// The previous page's `next_cursor`, `l3.<ord>`.
     #[serde(default)]
     pub cursor: Option<String>,
+    /// Only the direct children of this root or session (ownership §3.11).
+    #[serde(default)]
+    pub parent: Option<String>,
+    /// Only the sessions of this root's tree, closed ones included.
+    #[serde(default)]
+    pub root: Option<via_store::RootId>,
 }
 
 impl ListParams {
@@ -775,6 +793,15 @@ impl ListParams {
         if limit == 0 || limit > 200 {
             return Err(ApiError::INVALID_PARAMS);
         }
+        // Ownership §3.11: at most one of `parent` and `root`.
+        let parent = self.parent.as_deref().map(parse_node).transpose()?;
+        if parent.is_some() && self.root.is_some() {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("root"),
+                "give at most one of parent and root",
+            ));
+        }
         Ok(via_store::ListQuery {
             before,
             state: self.state,
@@ -782,8 +809,190 @@ impl ListParams {
             label: self.label,
             since_ms,
             limit,
+            parent,
+            root: self.root,
         })
     }
+}
+
+/// A node id, `r_…` a root or `s_…` a session (ownership §3.1);
+/// anything else is `invalid_params`.
+pub(crate) fn parse_node(text: &str) -> Result<via_store::Node, ApiError> {
+    if text.starts_with("r_") {
+        via_store::RootId::try_from(text)
+            .map(via_store::Node::Root)
+            .map_err(|_| ApiError::INVALID_PARAMS)
+    } else {
+        SessionId::try_from(text)
+            .map(via_store::Node::Session)
+            .map_err(|_| ApiError::INVALID_PARAMS)
+    }
+}
+
+/// `root/open` `limits` (ownership §3.2).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RootLimitParams {
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) max_children: Option<u32>,
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) max_depth: Option<u32>,
+}
+
+/// Strict ownership §3.2 `root/open` parameters. `deadline_ms` and
+/// `ceiling` are refused until the aggregate deadline and session
+/// parents land, and so is a `max_depth` above 1.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RootOpenParams {
+    /// Caller-owned 256-bit bearer handle of the root.
+    pub handle: String,
+    /// Caller's label, at most [`LABEL_MAX`] bytes.
+    #[serde(default, deserialize_with = "given")]
+    pub label: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    pub(crate) limits: Option<RootLimitParams>,
+    #[serde(default, deserialize_with = "raw")]
+    pub(crate) deadline_ms: Option<Box<RawValue>>,
+    #[serde(default, deserialize_with = "raw")]
+    pub(crate) ceiling: Option<Box<RawValue>>,
+    /// Retry key, in the root keys' own namespace (ownership §3.2).
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+}
+
+/// Default and largest `root/open` `max_children` (ownership §3.2, §6.2).
+pub(crate) const MAX_CHILDREN: u32 = 32;
+
+impl RootOpenParams {
+    /// The tree's limits, defaulted; a member out of range, or one whose
+    /// enforcement has not landed, is `invalid_params` naming it.
+    pub(crate) fn limits(&self) -> Result<via_store::TreeLimits, ApiError> {
+        if self
+            .label
+            .as_ref()
+            .is_some_and(|label| label.len() > LABEL_MAX)
+        {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("label"),
+                "label is longer than 120 bytes",
+            ));
+        }
+        if self.deadline_ms.is_some() {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("deadline_ms"),
+                "deadline_ms is not supported yet",
+            ));
+        }
+        if self.ceiling.is_some() {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("ceiling"),
+                "ceiling is not supported yet",
+            ));
+        }
+        let limits = self.limits.as_ref();
+        let max_children = limits
+            .and_then(|limits| limits.max_children)
+            .unwrap_or(MAX_CHILDREN);
+        if !(1..=MAX_CHILDREN).contains(&max_children) {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("limits.max_children"),
+                "limits.max_children must be 1 to 32",
+            ));
+        }
+        let max_depth = limits.and_then(|limits| limits.max_depth).unwrap_or(1);
+        if !(1..=4).contains(&max_depth) {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("limits.max_depth"),
+                "limits.max_depth must be 1 to 4",
+            ));
+        }
+        if max_depth > 1 {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("limits.max_depth"),
+                "limits.max_depth above 1 is not supported yet",
+            ));
+        }
+        Ok(via_store::TreeLimits {
+            max_children,
+            max_depth,
+        })
+    }
+}
+
+/// Strict ownership §3.5 `mailbox` parameters.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailboxParams {
+    /// The mailbox's owner, `r_…` or `s_…`.
+    pub parent: String,
+    /// The page starts after this `seq`; the owner's `acked_through` by
+    /// default.
+    #[serde(default)]
+    pub after: Option<u64>,
+    /// Most notices returned: 100 by default, 1 to 1000.
+    #[serde(default)]
+    pub limit: Option<u32>,
+    /// Long-poll bound: 0 by default, at most [`EVENTS_WAIT_MAX_MS`].
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+impl MailboxParams {
+    /// Whether the call may wait for a notice: its connection is then
+    /// watched as a pending `wait`'s is.
+    pub fn long_polls(&self) -> bool {
+        self.wait_ms.is_some_and(|wait| wait > 0)
+    }
+
+    /// The long-poll bound, as `events`' (C1 §3.11).
+    pub(crate) fn wait(&self) -> Result<Option<std::time::Duration>, ApiError> {
+        match self.wait_ms.unwrap_or(0) {
+            0 => Ok(None),
+            wait if wait > EVENTS_WAIT_MAX_MS => Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("wait_ms"),
+                "wait_ms is at most 30000",
+            )),
+            wait => Ok(Some(std::time::Duration::from_millis(wait))),
+        }
+    }
+
+    /// The Store query the parameters name.
+    pub(crate) fn query(&self) -> Result<via_store::MailQuery, ApiError> {
+        let limit = self.limit.unwrap_or(100);
+        if limit == 0 || limit > via_store::MAIL_PAGE_LIMIT {
+            return Err(ApiError::naming(
+                ApiError::INVALID_PARAMS,
+                Named::field("limit"),
+                "limit must be 1 to 1000",
+            ));
+        }
+        Ok(via_store::MailQuery {
+            owner: parse_node(&self.parent)?,
+            after: self.after,
+            limit,
+        })
+    }
+}
+
+/// Strict ownership §3.6 `mailbox/ack` parameters.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MailAckParams {
+    /// The mailbox's owner, `r_…` or `s_…`.
+    pub parent: String,
+    /// The owner's handle or an ancestor's; absent is `invalid_handle`.
+    #[serde(default)]
+    pub handle: Option<String>,
+    /// Acknowledges every notice up to this `seq`.
+    pub through: u64,
 }
 
 /// Any RFC 3339 date-time (`YYYY-MM-DDTHH:MM:SS`, optional fractional
@@ -894,6 +1103,10 @@ pub struct ApiError {
     /// The free space and the floor of a `disk_free_floor` refusal
     /// (`data.free_bytes`, `data.floor_bytes`; Task 4 design §5.3).
     pub floor: Option<Box<FreeFloor>>,
+    /// The kind's own `data` members Core states, such as `tree_limit`'s
+    /// `limit` and `max` (ownership §3.12): an object merged into `data`,
+    /// never request input.
+    pub detail: Option<Box<Value>>,
 }
 
 /// A `disk_free_floor` refusal's numbers (Task 4 design §5.3).
@@ -1052,6 +1265,11 @@ impl ApiError {
             data["free_bytes"] = json!(floor.free_bytes);
             data["floor_bytes"] = json!(floor.floor_bytes);
         }
+        if let Some(Value::Object(detail)) = self.detail.as_deref() {
+            for (member, value) in detail {
+                data[member] = value.clone();
+            }
+        }
         if self.code == Self::REQUEST_TOO_LARGE.code {
             // Design §10.1: the named kind tells a program to use `prompt_file`.
             data["max_bytes"] = json!(REQUEST_LINE_MAX);
@@ -1082,6 +1300,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
 
     /// C1 §8.1: a model the harness does not offer (Task 4 design §4.6).
@@ -1095,6 +1314,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
 
     /// Design §5.3 (A42): free space on the State directory's filesystem is
@@ -1130,6 +1350,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
 
     /// A refusal naming the member (and route) in `named`.
@@ -1152,6 +1373,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// A caller handle did not authorize a mutation.
     pub const INVALID_HANDLE: Self = Self {
@@ -1164,6 +1386,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The selected route has no such control capability.
     pub const UNSUPPORTED_VERB: Self = Self {
@@ -1176,6 +1399,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The harness is unknown, not configured, or cannot run the session.
     pub const HARNESS_UNAVAILABLE: Self = Self {
@@ -1188,6 +1412,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The daemon accepted a stop and admits no new work.
     pub const DAEMON_STOPPING: Self = Self {
@@ -1200,6 +1425,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// Active sessions refuse a plain stop (C1 §3.14).
     pub const SESSIONS_ACTIVE: Self = Self {
@@ -1212,6 +1438,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The daemon already retains its bound of turns without a durable terminal.
     pub const TURNS_AT_CAPACITY: Self = Self {
@@ -1224,6 +1451,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// A C1 read found the Store's Public lane full (Task 4 design §6.1):
     /// nothing was read, and the Store did not fail.
@@ -1237,6 +1465,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The Store cannot establish or read the required durable state.
     pub const STORE: Self = Self {
@@ -1249,6 +1478,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// A bound the route cannot enforce (C1 §4.2).
     pub const BOUND_UNSUPPORTED: Self = Self {
@@ -1261,6 +1491,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// `steer` found no active turn (C1 §3.4).
     pub const NO_ACTIVE_TURN: Self = Self {
@@ -1273,6 +1504,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// `steer`'s `expect_turn` names another turn than the active one.
     pub const TURN_MISMATCH: Self = Self {
@@ -1285,6 +1517,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// `steer` input the session's control lane had no room for (C1 §3.4,
     /// C2 §2 `OverCapacity`): nothing was written; a later retry may fit.
@@ -1298,6 +1531,7 @@ impl ApiError {
         named: None,
         reason: Some("control_lane_full"),
         floor: None,
+        detail: None,
     };
     /// C1 -32021 `steer_failed` for `reason`, with what is known of its
     /// `delivery` (C1 §3.4, §8.1): `not_steerable` was not applied
@@ -1328,6 +1562,7 @@ impl ApiError {
             .boxed(),
             reason: Some(reason),
             floor: None,
+            detail: None,
         }
     }
     /// A keyed steer's stored outcome when its durable intent stayed
@@ -1351,6 +1586,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// A wait deadline elapsed while the turn remains active.
     pub const WAIT_TIMEOUT: Self = Self {
@@ -1363,6 +1599,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The requested session is absent.
     pub const SESSION_NOT_FOUND: Self = Self {
@@ -1375,6 +1612,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The session is closed or closing.
     pub const SESSION_CLOSED: Self = Self {
@@ -1387,6 +1625,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The session exists but has no such turn.
     pub const TURN_NOT_FOUND: Self = Self {
@@ -1399,6 +1638,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The session already holds its bound of queued turns (C1 P6).
     pub const QUEUE_FULL: Self = Self {
@@ -1411,6 +1651,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// The daemon already holds its bound of queued turns (runtime §8).
     pub const QUEUED_AT_CAPACITY: Self = Self {
@@ -1423,6 +1664,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// Store refused `Closed` twice while a turn of the closing session was
     /// still queued or running (design §4 dispatcher step 6).
@@ -1436,6 +1678,7 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
     };
     /// A retry key was reused with another handle or other params (C1 P4).
     pub const IDEMPOTENCY_CONFLICT: Self = Self {
@@ -1448,6 +1691,55 @@ impl ApiError {
         named: None,
         reason: None,
         floor: None,
+        detail: None,
+    };
+    /// An `r_` id that does not exist (ownership §3.12).
+    pub const ROOT_NOT_FOUND: Self = Self {
+        code: -32022,
+        kind: "root_not_found",
+        message: "root does not exist",
+        unpersisted: None,
+        kind2: None,
+        commit_outcome: None,
+        named: None,
+        reason: None,
+        floor: None,
+        detail: None,
+    };
+    /// A spawn over one of the tree's caps (ownership §3.12, §6.2):
+    /// `data: {limit, max}`.
+    pub(crate) fn tree_limit(limit: &'static str, max: u32) -> Self {
+        Self {
+            code: -32024,
+            kind: "tree_limit",
+            message: "the tree is at a limit",
+            detail: Some(Box::new(json!({"limit": limit, "max": max}))),
+            ..Self::ROOT_NOT_FOUND
+        }
+    }
+    /// A receipt in a tree whose deadline has passed (ownership §3.12):
+    /// `data.deadline_at`.
+    pub(crate) fn tree_deadline_passed(deadline_at: Option<&str>) -> Self {
+        Self {
+            code: -32025,
+            kind: "tree_deadline_passed",
+            message: "the tree's deadline has passed",
+            detail: Some(Box::new(json!({"deadline_at": deadline_at}))),
+            ..Self::ROOT_NOT_FOUND
+        }
+    }
+    /// An open tree operation covers the receipt (ownership §3.8).
+    pub const TREE_OPERATION: Self = Self {
+        message: "an open tree operation covers the node",
+        reason: Some("tree_operation"),
+        ..Self::SESSIONS_ACTIVE
+    };
+    /// An ancestor accepted a newer turn twice while the receipt was
+    /// checked (ownership §8.1); safe to retry.
+    pub const PARENT_CHANGED: Self = Self {
+        message: "an ancestor changed while the receipt was checked",
+        reason: Some("parent_changed"),
+        ..Self::SESSIONS_ACTIVE
     };
 }
 
@@ -1536,6 +1828,18 @@ pub(crate) fn retry_identity_of(
     prompt_file: Option<&str>,
     instructions: Option<&str>,
 ) -> Result<via_store::Identity, ApiError> {
+    retry_identity_with(raw_params, (handle_hash, None), prompt_file, instructions)
+}
+
+/// [`retry_identity_of`] with, for a child's spawn, the top-level
+/// `parent_handle` value replaced by its hash too (ownership §2): a retry
+/// that presents another valid handle is another identity.
+pub(crate) fn retry_identity_with(
+    raw_params: &str,
+    (handle_hash, parent_hash): (&[u8; 32], Option<&[u8; 32]>),
+    prompt_file: Option<&str>,
+    instructions: Option<&str>,
+) -> Result<via_store::Identity, ApiError> {
     use std::collections::HashSet;
 
     use serde::de::{Deserializer, MapAccess, Visitor};
@@ -1545,6 +1849,7 @@ pub(crate) fn retry_identity_of(
     #[derive(Default)]
     struct Spans {
         handle: Option<(usize, usize)>,
+        parent_handle: Option<(usize, usize)>,
         prompt_file: Option<(usize, usize)>,
         instructions: Option<(usize, usize)>,
     }
@@ -1568,6 +1873,7 @@ pub(crate) fn retry_identity_of(
                 let span = Some((start, start + value.get().len()));
                 match key.as_str() {
                     "handle" => spans.handle = span,
+                    "parent_handle" => spans.parent_handle = span,
                     "prompt_file" => spans.prompt_file = span,
                     "instructions" => spans.instructions = span,
                     _ => {}
@@ -1586,16 +1892,15 @@ pub(crate) fn retry_identity_of(
         .map_err(|_| ApiError::INVALID_PARAMS)?;
     deserializer.end().map_err(|_| ApiError::INVALID_PARAMS)?;
     let handle = spans.handle.ok_or(ApiError::INVALID_PARAMS)?;
-    let mut hex = [0_u8; 66];
-    hex[0] = b'"';
-    hex[65] = b'"';
-    for (index, byte) in handle_hash.iter().enumerate() {
-        const DIGITS: &[u8; 16] = b"0123456789abcdef";
-        hex[1 + index * 2] = DIGITS[usize::from(byte >> 4)];
-        hex[2 + index * 2] = DIGITS[usize::from(byte & 15)];
-    }
+    let hex = quoted_hex(handle_hash);
+    let parent_hex = parent_hash.map(quoted_hex);
     let content = prompt_file.map(|content| format!("\"{content}\""));
     let mut replaced = vec![(handle, &hex[..])];
+    match (spans.parent_handle, &parent_hex) {
+        (Some(span), Some(hex)) => replaced.push((span, &hex[..])),
+        (None, None) => {}
+        _ => return Err(ApiError::INVALID_PARAMS),
+    }
     match (spans.prompt_file, &content) {
         (Some(span), Some(content)) => replaced.push((span, content.as_bytes())),
         (None, None) => {}
@@ -1627,7 +1932,21 @@ pub(crate) fn retry_identity_of(
     })
 }
 
-pub(crate) fn new_session_id() -> Result<SessionId, ApiError> {
+/// A handle hash as the quoted lowercase hex a retry identity holds.
+fn quoted_hex(hash: &[u8; 32]) -> [u8; 66] {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = [0_u8; 66];
+    hex[0] = b'"';
+    hex[65] = b'"';
+    for (index, byte) in hash.iter().enumerate() {
+        hex[1 + index * 2] = DIGITS[usize::from(byte >> 4)];
+        hex[2 + index * 2] = DIGITS[usize::from(byte & 15)];
+    }
+    hex
+}
+
+/// A new 12-character Crockford base32 suffix of 60 random bits.
+fn new_suffix() -> Result<String, ApiError> {
     const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut random = [0; 8];
     File::open("/dev/urandom")
@@ -1639,8 +1958,17 @@ pub(crate) fn new_session_id() -> Result<SessionId, ApiError> {
         *digit = ALPHABET[(bits & 31) as usize];
         bits >>= 5;
     }
-    let suffix = std::str::from_utf8(&digits).map_err(|_| ApiError::STORE)?;
-    SessionId::try_from(format!("s_{suffix}").as_str()).map_err(|_| ApiError::STORE)
+    String::from_utf8(digits.to_vec()).map_err(|_| ApiError::STORE)
+}
+
+/// A new root id, `r_` + 12 lowercase Crockford base32 (ownership §1).
+pub(crate) fn new_root_id() -> Result<via_store::RootId, ApiError> {
+    via_store::RootId::try_from(format!("r_{}", new_suffix()?).as_str())
+        .map_err(|_| ApiError::STORE)
+}
+
+pub(crate) fn new_session_id() -> Result<SessionId, ApiError> {
+    SessionId::try_from(format!("s_{}", new_suffix()?).as_str()).map_err(|_| ApiError::STORE)
 }
 
 // ---- C1 response DTOs (receipt §3.2, capabilities §4.1, envelope §5, events §6.1) ----

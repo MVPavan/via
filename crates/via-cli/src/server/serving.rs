@@ -295,6 +295,7 @@ pub(super) const NOT_IDLE: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 fn plain_stop() -> DaemonStopParams {

@@ -11,11 +11,11 @@ use super::{
     TransactionBehavior, TurnNumber, Value, params,
     sql::{at_ms, before_commit, commit, identity_len, json, sql_error, stored_identity},
     tree::{
-        CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope, MailCursor,
-        MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey, RootRecord, RootRow,
-        RootState, SessionEdge, SessionTree, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits,
-        TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeRefusal,
-        TreeTargets,
+        ChildCounts, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope,
+        MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey, RootRecord,
+        RootRow, RootState, RootStatus, SessionEdge, SessionTree, SessionTreeStatus, StoredRootKey,
+        TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind,
+        TreeOpLookup, TreeOpRow, TreeRefusal, TreeTargets,
     },
 };
 use crate::{Node, RootId};
@@ -658,6 +658,87 @@ pub(super) fn read_session_tree(
         parent,
         depth,
     })))
+}
+
+/// A node's open direct children (ownership §3.11): through
+/// `sessions_children` over the open states only.
+pub(super) const CHILD_COUNTS: &str =
+    "SELECT count(*),coalesce(sum(state='active'),0) FROM sessions
+     WHERE tree_root=?1 AND parent_session IS ?2 AND state IN ('active','idle')";
+
+fn child_counts(
+    conn: &Connection,
+    root: &str,
+    parent: Option<&str>,
+) -> Result<ChildCounts, StoreError> {
+    conn.prepare_cached(CHILD_COUNTS)
+        .map_err(sql_error)?
+        .query_row(params![root, parent], |row| {
+            Ok(ChildCounts {
+                open: row.get(0)?,
+                active: row.get(1)?,
+            })
+        })
+        .map_err(sql_error)
+}
+
+/// A session's ownership facts for `status` (§3.11); the session exists.
+pub(super) fn read_session_tree_status(
+    conn: &Connection,
+    session: &SessionId,
+) -> Result<SessionTreeStatus, StoreError> {
+    let tree = read_session_tree(conn, session)?.ok_or(StoreError::CorruptEvidence)?;
+    let mail =
+        read_cursor(conn, &Node::Session(session.clone()))?.ok_or(StoreError::CorruptEvidence)?;
+    let children = match &tree {
+        // Only a session in a tree can own children.
+        SessionTree::Outside => ChildCounts::default(),
+        SessionTree::Member(edge) => {
+            child_counts(conn, edge.root.as_str(), Some(session.as_str()))?
+        }
+    };
+    Ok(SessionTreeStatus {
+        tree,
+        children,
+        mail,
+    })
+}
+
+/// The queued and running turns of a tree's open sessions (§3.11): through
+/// `sessions_tree` and `turns_live`, so closed history is never read.
+pub(super) const TREE_TURNS: &str =
+    "SELECT coalesce(sum(t.state='queued'),0),coalesce(sum(t.state='running'),0)
+     FROM sessions s JOIN turns t ON t.session_id=s.id AND t.state IN ('queued','running')
+     WHERE s.tree_root=?1 AND s.state IN ('active','idle')";
+
+/// A root's `status` facts (§3.11); `None` for no such root.
+pub(super) fn read_root_status(
+    conn: &Connection,
+    root: &RootId,
+) -> Result<Option<RootStatus>, StoreError> {
+    let Some(row) = read_root(conn, root)? else {
+        return Ok(None);
+    };
+    let children = child_counts(conn, root.as_str(), None)?;
+    let open_sessions: u32 = conn
+        .prepare_cached(TREE_OPEN)
+        .map_err(sql_error)?
+        .query_row([root.as_str()], |row| row.get(0))
+        .map_err(sql_error)?;
+    let (queued_turns, running_turns): (u32, u32) = conn
+        .prepare_cached(TREE_TURNS)
+        .map_err(sql_error)?
+        .query_row([root.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(sql_error)?;
+    let operation = read_tree_op(conn, &TreeOpLookup::Open(root.clone()))?;
+    Ok(Some(RootStatus {
+        row,
+        children,
+        open_sessions,
+        queued_turns,
+        running_turns,
+        operation,
+    }))
 }
 
 /// The owner's cursor; `None` for no such owner.

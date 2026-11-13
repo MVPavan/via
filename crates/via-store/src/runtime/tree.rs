@@ -27,6 +27,44 @@ pub const EVIDENCE_SESSIONS: usize = 64;
 /// Most notices one mailbox page returns (ownership §3.5 `limit`).
 pub const MAIL_PAGE_LIMIT: u32 = 1000;
 
+/// A node's open direct children (ownership §3.11 `children`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ChildCounts {
+    /// Open children: `active` or `idle`.
+    pub open: u32,
+    /// Of those, the `active` ones.
+    pub active: u32,
+}
+
+/// A root's `status` facts (ownership §3.11), read together: every count
+/// reads open sessions only.
+#[derive(Clone, Debug)]
+pub struct RootStatus {
+    /// The root's row.
+    pub row: RootRow,
+    /// Its open direct children.
+    pub children: ChildCounts,
+    /// The tree's open sessions.
+    pub open_sessions: u32,
+    /// Queued turns of the tree's open sessions.
+    pub queued_turns: u32,
+    /// Running turns of the tree's open sessions.
+    pub running_turns: u32,
+    /// The tree's open operation, if any.
+    pub operation: Option<TreeOpRow>,
+}
+
+/// A session's ownership facts for `status` (ownership §3.11).
+#[derive(Clone, Debug)]
+pub struct SessionTreeStatus {
+    /// Its place in a tree, if any.
+    pub tree: SessionTree,
+    /// Its open direct children.
+    pub children: ChildCounts,
+    /// Its mailbox's cursor.
+    pub mail: MailCursor,
+}
+
 /// A tree's limits, fixed at `root/open` (ownership §3.2, §6.2).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TreeLimits {
@@ -452,6 +490,14 @@ impl StoreClient {
     ) -> Result<Option<bool>, StoreError> {
         let (reply, receive) = oneshot::channel();
         self.send(Command::AuthenticateNode(node.clone(), *hash, reply))?;
+        receive.await.map_err(|_| StoreError::WriterLost)?
+    }
+
+    /// Reads a root's `status` facts (ownership §3.11); `None` for no such
+    /// root.
+    pub async fn root_status(&self, root: &RootId) -> Result<Option<RootStatus>, StoreError> {
+        let (reply, receive) = oneshot::channel();
+        self.send(Command::RootStatus(root.clone(), reply))?;
         receive.await.map_err(|_| StoreError::WriterLost)?
     }
 

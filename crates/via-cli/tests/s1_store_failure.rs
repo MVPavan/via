@@ -1755,6 +1755,112 @@ fn s1_f12_force_rider_rollback_retries() -> TestResult {
     })
 }
 
+// ------------------------------------------------ ownership notices (O2)
+
+/// The root handle of the ownership scenarios.
+const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
+
+/// Opens a root and spawns one child of it running `prompt`: `(root, child)`.
+fn tree_child(sandbox: &Sandbox, prompt: &str) -> TestResult<(String, String)> {
+    let opened = sandbox.ok(&["root", "open", "--handle", ROOT_HANDLE, "--json"])?;
+    let root = opened["root_id"].as_str().ok_or("no root id")?.to_owned();
+    let file = sandbox.root.path().join("root.handle");
+    fs::write(&file, ROOT_HANDLE)?;
+    let file = file.to_str().ok_or("path is not UTF-8")?;
+    let receipt = sandbox.ok(&spawn_args(
+        prompt,
+        &["--parent", &root, "--parent-handle-file", file],
+    ))?;
+    let child = receipt["session_id"].as_str().ok_or("no session")?;
+    Ok((root, child.to_owned()))
+}
+
+/// The child's notices in the Store: `(turn, state, revision)` in `seq`
+/// order.
+fn stored_notices(sandbox: &Sandbox, child: &str) -> TestResult<Vec<(i64, String, i64)>> {
+    let store = rusqlite::Connection::open_with_flags(
+        sandbox.state.join("store.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut statement = store.prepare(
+        "SELECT turn, json_extract(notice,'$.state'), revision FROM mail
+          WHERE child=?1 ORDER BY seq",
+    )?;
+    let rows = statement.query_map([child], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Roadmap O2, failpoints around the terminal commit (ownership §5.1,
+/// §7.1; design §7.2 row 7): a tree child's natural terminal that is not
+/// committed leaves neither the terminal nor its notice, which is a scoped
+/// failure with no notice; while its retry is held, the turn is still
+/// `running` with no notice. The retry commits both, once.
+#[test]
+fn o2_terminal_and_notice_commit_together() -> TestResult {
+    evidenced(|| {
+        let sandbox = Sandbox::new(&scripts(&[completes("first", 1)]))?;
+        let daemon = sandbox.start()?;
+        sandbox.arm("store.commit.terminal", 1, "fail_io")?;
+        sandbox.arm("core.retry.before", 1, "pause")?;
+        let (root, child) = tree_child(&sandbox, "first")?;
+        sandbox.ack(&daemon, "store.commit.terminal", 1, "fail_io")?;
+        sandbox.ack(&daemon, "core.retry.before", 1, "pause")?;
+        let state: String = sandbox.query(&format!(
+            "SELECT state FROM turns WHERE session_id='{child}' AND number=1"
+        ))?;
+        let held = stored_notices(&sandbox, &child)?;
+        check(state == "running" && held.is_empty(), || {
+            format!("the failed terminal left {state} with notices {held:?}")
+        })?;
+        sandbox.resume_point("core.retry.before", 1)?;
+        let first = sandbox.wait(&format!("{child}/1"))?;
+        check(first["state"] == "completed", || {
+            format!("the retry did not commit the terminal: {first}")
+        })?;
+        let notices = stored_notices(&sandbox, &child)?;
+        check(notices == [(1, "completed".to_owned(), 0)], || {
+            format!("expected one notice with the terminal: {notices:?}")
+        })?;
+        let page = sandbox.ok(&["mailbox", &root, "--json"])?;
+        check(page["head"] == 1, || format!("unexpected mailbox: {page}"))?;
+        let failure = store_failure(&sandbox)?;
+        check(failure["scope"] == "turn" && failure["count"] == 1, || {
+            format!("unexpected store_failure: {failure}")
+        })?;
+        daemon.stop_clean()
+    })
+}
+
+/// Roadmap O2, one notice per terminal state: a tree child's turn whose
+/// submission is not committed ends `failed(store)` through
+/// `commit_submit_failed` with its notice.
+#[test]
+fn o2_submit_failed_carries_a_notice() -> TestResult {
+    evidenced(|| {
+        let sandbox = Sandbox::new(&scripts(&[completes("first", 1)]))?;
+        sandbox.no_launch();
+        let daemon = sandbox.start()?;
+        sandbox.arm("store.commit.submission", 1, "fail_io")?;
+        let (root, child) = tree_child(&sandbox, "first")?;
+        sandbox.ack(&daemon, "store.commit.submission", 1, "fail_io")?;
+        let first = sandbox.wait(&format!("{child}/1"))?;
+        check(
+            first["state"] == "failed" && first["failure"]["class"] == "store",
+            || format!("unexpected turn 1: {first}"),
+        )?;
+        let page = sandbox.ok(&["mailbox", &root, "--json"])?;
+        let notice = &page["notices"][0];
+        check(
+            page["head"] == 1
+                && notice["turn"] == format!("{child}/1")
+                && notice["state"] == "failed"
+                && notice["failure_class"] == "store",
+            || format!("unexpected mailbox: {page}"),
+        )?;
+        daemon.stop_clean()
+    })
+}
+
 // ------------------------------------------------ Host journal (3, 4)
 
 /// `pid` is live: neither gone nor a zombie awaiting its reaper.

@@ -328,6 +328,12 @@ pub struct SessionRoute {
     /// The receipt's `capabilities` as stored JSON text: the route's
     /// declared capabilities frozen at spawn (#15, #26).
     pub capabilities: Option<String>,
+    /// The session's label (`sessions.label`), which its turns' notices
+    /// carry (ownership §3.5).
+    pub label: Option<String>,
+    /// The session is in an ownership tree: each terminal or revision of
+    /// its turns carries a notice (ownership §5.1, §7.1).
+    pub in_tree: bool,
 }
 
 /// Durable state of a turn's predecessors, from which Core decides dispatch.
@@ -633,6 +639,8 @@ pub struct SessionStatus {
     pub steps: Vec<StepRow>,
     /// More rows follow the page.
     pub more: bool,
+    /// Its place in a tree, open children and mailbox (ownership §3.11).
+    pub ownership: SessionTreeStatus,
 }
 
 /// Who cancelled a turn: a caller `cancel` or a `close` (design §4, §10).
@@ -920,6 +928,10 @@ pub struct ListQuery {
     pub since_ms: Option<i64>,
     /// Most sessions returned, 1 to 200.
     pub limit: u32,
+    /// Only the direct children of this node (ownership §3.11).
+    pub parent: Option<Node>,
+    /// Only the sessions of this root's tree, closed ones included.
+    pub root: Option<RootId>,
 }
 
 /// One session in a `list` page (design §4.5).
@@ -941,6 +953,11 @@ pub struct SessionSummary {
     pub created_ms: i64,
     /// Time of the latest durable event, Unix ms.
     pub last_active_ms: i64,
+    /// Its owner, a root or session id; `None` outside every tree
+    /// (ownership §3.11).
+    pub parent: Option<String>,
+    /// Its depth; 0 outside every tree.
+    pub depth: u32,
 }
 
 /// One `list` page (design §6.8).
@@ -1341,6 +1358,10 @@ pub(crate) enum Command {
         oneshot::Sender<Result<Option<StoredRootKey>, StoreError>>,
     ),
     Root(RootId, oneshot::Sender<Result<Option<RootRow>, StoreError>>),
+    RootStatus(
+        RootId,
+        oneshot::Sender<Result<Option<RootStatus>, StoreError>>,
+    ),
     AuthenticateNode(
         Node,
         [u8; 32],
@@ -1521,7 +1542,9 @@ impl Command {
                 [&query.state, &query.harness, &query.label]
                     .iter()
                     .map(|member| member.as_ref().map_or(0, String::len))
-                    .sum(),
+                    .sum::<usize>()
+                    + query.parent.as_ref().map_or(0, |node| node.as_str().len())
+                    + query.root.as_ref().map_or(0, |root| root.as_str().len()),
                 0,
                 0,
             ),
@@ -1710,7 +1733,7 @@ impl Command {
                 0,
                 0,
             ),
-            Self::Root(root, _) => (root.as_str().len(), 0, 0),
+            Self::Root(root, _) | Self::RootStatus(root, _) => (root.as_str().len(), 0, 0),
             Self::AuthenticateNode(node, _, _)
             | Self::MailAck(node, _, _)
             | Self::CleanupEvidence(node, _, _) => (node.as_str().len(), 0, 0),
@@ -3029,11 +3052,11 @@ mod tree_sql;
 
 pub use disk::{PAGE_BYTES, WalLimits};
 pub use tree::{
-    ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS, EvidenceScope,
-    MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX, RootClosure, RootKey,
-    RootRecord, RootRow, RootState, SessionEdge, SessionTree, StoredRootKey, TREE_SESSIONS,
-    TreeGuard, TreeLimits, TreeOpId, TreeOpIntent, TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow,
-    TreeReceipt, TreeRefusal, TreeTargets,
+    ChildCounts, ChildSpawn, CleanupEvidence, CloseMode, EVIDENCE_SCAN, EVIDENCE_SESSIONS,
+    EvidenceScope, MAIL_PAGE_LIMIT, MailCursor, MailNotice, MailPage, MailQuery, NOTICE_MAX,
+    RootClosure, RootKey, RootRecord, RootRow, RootState, RootStatus, SessionEdge, SessionTree,
+    SessionTreeStatus, StoredRootKey, TREE_SESSIONS, TreeGuard, TreeLimits, TreeOpId, TreeOpIntent,
+    TreeOpKey, TreeOpKind, TreeOpLookup, TreeOpRow, TreeReceipt, TreeRefusal, TreeTargets,
 };
 
 use anchor::{

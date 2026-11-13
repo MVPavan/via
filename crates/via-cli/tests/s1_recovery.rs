@@ -844,6 +844,94 @@ fn s1_f09_kill_while_running_restarts_unknown_no_resend() -> TestResult {
     })
 }
 
+// ------------------------------------------------------- ownership O2
+
+/// The root handle of the ownership scenario.
+const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
+
+/// Ownership O2 (roadmap: recovery's `unknown` and cancelled successors
+/// carry notices; ownership §5.1, runtime §7): a child of a root is killed
+/// with turn 1 running and turn 2 queued. Before the crash the root's
+/// mailbox is empty; after the restart it holds turn 1's `unknown` and turn
+/// 2's `cancelled` notice, once each, in commit order.
+#[test]
+fn o2_recovery_unknown_and_cancelled_successor_carry_notices() -> TestResult {
+    let fixture = json!({"scripts":[
+        script("o2", 1, vec![accepted(1), gate("o2"), terminal(1, "completed", "end_turn")]),
+    ]});
+    scenario("o2_recovery_notices", &fixture, |paths, evidence| {
+        let mut daemon = Daemon::start(paths, evidence, "crashed")?;
+        let opened = paths.ok(
+            evidence,
+            "root_open",
+            &["root", "open", "--handle", ROOT_HANDLE, "--json"],
+        )?;
+        let root = opened["root_id"]
+            .as_str()
+            .ok_or_else(|| fail(&format!("no root id: {opened}")))?
+            .to_owned();
+        let file = paths
+            .state
+            .parent()
+            .ok_or_else(|| infra("state has no parent"))?
+            .join("root.handle");
+        fs::write(&file, ROOT_HANDLE).map_err(infra)?;
+        let file = file.to_str().ok_or_else(|| infra("path is not UTF-8"))?;
+        let receipt = spawn(
+            paths,
+            evidence,
+            "spawn",
+            "o2",
+            &["--parent", &root, "--parent-handle-file", file],
+        )?;
+        let session = session_of(&receipt)?;
+        paths.await_file("o2.entered")?;
+        paths.await_event(&session, 1, "turn.started")?;
+        resume(paths, evidence, "resume", &session, "o2-next", &[])?;
+        let before = paths.ok(evidence, "mailbox_before", &["mailbox", &root, "--json"])?;
+        check(before["notices"] == json!([]), || {
+            format!("a notice before any terminal: {before}")
+        })?;
+        daemon.kill()?;
+        let _daemon = Daemon::start(paths, evidence, "final")?;
+        recovered_unknown(paths, &session)?;
+        let page = paths.ok(evidence, "mailbox_after", &["mailbox", &root, "--json"])?;
+        let seen: Vec<(Value, Value, Value, Value)> = page["notices"]
+            .as_array()
+            .map(|notices| {
+                notices
+                    .iter()
+                    .map(|notice| {
+                        (
+                            notice["seq"].clone(),
+                            notice["turn"].clone(),
+                            notice["state"].clone(),
+                            notice["revision"].clone(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        check(
+            seen == [
+                (
+                    json!(1),
+                    json!(format!("{session}/1")),
+                    json!("unknown"),
+                    json!(0),
+                ),
+                (
+                    json!(2),
+                    json!(format!("{session}/2")),
+                    json!("cancelled"),
+                    json!(0),
+                ),
+            ] && page["notices"][0]["failure_class"] == "daemon_restart",
+            || format!("unexpected notices after recovery: {page}"),
+        )
+    })
+}
+
 // ------------------------------------------------------------------ F22
 
 /// F22 (a), characterization (design §11): after a SIGKILL the anchor's

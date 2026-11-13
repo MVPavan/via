@@ -772,7 +772,9 @@ fn ids(sessions: &[Value]) -> Vec<String> {
 /// Design §4.5, §6.8, §13.2 [t4r16.4] (A38): sessions page newest first
 /// with no repeats while states change, and one created mid-scan never
 /// appears; each summary has exactly `{session_id, state, admission,
-/// harness, model, label, created_at, last_active_at}`, `last_active_at`
+/// harness, model, label, created_at, last_active_at, parent, depth}`
+/// (ownership §3.11: `parent` null and `depth` 0 outside a tree),
+/// `last_active_at`
 /// the time of the session's latest durable event, which `since` filters
 /// on; `label` and `state` filter; a cursor of another version (`l2.`) or
 /// malformed is `invalid_params`. The paging bound (1000 sessions examined
@@ -841,13 +843,17 @@ fn s1_c1_list_creation_order_and_last_active() -> TestResult {
                     keys == [
                         "admission",
                         "created_at",
+                        "depth",
                         "harness",
                         "label",
                         "last_active_at",
                         "model",
+                        "parent",
                         "session_id",
                         "state",
                     ] && summary["harness"] == "fake"
+                        && summary["parent"].is_null()
+                        && summary["depth"] == 0
                         && summary["model"] == "fake"
                         && summary["admission"] == "open"
                         && summary["state"] == "idle",

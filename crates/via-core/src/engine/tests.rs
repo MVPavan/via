@@ -19,6 +19,8 @@ use super::{Engine, Receipted};
 use crate::api::{Event, EventBody, rfc3339};
 
 #[cfg(test)]
+mod ownership;
+#[cfg(test)]
 #[cfg(feature = "test-failpoints")]
 mod stop_ack;
 #[cfg(feature = "test-failpoints")]
@@ -3266,6 +3268,18 @@ async fn end_unknown(
     for (member, value) in extra.as_object().unwrap() {
         envelope[member] = value.clone();
     }
+    // A tree session's terminal carries its notice (ownership §5.1).
+    let in_tree = engine
+        .store
+        .session_snapshot(session)
+        .await
+        .unwrap()
+        .unwrap()
+        .route
+        .in_tree;
+    let notice = in_tree.then(
+        || json!({"child":session,"turn":format!("{session}/{n}"),"state":"unknown","revision":0}),
+    );
     engine
         .store
         .commit_terminal_with(
@@ -3284,7 +3298,7 @@ async fn end_unknown(
                 ),
                 steps: Vec::new(),
                 link_released: false,
-                notice: None,
+                notice,
             },
             via_store::TerminalExtras {
                 cancel_cause: cause,

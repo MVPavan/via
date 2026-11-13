@@ -223,6 +223,7 @@ POINTS = [
     "store.read.corrupt.mail",
     "store.read.corrupt.open_tree_ops",
     "store.read.corrupt.root",
+    "store.read.corrupt.root_status",
     "store.read.corrupt.root_key",
     "store.read.corrupt.session_tree",
     "store.read.corrupt.tree_op",

@@ -1,0 +1,1063 @@
+//! Ownership O2 through the real `via` binary and daemon (ownership §2,
+//! §3.2, §3.3, §3.5, §3.6, §3.11, §6.2): a root and its direct children,
+//! one notice per terminal turn in the root's mailbox, the mailbox's paging,
+//! acknowledgement and long-poll, fan-out and key replay, and the root
+//! handle's authority over its children.
+
+#[path = "support/daemon.rs"]
+#[expect(dead_code, reason = "shared support; this file uses part of it")]
+mod daemon;
+#[path = "support/outer_cleanup.rs"]
+mod outer_cleanup;
+#[path = "support/scenario.rs"]
+mod scenario;
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use daemon::{
+    Daemon, Raw, Sandbox, TestResult, cli, collect_available, failure, infra, refused, request,
+};
+use scenario::{ScenarioError, run_scenario};
+use serde_json::{Value, json};
+use support::evidence::Evidence;
+
+/// The root's handle.
+const ROOT_HANDLE: &str = "h_RRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRRA";
+/// Child A's own handle.
+const A_HANDLE: &str = "h_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+/// Child B's own handle.
+const B_HANDLE: &str = "h_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBA";
+
+/// Every terminal turn of a tree session has exactly one revision-0
+/// notice, and no turn that has not ended has one (ownership §5.1, §7.1).
+const NOTICE_MISMATCHES: &str = "SELECT
+    (SELECT count(*) FROM turns t JOIN sessions s ON s.id=t.session_id
+      WHERE s.tree_root IS NOT NULL AND t.state NOT IN ('queued','running')
+        AND (SELECT count(*) FROM mail m WHERE m.child=t.session_id
+              AND m.turn=t.number AND m.revision=0) != 1)
+  + (SELECT count(*) FROM mail m JOIN turns t
+      ON t.session_id=m.child AND t.number=m.turn
+      WHERE t.state IN ('queued','running'))";
+
+/// A fake script for one turn, selected by its start request's turn and
+/// prompt; with `gate`, the agent holds after acceptance until released.
+/// `status` is the vendor terminal's.
+fn turn_script(turn: u32, prompt: &str, gate: Option<&str>, status: &str) -> Value {
+    let vendor_turn = format!("fake-turn-{turn}");
+    let mut steps = vec![
+        json!({"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":vendor_turn}}),
+    ];
+    if let Some(name) = gate {
+        steps.push(json!({"action":"gate","name":name}));
+    }
+    let stop_reason = if status == "completed" {
+        "end_turn"
+    } else {
+        "error"
+    };
+    steps.push(
+        json!({"action":"emit","message":{"type":"terminal","vendor_turn_id":vendor_turn,
+        "status":status,"final_text":format!("{prompt} reply"),"stop_reason":stop_reason}}),
+    );
+    json!({"expected_request":{"type":"start","turn":turn,"prompt":prompt},"steps":steps})
+}
+
+fn completes(turn: u32, prompt: &str) -> Value {
+    turn_script(turn, prompt, None, "completed")
+}
+
+fn held(turn: u32, prompt: &str) -> Value {
+    turn_script(turn, prompt, Some(prompt), "completed")
+}
+
+fn fixture(scripts: &[Value]) -> Value {
+    json!({ "scripts": scripts })
+}
+
+/// Runs `body` against one daemon over a fresh sandbox, then records every
+/// ended turn's envelope and every session's events as evidence. `folders`
+/// is false for a scenario that launches no vendor.
+fn scenario_with(
+    name: &str,
+    fixture: &Value,
+    folders: bool,
+    body: impl FnOnce(&Sandbox, &Evidence) -> Result<(), ScenarioError>,
+) -> TestResult {
+    let sandbox = Sandbox::new(fixture)?;
+    let mut evidence = Evidence::new(name, &sandbox.fake, &sandbox.fixture)?;
+    evidence.folders_expected = folders;
+    run_scenario(
+        evidence,
+        |evidence| {
+            body(&sandbox, evidence)?;
+            record(&sandbox, evidence)
+        },
+        |evidence| collect_available(evidence, &sandbox.state, &sandbox.teardown),
+    )
+    .require_pass()
+}
+
+fn scenario(
+    name: &str,
+    fixture: &Value,
+    body: impl FnOnce(&Sandbox, &Evidence) -> Result<(), ScenarioError>,
+) -> TestResult {
+    scenario_with(name, fixture, true, body)
+}
+
+/// Writes `envelopes.ndjson` (every ended turn's `via result`) and
+/// `events.ndjson` (every session's `via events`).
+fn record(sandbox: &Sandbox, evidence: &Evidence) -> Result<(), ScenarioError> {
+    let store = rusqlite::Connection::open_with_flags(
+        sandbox.state.join("store.sqlite3"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(infra)?;
+    let rows = |sql: &str| -> Result<Vec<String>, ScenarioError> {
+        let mut statement = store.prepare(sql).map_err(infra)?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(infra)?;
+        rows.collect::<Result<_, _>>().map_err(infra)
+    };
+    let mut envelopes = String::new();
+    for address in rows(
+        "SELECT session_id || '/' || number FROM turns
+          WHERE state NOT IN ('queued','running') ORDER BY session_id, number",
+    )? {
+        let name = format!("result_{}", address.replace('/', "_"));
+        let envelope = cli(sandbox, evidence, &name, &["result", &address, "--json"])?;
+        envelopes.push_str(&envelope.to_string());
+        envelopes.push('\n');
+    }
+    let mut events = String::new();
+    for session in rows("SELECT id FROM sessions ORDER BY id")? {
+        let page = cli(
+            sandbox,
+            evidence,
+            &format!("events_{session}"),
+            &["events", &session, "--json"],
+        )?;
+        for event in page["events"].as_array().into_iter().flatten() {
+            events.push_str(&event.to_string());
+            events.push('\n');
+        }
+    }
+    evidence
+        .write("envelopes.ndjson", envelopes.as_bytes())
+        .and_then(|()| evidence.write("events.ndjson", events.as_bytes()))
+        .map_err(infra)
+}
+
+fn check(condition: bool, detail: impl FnOnce() -> String) -> Result<(), ScenarioError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(failure(detail()))
+    }
+}
+
+fn text(value: &Value, member: &str) -> Result<String, ScenarioError> {
+    value[member]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| failure(format!("no {member} in {value}")))
+}
+
+/// Writes `handle` to a private file of the sandbox: the CLI reads a parent
+/// handle from a file, never from argv.
+fn handle_file(sandbox: &Sandbox, handle: &str) -> Result<String, ScenarioError> {
+    let dir = sandbox
+        .fixture
+        .parent()
+        .ok_or_else(|| infra("sandbox has no root"))?;
+    let path: PathBuf = dir.join(format!("{handle}.handle"));
+    fs::write(&path, handle).map_err(infra)?;
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| infra("handle path is not UTF-8"))
+}
+
+/// `via root open` with the root handle; `extra` adds flags.
+fn root_open(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    extra: &[&str],
+) -> Result<Value, ScenarioError> {
+    let mut args = vec!["root", "open", "--handle", ROOT_HANDLE, "--json"];
+    args.extend_from_slice(extra);
+    cli(sandbox, evidence, "root_open", &args)
+}
+
+/// `via spawn --background` of a child of `root` under handle `handle`.
+fn spawn_child(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    (root, prompt, handle): (&str, &str, &str),
+) -> Result<Value, ScenarioError> {
+    let file = handle_file(sandbox, ROOT_HANDLE)?;
+    cli(
+        sandbox,
+        evidence,
+        &format!("spawn_{prompt}"),
+        &[
+            "spawn",
+            "--harness",
+            "fake",
+            "--model",
+            "fake",
+            "--prompt",
+            prompt,
+            "--handle",
+            handle,
+            "--parent",
+            root,
+            "--parent-handle-file",
+            &file,
+            "--background",
+            "--json",
+        ],
+    )
+}
+
+fn wait(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    address: &str,
+    state: &str,
+) -> Result<Value, ScenarioError> {
+    let name = format!("wait_{}", address.replace('/', "_"));
+    let envelope = cli(
+        sandbox,
+        evidence,
+        &name,
+        &["wait", address, "--timeout-ms", "15000", "--json"],
+    )?;
+    check(envelope["state"] == state, || {
+        format!("{address} is not {state}: {envelope}")
+    })?;
+    Ok(envelope)
+}
+
+/// `via mailbox <parent>` with `extra` flags.
+fn mailbox(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    name: &str,
+    parent: &str,
+    extra: &[&str],
+) -> Result<Value, ScenarioError> {
+    let mut args = vec!["mailbox", parent, "--json"];
+    args.extend_from_slice(extra);
+    cli(sandbox, evidence, name, &args)
+}
+
+fn ack(
+    sandbox: &Sandbox,
+    evidence: &Evidence,
+    name: &str,
+    (parent, through, handle): (&str, u64, &str),
+) -> Result<Value, ScenarioError> {
+    let through = through.to_string();
+    cli(
+        sandbox,
+        evidence,
+        name,
+        &[
+            "mailbox",
+            "ack",
+            parent,
+            "--through",
+            &through,
+            "--handle",
+            handle,
+            "--json",
+        ],
+    )
+}
+
+/// The page's notices as `(child, turn number, state, revision)`.
+fn notices(page: &Value) -> Result<Vec<(String, u64, String, u64)>, ScenarioError> {
+    let list = page["notices"]
+        .as_array()
+        .ok_or_else(|| failure(format!("no notices in {page}")))?;
+    list.iter()
+        .map(|notice| {
+            let child = text(notice, "child")?;
+            let turn = text(notice, "turn")?;
+            let number = turn
+                .strip_prefix(&format!("{child}/"))
+                .and_then(|number| number.parse().ok())
+                .ok_or_else(|| failure(format!("turn is not the child's: {notice}")))?;
+            Ok((
+                child,
+                number,
+                text(notice, "state")?,
+                notice["revision"].as_u64().unwrap_or(u64::MAX),
+            ))
+        })
+        .collect()
+}
+
+/// The Store invariant [`NOTICE_MISMATCHES`] holds.
+fn notices_match_terminals(sandbox: &Sandbox) -> Result<(), ScenarioError> {
+    let mismatches = sandbox.count(NOTICE_MISMATCHES)?;
+    check(mismatches == 0, || {
+        format!("{mismatches} turns whose notices do not match their terminal")
+    })
+}
+
+/// Polls a Store count until it reaches `expected`.
+fn await_count(sandbox: &Sandbox, sql: &str, expected: i64) -> Result<(), ScenarioError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sandbox.count(sql)? != expected {
+        if Instant::now() >= deadline {
+            return Err(failure(format!("{sql} never reached {expected}")));
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+/// Roadmap O2, full child lifecycle through C1: open, spawn with the root
+/// as parent, completion, notice, ack, resume with the root's handle, a
+/// second notice, close; with the `status` and `list` ownership fields.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one lifecycle keeps its steps and checks together"
+)]
+fn o2_child_lifecycle_through_c1() -> TestResult {
+    let scripts = [held(1, "c1"), completes(2, "again")];
+    scenario(
+        "o2_child_lifecycle",
+        &fixture(&scripts),
+        |sandbox, evidence| {
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let opened = root_open(
+                sandbox,
+                evidence,
+                &["--label", "run-1", "--max-children", "4"],
+            )?;
+            let root = text(&opened, "root_id")?;
+            check(
+                root.starts_with("r_")
+                    && opened["state"] == "open"
+                    && opened["label"] == "run-1"
+                    && opened["limits"] == json!({"max_children":4,"max_depth":1})
+                    && opened["deadline_at"].is_null()
+                    && opened["ceiling"].is_null()
+                    && opened["handle"] == ROOT_HANDLE,
+                || format!("unexpected root receipt: {opened}"),
+            )?;
+            let receipt = spawn_child(sandbox, evidence, (&root, "c1", A_HANDLE))?;
+            let child = text(&receipt, "session_id")?;
+            check(
+                receipt["parent"] == root.as_str()
+                    && receipt["root"] == root.as_str()
+                    && receipt["depth"] == 1
+                    && receipt["effective"]["tree_deadline_at"].is_null(),
+                || format!("unexpected child receipt: {receipt}"),
+            )?;
+            sandbox.await_gate("c1")?;
+            let empty = mailbox(sandbox, evidence, "mailbox_empty", &root, &[])?;
+            check(
+                empty["notices"] == json!([]) && empty["head"] == 0 && empty["more"] == false,
+                || format!("a notice before any terminal: {empty}"),
+            )?;
+            let status = cli(
+                sandbox,
+                evidence,
+                "status_root",
+                &["status", &root, "--json"],
+            )?;
+            check(
+                status["root_id"] == root.as_str()
+                    && status["state"] == "open"
+                    && status["children"] == json!({"open":1,"active":1})
+                    && status["tree"]["open_sessions"] == 1
+                    && status["tree"]["running_turns"] == 1
+                    && status["operation"].is_null()
+                    && status["mailbox"] == json!({"head":0,"acked_through":0}),
+                || format!("unexpected root status: {status}"),
+            )?;
+            sandbox.release_gate("c1").map_err(infra)?;
+            wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+            let page = mailbox(sandbox, evidence, "mailbox_first", &root, &[])?;
+            let notice = &page["notices"][0];
+            check(
+                page["parent"] == root.as_str()
+                    && page["head"] == 1
+                    && page["acked_through"] == 0
+                    && page["next_after"] == 1
+                    && page["more"] == false
+                    && notices(&page)? == [(child.clone(), 1, "completed".to_owned(), 0)]
+                    && notice["seq"] == 1
+                    && notice["stop_reason"] == "end_turn"
+                    && notice["failure_class"].is_null()
+                    && notice["ended_at"].is_string(),
+                || format!("unexpected first page: {page}"),
+            )?;
+            let acked = ack(sandbox, evidence, "ack_first", (&root, 1, ROOT_HANDLE))?;
+            check(
+                acked == json!({"parent":root,"acked_through":1,"head":1,"pending":0}),
+                || format!("unexpected ack: {acked}"),
+            )?;
+            let after = mailbox(sandbox, evidence, "mailbox_acked", &root, &[])?;
+            check(after["notices"] == json!([]), || {
+                format!("an acknowledged notice came back: {after}")
+            })?;
+            cli(
+                sandbox,
+                evidence,
+                "resume",
+                &[
+                    "resume",
+                    &child,
+                    "--prompt",
+                    "again",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--json",
+                ],
+            )?;
+            wait(sandbox, evidence, &format!("{child}/2"), "completed")?;
+            let second = mailbox(sandbox, evidence, "mailbox_second", &root, &[])?;
+            check(
+                notices(&second)? == [(child.clone(), 2, "completed".to_owned(), 0)]
+                    && second["notices"][0]["seq"] == 2,
+                || format!("unexpected second page: {second}"),
+            )?;
+            let session = cli(
+                sandbox,
+                evidence,
+                "status_child",
+                &["status", &child, "--json"],
+            )?;
+            check(
+                session["parent"] == root.as_str()
+                    && session["root"] == root.as_str()
+                    && session["depth"] == 1
+                    && session["children"] == json!({"open":0,"active":0})
+                    && session["mailbox"] == json!({"head":0,"acked_through":0}),
+                || format!("unexpected child status: {session}"),
+            )?;
+            let listed = cli(
+                sandbox,
+                evidence,
+                "list_root",
+                &["list", "--root", &root, "--json"],
+            )?;
+            check(
+                listed["sessions"].as_array().map(Vec::len) == Some(1)
+                    && listed["sessions"][0]["session_id"] == child.as_str()
+                    && listed["sessions"][0]["parent"] == root.as_str()
+                    && listed["sessions"][0]["depth"] == 1,
+                || format!("unexpected list --root: {listed}"),
+            )?;
+            let closed = cli(
+                sandbox,
+                evidence,
+                "close",
+                &["close", &child, "--handle", ROOT_HANDLE, "--json"],
+            )?;
+            check(closed["state"] == "closed", || {
+                format!("the root's handle did not close the child: {closed}")
+            })?;
+            let status = cli(
+                sandbox,
+                evidence,
+                "status_closed",
+                &["status", &root, "--json"],
+            )?;
+            check(
+                status["children"] == json!({"open":0,"active":0})
+                    && status["mailbox"] == json!({"head":2,"acked_through":1}),
+                || format!("unexpected root status after close: {status}"),
+            )?;
+            ack(sandbox, evidence, "ack_second", (&root, 2, ROOT_HANDLE))?;
+            notices_match_terminals(sandbox)
+        },
+    )
+}
+
+/// Roadmap O2, one notice per terminal state: a natural `completed` and
+/// `failed`, a dropped queued turn, a running turn cancelled by `close` and
+/// the queued turn the close cancels, each exactly once.
+#[test]
+fn o2_one_notice_per_terminal_state() -> TestResult {
+    let scripts = [
+        held(1, "a1"),
+        turn_script(1, "b1", None, "failed"),
+        completes(1, "c1"),
+    ];
+    scenario(
+        "o2_notice_per_terminal",
+        &fixture(&scripts),
+        |sandbox, evidence| {
+            let _daemon = Daemon::start(sandbox, evidence)?;
+            let root = text(&root_open(sandbox, evidence, &[])?, "root_id")?;
+            let a = text(
+                &spawn_child(sandbox, evidence, (&root, "a1", A_HANDLE))?,
+                "session_id",
+            )?;
+            let b = text(
+                &spawn_child(sandbox, evidence, (&root, "b1", B_HANDLE))?,
+                "session_id",
+            )?;
+            let c = text(
+                &spawn_child(sandbox, evidence, (&root, "c1", A_HANDLE))?,
+                "session_id",
+            )?;
+            wait(sandbox, evidence, &format!("{b}/1"), "failed")?;
+            wait(sandbox, evidence, &format!("{c}/1"), "completed")?;
+            sandbox.await_gate("a1")?;
+            for prompt in ["a2", "a3"] {
+                cli(
+                    sandbox,
+                    evidence,
+                    &format!("resume_{prompt}"),
+                    &[
+                        "resume",
+                        &a,
+                        "--prompt",
+                        prompt,
+                        "--handle",
+                        ROOT_HANDLE,
+                        "--json",
+                    ],
+                )?;
+            }
+            cli(
+                sandbox,
+                evidence,
+                "cancel_queued",
+                &[
+                    "cancel",
+                    &a,
+                    "--turn",
+                    "2",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--json",
+                ],
+            )?;
+            let closed = cli(
+                sandbox,
+                evidence,
+                "close_force",
+                &[
+                    "close",
+                    &a,
+                    "--mode",
+                    "force",
+                    "--handle",
+                    ROOT_HANDLE,
+                    "--json",
+                ],
+            )?;
+            check(closed["state"] == "closed", || {
+                format!("the force close did not complete: {closed}")
+            })?;
+            let page = mailbox(sandbox, evidence, "mailbox", &root, &[])?;
+            let mut got = notices(&page)?;
+            got.sort();
+            let mut expected = vec![
+                (a.clone(), 1, "cancelled".to_owned(), 0),
+                (a.clone(), 2, "cancelled".to_owned(), 0),
+                (a.clone(), 3, "cancelled".to_owned(), 0),
+                (b.clone(), 1, "failed".to_owned(), 0),
+                (c.clone(), 1, "completed".to_owned(), 0),
+            ];
+            expected.sort();
+            check(got == expected && page["head"] == 5, || {
+                format!("expected one notice per terminal turn, got {page}")
+            })?;
+            let failed = page["notices"]
+                .as_array()
+                .and_then(|list| list.iter().find(|notice| notice["child"] == b.as_str()))
+                .ok_or_else(|| failure("no notice of the failed turn"))?;
+            check(failed["failure_class"].is_string(), || {
+                format!("the failed turn's notice has no failure class: {failed}")
+            })?;
+            notices_match_terminals(sandbox)
+        },
+    )
+}
+
+/// Roadmap O2, mailbox: paging; notices read but not acknowledged come back
+/// after a daemon restart; the ack is monotonic, refuses `through` above the
+/// head and survives a restart; a long-poll wakes on a commit and returns
+/// the empty page at its bound.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one mailbox history across two restarts"
+)]
+fn o2_mailbox_pages_acks_and_long_polls() -> TestResult {
+    let scripts = [completes(1, "m1"), completes(1, "m2"), held(1, "m3")];
+    scenario("o2_mailbox", &fixture(&scripts), |sandbox, evidence| {
+        let daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(&root_open(sandbox, evidence, &[])?, "root_id")?;
+        let first = text(
+            &spawn_child(sandbox, evidence, (&root, "m1", A_HANDLE))?,
+            "session_id",
+        )?;
+        wait(sandbox, evidence, &format!("{first}/1"), "completed")?;
+        let second = text(
+            &spawn_child(sandbox, evidence, (&root, "m2", B_HANDLE))?,
+            "session_id",
+        )?;
+        wait(sandbox, evidence, &format!("{second}/1"), "completed")?;
+        let page = mailbox(sandbox, evidence, "limit_1", &root, &["--limit", "1"])?;
+        check(
+            notices(&page)?.len() == 1 && page["next_after"] == 1 && page["more"] == true,
+            || format!("unexpected first page: {page}"),
+        )?;
+        let rest = mailbox(sandbox, evidence, "after_1", &root, &["--after", "1"])?;
+        check(
+            notices(&rest)?.len() == 1 && rest["next_after"] == 2 && rest["more"] == false,
+            || format!("unexpected second page: {rest}"),
+        )?;
+        // Read, not acknowledged, then a restart: both come back.
+        daemon.shutdown()?;
+        let daemon = Daemon::start(sandbox, evidence)?;
+        let again = mailbox(sandbox, evidence, "after_restart", &root, &[])?;
+        check(
+            notices(&again)?.len() == 2 && again["acked_through"] == 0,
+            || format!("unacknowledged notices were lost: {again}"),
+        )?;
+        ack(sandbox, evidence, "ack_1", (&root, 1, ROOT_HANDLE))?;
+        let lower = ack(sandbox, evidence, "ack_0", (&root, 0, ROOT_HANDLE))?;
+        check(lower["acked_through"] == 1 && lower["pending"] == 1, || {
+            format!("an ack moved the cursor back: {lower}")
+        })?;
+        let above = refused(
+            sandbox,
+            evidence,
+            "ack_above_head",
+            &[
+                "mailbox",
+                "ack",
+                &root,
+                "--through",
+                "3",
+                "--handle",
+                ROOT_HANDLE,
+                "--json",
+            ],
+            "invalid_params",
+        )?;
+        check(above["data"]["field"] == "through", || {
+            format!("unexpected refusal: {above}")
+        })?;
+        daemon.shutdown()?;
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let kept = mailbox(sandbox, evidence, "after_ack_restart", &root, &[])?;
+        check(
+            kept["acked_through"] == 1
+                && notices(&kept)? == [(second.clone(), 1, "completed".to_owned(), 0)],
+            || format!("the ack did not survive the restart: {kept}"),
+        )?;
+        // The empty page at the bound.
+        let started = Instant::now();
+        let bounded = mailbox(
+            sandbox,
+            evidence,
+            "bounded",
+            &root,
+            &["--after", "2", "--wait-ms", "400"],
+        )?;
+        let waited = started.elapsed();
+        check(
+            bounded["notices"] == json!([])
+                && bounded["next_after"] == 2
+                && waited >= Duration::from_millis(400),
+            || format!("unexpected bounded wait ({waited:?}): {bounded}"),
+        )?;
+        // A long-poll that a commit wakes, well before the 5 s recheck.
+        let third = text(
+            &spawn_child(sandbox, evidence, (&root, "m3", A_HANDLE))?,
+            "session_id",
+        )?;
+        sandbox.await_gate("m3")?;
+        let line = request(
+            1,
+            "mailbox",
+            &json!({"parent":root,"after":2,"wait_ms":20000}),
+        );
+        let runtime = sandbox.runtime.clone();
+        let poll = thread::spawn(move || {
+            let reply = Raw::open_at(&runtime)?.exchange(&line)?;
+            Ok::<_, ScenarioError>((reply, Instant::now()))
+        });
+        // The poll is parked before the commit it waits for.
+        thread::sleep(Duration::from_millis(300));
+        let released = Instant::now();
+        sandbox.release_gate("m3").map_err(infra)?;
+        let (woken, at) = poll
+            .join()
+            .map_err(|_| infra("the long-poll thread panicked"))??;
+        let latency = at.saturating_duration_since(released);
+        check(
+            notices(&woken["result"])? == [(third.clone(), 1, "completed".to_owned(), 0)]
+                && latency < Duration::from_secs(4),
+            || format!("the long-poll did not wake on the commit ({latency:?}): {woken}"),
+        )?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// Roadmap O2, fan-out and replay precedence: N + 1 concurrent spawns for N
+/// free places give exactly N receipts and one `tree_limit`; a keyed spawn
+/// replays its receipt after the fan-out filled; `root/open` replays its
+/// receipt; a resume retried with another valid handle (the child's own
+/// where the root's was sent) is `idempotency_conflict`.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one root's fan-out, then its replays"
+)]
+fn o2_fan_out_and_replay_precedence() -> TestResult {
+    let scripts = [
+        completes(1, "f1"),
+        completes(1, "f2"),
+        completes(1, "f3"),
+        completes(2, "again"),
+    ];
+    scenario("o2_fan_out", &fixture(&scripts), |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let mut raw = Raw::open(sandbox)?;
+        let open = json!({"handle":ROOT_HANDLE,"limits":{"max_children":2},"idempotency_key":"rk"});
+        let opened = raw.exchange(&request(1, "root/open", &open))?;
+        let root = text(&opened["result"], "root_id")?;
+        let replayed = raw.exchange(&request(2, "root/open", &open))?;
+        check(replayed["result"] == opened["result"], || {
+            format!("root/open did not replay its receipt: {replayed} vs {opened}")
+        })?;
+        let changed =
+            json!({"handle":ROOT_HANDLE,"limits":{"max_children":3},"idempotency_key":"rk"});
+        let conflict = raw.exchange(&request(3, "root/open", &changed))?;
+        check(
+            conflict["error"]["data"]["kind2"] == "idempotency_conflict",
+            || format!("a changed root/open under its key: {conflict}"),
+        )?;
+        let cwd = sandbox
+            .sync
+            .to_str()
+            .ok_or_else(|| infra("sync dir is not UTF-8"))?
+            .to_owned();
+        let handles = [A_HANDLE, B_HANDLE, A_HANDLE];
+        let lines: Vec<String> = ["f1", "f2", "f3"]
+            .iter()
+            .enumerate()
+            .map(|(index, prompt)| {
+                request(
+                    10,
+                    "spawn",
+                    &json!({"harness":"fake","model":"fake","prompt":prompt,"cwd":cwd,
+                        "handle":handles[index],
+                        "idempotency_key":format!("k-{prompt}"),
+                        "parent":root,"parent_handle":ROOT_HANDLE}),
+                )
+            })
+            .collect();
+        let replies: Vec<Value> = thread::scope(|scope| {
+            let calls: Vec<_> = lines
+                .iter()
+                .map(|line| scope.spawn(|| Raw::open(sandbox)?.exchange(line)))
+                .collect();
+            calls
+                .into_iter()
+                .map(|call| call.join().map_err(|_| infra("a spawn thread panicked"))?)
+                .collect::<Result<_, ScenarioError>>()
+        })?;
+        evidence
+            .write(
+                "spawns.json",
+                serde_json::to_vec(&replies).map_err(infra)?.as_slice(),
+            )
+            .map_err(infra)?;
+        let receipts: Vec<usize> = (0..3)
+            .filter(|index| replies[*index]["result"].is_object())
+            .collect();
+        let refusals: Vec<&Value> = replies
+            .iter()
+            .filter_map(|reply| reply.get("error"))
+            .collect();
+        check(
+            receipts.len() == 2
+                && refusals.len() == 1
+                && refusals[0]["data"]["kind"] == "tree_limit"
+                && refusals[0]["data"]["limit"] == "max_children"
+                && refusals[0]["data"]["max"] == 2,
+            || format!("expected two receipts and one tree_limit: {replies:?}"),
+        )?;
+        await_count(sandbox, "SELECT count(*) FROM sessions", 2)?;
+        // A keyed spawn replays its receipt although the fan-out is full.
+        let first = receipts[0];
+        let replay = raw.exchange(&lines[first])?;
+        check(replay["result"] == replies[first]["result"], || {
+            format!("the keyed spawn did not replay: {replay}")
+        })?;
+        let child = text(&replay["result"], "session_id")?;
+        wait(sandbox, evidence, &format!("{child}/1"), "completed")?;
+        let resume = |handle: &str| {
+            request(
+                20,
+                "resume",
+                &json!({"session":child,"handle":handle,"prompt":"again","op_key":"rk-1"}),
+            )
+        };
+        let resumed = raw.exchange(&resume(ROOT_HANDLE))?;
+        check(resumed["result"]["turn"] == format!("{child}/2"), || {
+            format!("the root's handle did not resume: {resumed}")
+        })?;
+        let own = if first == 1 { B_HANDLE } else { A_HANDLE };
+        let other = raw.exchange(&resume(own))?;
+        check(
+            other["error"]["data"]["kind2"] == "idempotency_conflict",
+            || format!("a retry with the child's handle: {other}"),
+        )?;
+        wait(sandbox, evidence, &format!("{child}/2"), "completed")?;
+        check(sandbox.count("SELECT count(*) FROM sessions")? == 2, || {
+            "the refused spawn created a session".to_owned()
+        })?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// The fake's steerable profile.
+fn steer_profile() -> Value {
+    let unsupported = json!({"support":"unsupported","reason":"no"});
+    json!({"capabilities": {
+        "verbs": {"spawn":{"support":"native"},"resume":{"support":"native"},
+                  "steer":{"support":"native"},"cancel":{"support":"native"},
+                  "close":{"support":"native"}},
+        "params": {"instructions":unsupported,"output_schema":unsupported,
+                   "effort":unsupported,"max_steps":unsupported},
+        "bounds": [], "network_control": false, "recover": unsupported,
+        "usage": {"tokens":"turn","cost":"unavailable"}
+    }})
+}
+
+/// Roadmap O2, authority: the root's handle steers, resumes, cancels and
+/// closes a child; a child's handle cannot acknowledge the root's mailbox
+/// or touch a sibling.
+#[test]
+#[expect(clippy::too_many_lines, reason = "each verb under each handle")]
+fn o2_root_handle_authority() -> TestResult {
+    let turn = "fake-turn-1";
+    let steered = json!({"expected_request":{"type":"start","turn":1,"prompt":"a1"},"steps":[
+        {"action":"emit","message":{"type":"accepted","id":1,"vendor_turn_id":turn}},
+        {"action":"expect_request","expected":{"type":"steer"}},
+        {"action":"emit","message":{"type":"steer_delivered","id":3,"vendor_turn_id":turn}},
+        {"action":"emit","message":{"type":"terminal","vendor_turn_id":turn,
+         "status":"completed","final_text":"done","stop_reason":"end_turn"}}]});
+    let fixture =
+        json!({"profile":steer_profile(),"scripts":[steered, held(2, "a2"), held(1, "b1")]});
+    scenario("o2_authority", &fixture, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let root = text(&root_open(sandbox, evidence, &[])?, "root_id")?;
+        let a = text(
+            &spawn_child(sandbox, evidence, (&root, "a1", A_HANDLE))?,
+            "session_id",
+        )?;
+        let b = text(
+            &spawn_child(sandbox, evidence, (&root, "b1", B_HANDLE))?,
+            "session_id",
+        )?;
+        sandbox.await_gate("b1")?;
+        await_count(
+            sandbox,
+            &format!(
+                "SELECT count(*) FROM turns WHERE session_id='{a}' AND accepted_at IS NOT NULL"
+            ),
+            1,
+        )?;
+        let steer = cli(
+            sandbox,
+            evidence,
+            "steer_root",
+            &[
+                "steer",
+                &a,
+                "--text",
+                "more",
+                "--handle",
+                ROOT_HANDLE,
+                "--json",
+            ],
+        )?;
+        check(steer["delivery"] == "injected", || {
+            format!("the root's handle did not steer: {steer}")
+        })?;
+        wait(sandbox, evidence, &format!("{a}/1"), "completed")?;
+        cli(
+            sandbox,
+            evidence,
+            "resume_root",
+            &[
+                "resume",
+                &a,
+                "--prompt",
+                "a2",
+                "--handle",
+                ROOT_HANDLE,
+                "--json",
+            ],
+        )?;
+        sandbox.await_gate("a2")?;
+        // A child's handle: not its sibling's, not the root's mailbox.
+        for (name, args) in [
+            (
+                "b_resumes_a",
+                vec![
+                    "resume", &a, "--prompt", "x", "--handle", B_HANDLE, "--json",
+                ],
+            ),
+            (
+                "b_cancels_a",
+                vec!["cancel", &a, "--handle", B_HANDLE, "--json"],
+            ),
+            (
+                "b_closes_a",
+                vec!["close", &a, "--handle", B_HANDLE, "--json"],
+            ),
+            (
+                "b_acks_root",
+                vec![
+                    "mailbox",
+                    "ack",
+                    &root,
+                    "--through",
+                    "1",
+                    "--handle",
+                    B_HANDLE,
+                    "--json",
+                ],
+            ),
+        ] {
+            refused(sandbox, evidence, name, &args, "invalid_handle")?;
+        }
+        let cancelled = cli(
+            sandbox,
+            evidence,
+            "cancel_root",
+            &["cancel", &a, "--handle", ROOT_HANDLE, "--json"],
+        )?;
+        check(cancelled["turn"] == format!("{a}/2"), || {
+            format!("the root's handle did not cancel: {cancelled}")
+        })?;
+        wait(sandbox, evidence, &format!("{a}/2"), "cancelled")?;
+        let closed = cli(
+            sandbox,
+            evidence,
+            "close_root",
+            &["close", &a, "--handle", ROOT_HANDLE, "--json"],
+        )?;
+        check(closed["state"] == "closed", || {
+            format!("the root's handle did not close: {closed}")
+        })?;
+        // A child's own handle still works on itself.
+        sandbox.release_gate("b1").map_err(infra)?;
+        wait(sandbox, evidence, &format!("{b}/1"), "completed")?;
+        cli(
+            sandbox,
+            evidence,
+            "close_own",
+            &["close", &b, "--handle", B_HANDLE, "--json"],
+        )?;
+        notices_match_terminals(sandbox)
+    })
+}
+
+/// Ownership O2 scope: `deadline_ms`, `ceiling` and `max_depth` above 1 are
+/// refused until O5 and O3, as is a session `parent`; a parent is checked
+/// before anything is written (§2 order: parse, parent exists, handle).
+#[test]
+fn o2_refusals_until_their_slice() -> TestResult {
+    scenario_with("o2_refusals", &fixture(&[]), false, |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let mut raw = Raw::open(sandbox)?;
+        let root = text(
+            &raw.exchange(&request(1, "root/open", &json!({"handle":ROOT_HANDLE})))?["result"],
+            "root_id",
+        )?;
+        let spawn = |parent: &str, handle: Option<&str>| {
+            let mut params = json!({"harness":"fake","model":"fake","prompt":"p",
+                "handle":A_HANDLE,"parent":parent});
+            if let Some(handle) = handle {
+                params["parent_handle"] = json!(handle);
+            }
+            params
+        };
+        let cases = [
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"deadline_ms":60000}),
+                "invalid_params",
+                "deadline_ms",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"ceiling":{"usd":1}}),
+                "invalid_params",
+                "ceiling",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"limits":{"max_depth":2}}),
+                "invalid_params",
+                "limits.max_depth",
+            ),
+            (
+                "root/open",
+                json!({"handle":ROOT_HANDLE,"limits":{"max_children":33}}),
+                "invalid_params",
+                "limits.max_children",
+            ),
+            (
+                "spawn",
+                spawn("s_000000000000", Some(ROOT_HANDLE)),
+                "invalid_params",
+                "parent",
+            ),
+            (
+                "spawn",
+                spawn(&root, None),
+                "invalid_params",
+                "parent_handle",
+            ),
+            (
+                "spawn",
+                spawn("r_000000000000", Some(ROOT_HANDLE)),
+                "root_not_found",
+                "",
+            ),
+            (
+                "spawn",
+                spawn(&root, Some(B_HANDLE)),
+                "invalid_handle",
+                "parent_handle",
+            ),
+        ];
+        for (index, (method, params, kind, field)) in cases.iter().enumerate() {
+            let reply = raw.exchange(&request(10 + index as u64, method, params))?;
+            check(
+                reply["error"]["data"]["kind"] == *kind
+                    && (field.is_empty() || reply["error"]["data"]["field"] == *field),
+                || format!("{method} {params}: expected {kind} {field}, got {reply}"),
+            )?;
+        }
+        check(
+            sandbox.count("SELECT count(*) FROM sessions")? == 0
+                && sandbox.count("SELECT count(*) FROM roots")? == 1,
+            || "a refused request wrote".to_owned(),
+        )
+    })
+}

@@ -21,9 +21,9 @@ use tokio::{
 };
 use via_core::{
     ApiError, CancelParams, CloseParams, DaemonStatusParams, DaemonStopParams, DescribeParams,
-    Engine, EventsParams, HelloParams, ListParams, LogsParams, ModelsParams, REQUEST_LINE_MAX,
-    ReadParams, Receipted, ResumeParams, SpawnParams, StatusParams, SteerParams, WaitParams,
-    json_limits,
+    Engine, EventsParams, HelloParams, ListParams, LogsParams, MailAckParams, MailboxParams,
+    ModelsParams, REQUEST_LINE_MAX, ReadParams, Receipted, ResumeParams, RootOpenParams,
+    SpawnParams, StatusParams, SteerParams, WaitParams, json_limits,
 };
 
 use super::Client;
@@ -206,14 +206,14 @@ pub(super) async fn handle_client(stream: UnixStream, mut client: Client) -> any
                 Ok(_) => failure(id, &error_data(VERSION_MISMATCH.into())),
                 Err(refusal) => failure(id, &error_data(refusal)),
             }
-        } else if method == "wait" || method == "events" {
-            // C1 §3.8, §3.11: closing the connection of a pending `wait` or
-            // `events` long-poll releases only that waiter, and this
-            // connection's socket slot.
-            let served = if method == "wait" {
-                watched(dispatch(&method, params, &client), &mut read).await
-            } else {
-                events(params, &client, &mut read).await
+        } else if method == "wait" || method == "events" || method == "mailbox" {
+            // C1 §3.8, §3.11, ownership §3.5: closing the connection of a
+            // pending `wait`, `events` or `mailbox` long-poll releases only
+            // that waiter, and this connection's socket slot.
+            let served = match method.as_str() {
+                "wait" => watched(dispatch(&method, params, &client), &mut read).await,
+                "events" => events(params, &client, &mut read).await,
+                _ => mailbox(params, &client, &mut read).await,
             };
             match served {
                 Some(Ok(result)) => success(id, &result),
@@ -275,6 +275,26 @@ async fn events<R: AsyncRead + Unpin>(
     } else {
         Some(client.engine.events(events).await.map_err(Refusal::from))
     }
+}
+
+/// Serves ownership §3.5 `mailbox` as `events`: a long-poll is [`watched`]
+/// (`None` once its connection ended); a call without `wait_ms` is served
+/// at once.
+async fn mailbox<R: AsyncRead + Unpin>(
+    params: &str,
+    client: &Client,
+    read: &mut BufReader<R>,
+) -> Option<Result<Box<RawValue>, Refusal>> {
+    let mailbox = match typed::<MailboxParams>(params) {
+        Ok(mailbox) => mailbox,
+        Err(refusal) => return Some(Err(refusal)),
+    };
+    let served = if mailbox.long_polls() {
+        watched(client.engine.mailbox(mailbox), read).await?
+    } else {
+        client.engine.mailbox(mailbox).await
+    };
+    Some(served.map_err(Refusal::from).and_then(|page| raw(&page)))
 }
 
 /// Writes one reply within `reply_write` of its being ready (design §4,
@@ -421,6 +441,12 @@ async fn dispatch(method: &str, params: &str, client: &Client) -> Result<Box<Raw
         "list" => raw(&engine.list(typed::<ListParams>(params)?).await?),
         "logs" => raw(&engine.logs(typed::<LogsParams>(params)?).await?),
         "status" => raw(&engine.status(typed::<StatusParams>(params)?).await?),
+        // Ownership §3.2, §3.6: a keyed `root/open`'s retry identity is the
+        // params' exact bytes, its handle hashed.
+        "root/open" => raw(&engine
+            .root_open(typed::<RootOpenParams>(params)?, params)
+            .await?),
+        "mailbox/ack" => raw(&engine.mailbox_ack(typed::<MailAckParams>(params)?).await?),
         _ => Err(Refusal::from(METHOD_NOT_FOUND)),
     }
 }
@@ -440,6 +466,7 @@ const METHOD_NOT_FOUND: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 const HANDSHAKE_REQUIRED: ApiError = ApiError {
@@ -452,6 +479,7 @@ const HANDSHAKE_REQUIRED: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 const VERSION_MISMATCH: ApiError = ApiError {
@@ -464,6 +492,7 @@ const VERSION_MISMATCH: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 const PARSE_ERROR: ApiError = ApiError {
@@ -476,6 +505,7 @@ const PARSE_ERROR: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 const INVALID_REQUEST: ApiError = ApiError {
@@ -488,6 +518,7 @@ const INVALID_REQUEST: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 /// A request error; its C1 `data.kind2` refinement is the error's own.
@@ -649,6 +680,7 @@ const RESPONSE_TOO_LARGE: ApiError = ApiError {
     named: None,
     reason: None,
     floor: None,
+    detail: None,
 };
 
 /// A success reply line: a raw `result` is written as given, never

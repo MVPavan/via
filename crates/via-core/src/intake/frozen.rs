@@ -131,6 +131,12 @@ pub(crate) struct Frozen {
     /// where the row's parameters were not read.
     pub(crate) inherit: Option<InheritPlan>,
     capabilities: Option<Capabilities>,
+    /// The session's label, which its turns' notices carry (ownership
+    /// §3.5).
+    pub(crate) label: Option<String>,
+    /// The session is in an ownership tree: its turns' terminals and
+    /// revisions carry notices (ownership §5.1).
+    pub(crate) in_tree: bool,
 }
 
 impl Frozen {
@@ -186,6 +192,8 @@ impl Frozen {
             adapter_version: route.adapter_version.clone().unwrap_or_default(),
             passthrough: route.params.as_deref().is_some_and(passes_vendor_args),
             capabilities,
+            label: route.label.clone(),
+            in_tree: route.in_tree,
             ..Self::default()
         };
         if let Some(params) = params {
