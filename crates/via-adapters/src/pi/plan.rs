@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use super::{PiAdapter, launch};
 use crate::capabilities::{BoundMode, Capabilities, ParamSupport, Support, UsageSupport, Verbs};
@@ -53,15 +54,27 @@ pub(super) fn catalog() -> Vec<CatalogModel> {
         .collect()
 }
 
+/// Packet §2.3 (PI-8): Pi injects a steer after the step it arrives in
+/// (the running tool calls finish first), before the next model call; C2
+/// §5's fixed semantics string for that.
+pub(crate) const STEER_SEMANTICS: &str = "queued_after_current_tool";
+
+/// The declared steer support (packet §3, PI-8): partial, never native, as
+/// a steer waits for the current step.
+pub(crate) fn steer_support() -> &'static Support {
+    static STEER: LazyLock<Support> = LazyLock::new(|| Support::Partial {
+        semantics: STEER_SEMANTICS.to_owned(),
+    });
+    &STEER
+}
+
 /// The capabilities snapshot (packet §3).
 fn capabilities() -> Capabilities {
     Capabilities {
         verbs: Verbs {
             spawn: Support::Native,
             resume: Support::Native,
-            steer: Support::Unsupported {
-                reason: "steer is deferred past the first release".to_owned(),
-            },
+            steer: steer_support().clone(),
             cancel: Support::Native,
             close: Support::Native,
         },

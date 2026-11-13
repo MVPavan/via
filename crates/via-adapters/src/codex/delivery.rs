@@ -41,9 +41,9 @@ use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use via_routes::codex::{
-    Connection, ConnectionFailure, DECLINE_DEADLINE, ENTRY_BYTES, Incoming, Lane, LaneCharge,
-    LaneEnd, LaneEvent, LaneItem, Mark, Notification, Reply, Routed, ServerRequest, Start,
-    TurnFolder, decode,
+    Connection, ConnectionFailure, DECLINE_DEADLINE, ENTRY_BYTES, Incoming, ItemKind, Lane,
+    LaneCharge, LaneEnd, LaneEvent, LaneItem, Mark, Notification, Reply, Routed, ServerRequest,
+    Start, TurnFolder, decode,
 };
 
 use super::driver::Cutoffs;
@@ -51,6 +51,8 @@ use super::normalize::{
     self, Ledger, Metadata, NormalizeError, Step, StructuredOutput, TurnNormalizer, ledger,
     ledger_on,
 };
+use super::plan::STEER_SEMANTICS;
+use super::steer::{Replied, Steers};
 use crate::driver::latch;
 use crate::observation::{
     Acceptance, Charge, InstanceReport, Observation, ObservationItem, ObservationLoss,
@@ -58,8 +60,8 @@ use crate::observation::{
 };
 use crate::runtime::event_stall;
 use crate::{
-    AcceptanceToken, DriverFailure, DriverHealth, RouteError, StopAck, TurnActivity, TurnNumber,
-    VendorTerminalStatus, VendorTurnId,
+    AcceptanceToken, DriverFailure, DriverHealth, RouteError, SteerDelivery, SteerToken, StopAck,
+    TurnActivity, TurnNumber, VendorTerminalStatus, VendorTurnId,
 };
 
 /// `omitted` when the count of lost messages is unknown or saturated
@@ -306,8 +308,14 @@ impl Delivery {
     }
 
     /// Sends `item` into its reserved room unless sealed; `last` completes
-    /// the message.
-    fn send(&self, reserved: Reserved<'_>, item: ObservationItem, last: Option<bool>) -> bool {
+    /// the message. `then` runs once it is sent, still in the seal's
+    /// critical section: a seal either refuses the item or follows it.
+    fn send(
+        &self,
+        reserved: Reserved<'_>,
+        item: ObservationItem,
+        (last, then): (Option<bool>, impl FnOnce()),
+    ) -> bool {
         let mut seal = self.lock();
         if seal.sealed.is_some() {
             return false;
@@ -317,6 +325,7 @@ impl Delivery {
             seal.complete = true;
             seal.tools_open = tools_open;
         }
+        then();
         true
     }
 
@@ -520,6 +529,9 @@ pub(crate) struct StartCx {
     /// What the consumer judges the turn's cleanup evidence by, at its
     /// decode (X4 critical review).
     pub(crate) cutoffs: Cutoffs,
+    /// The turn's booked steer inputs (via-gaz): a `userMessage` item
+    /// recording one delivers it.
+    pub(crate) steers: Arc<Steers>,
 }
 
 /// How the consumer ended (x.3.2 X3 §5.4); the first outcome stays.
@@ -602,11 +614,47 @@ pub(crate) struct Registration {
     undecoded: watch::Sender<Note>,
 }
 
-/// A malformed message's evidence note (x.3.2 X3 fix r1 #4).
+/// A malformed message's evidence note (x.3.2 X3 fix r1 #4), kept by the
+/// consumer (an undecoded message) or by the driver (a malformed reply to
+/// its turn's own request, via-gaz r3 #10), whichever holds its [`Claim`].
 enum Note {
     Absent,
     Keeping,
     Kept(Option<String>),
+}
+
+/// The one right to keep the evidence of the malformed message that
+/// failed the generation, and to note where (X0 item 5: the first message
+/// only; via-gaz r4 (c)): only its holder keeps the bytes, takes the
+/// folder's note and publishes it; a message whose claim was refused keeps
+/// nothing. Dropped unsettled, its holder gone, the note is empty.
+#[must_use]
+pub(crate) struct Claim<'a>(&'a Registration);
+
+impl Claim<'_> {
+    /// Keeps `bytes` in `folder` as `what` (the first 64 KiB) and notes
+    /// where.
+    pub(crate) async fn keep_in(self, folder: &TurnFolder, bytes: &[u8], what: &str) {
+        folder.keep_undecoded(bytes, what).await;
+        self.noted(folder.take_undecoded());
+    }
+
+    /// Publishes `note`.
+    fn noted(self, note: Option<String>) {
+        self.0.undecoded.send_replace(Note::Kept(note));
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.undecoded.send_if_modified(|current| {
+            let keeping = matches!(current, Note::Keeping);
+            if keeping {
+                *current = Note::Kept(None);
+            }
+            keeping
+        });
+    }
 }
 
 impl Registration {
@@ -680,19 +728,21 @@ impl Registration {
         })
     }
 
-    /// Notes the malformed message's evidence: `Keeping` from `Absent`,
-    /// then `Kept` from `Keeping`; the first message's stays.
-    fn note(&self, note: Note) {
-        self.undecoded.send_if_modified(|current| {
-            let next = matches!(
-                (&*current, &note),
-                (Note::Absent, Note::Keeping) | (Note::Keeping, Note::Kept(_))
-            );
-            if next {
-                *current = note;
+    /// Claims the malformed message's evidence note, taken before the
+    /// failure it causes so the turn's end waits for the note: from
+    /// `Absent` only, the first message's; `None` once another's was
+    /// claimed.
+    pub(crate) fn claim(&self) -> Option<Claim<'_>> {
+        let claimed = self.undecoded.send_if_modified(|current| {
+            let absent = matches!(current, Note::Absent);
+            if absent {
+                *current = Note::Keeping;
             }
-            next
+            absent
         });
+        // Built only when claimed (never eagerly): a refused token's drop
+        // would settle the holder's note.
+        if claimed { Some(Claim(self)) } else { None }
     }
 
     /// The evidence note of the malformed message that failed the
@@ -842,7 +892,6 @@ impl Drop for Returned {
     fn drop(&mut self) {
         // Returning is no evidence the prefix was taken (x.3.2 X3 r7 #5).
         self.0.drained(Drained::ConsumerCancelled);
-        self.0.note(Note::Kept(None));
     }
 }
 
@@ -1819,10 +1868,15 @@ impl Normalizing {
     /// X0 item 5 steps 5 and 6, x.3.2 X3 §4.1: the generation fails
     /// `protocol` first, before any await; then the evidence goes to the
     /// turn the message names, else to the server folder, and its note to
-    /// the registration for the failure's report (fix r1 #4).
+    /// the registration for the failure's report (fix r1 #4), if this
+    /// message claimed it (via-gaz r4 (c)).
     async fn malformed(&mut self, owner: Owner, bytes: &[u8]) {
-        self.registration.note(Note::Keeping);
+        let registration = Arc::clone(&self.registration);
+        let claim = registration.claim();
         self.protocol(UNDECODED);
+        let Some(claim) = claim else {
+            return;
+        };
         let named = match owner {
             Owner::This => self
                 .held
@@ -1839,24 +1893,22 @@ impl Normalizing {
                 .unwrap_or_else(PoisonError::into_inner);
             folders.get(&turn).map(|folder| (Arc::clone(folder), what))
         });
-        let undecoded = match (owner, folder) {
+        match (owner, folder) {
             (Owner::This | Owner::Earlier(_), Some((folder, what))) => {
-                folder.keep_undecoded(bytes, what).await;
-                folder.take_undecoded()
+                claim.keep_in(&folder, bytes, what).await;
             }
-            (Owner::This | Owner::Earlier(_), None) => None,
+            (Owner::This | Owner::Earlier(_), None) => claim.noted(None),
             (Owner::Unknown | Owner::Thread, _) => {
                 self.evidence
                     .server
                     .keep(bytes, "the shared connection's message")
                     .await;
-                Some(format!(
+                claim.noted(Some(format!(
                     "{} bytes kept as the shared connection's evidence",
                     bytes.len()
-                ))
+                )));
             }
-        };
-        self.registration.note(Note::Kept(undecoded));
+        }
     }
 
     /// A decoded notification: the running turn's, or thread-level, is
@@ -1888,6 +1940,13 @@ impl Normalizing {
         {
             delivery.complete(self.tools_open());
             return;
+        }
+        // via-gaz: the vendor recorded a booked steer input in the turn.
+        if let Some((client, recorded)) = steered(notification, &held.cx.steers) {
+            let steers = Arc::clone(&held.cx.steers);
+            return self
+                .steered(delivery, &steers, (&client, recorded), (at, decoded_at))
+                .await;
         }
         let step = match held.normalizer.as_mut() {
             Some(normalizer) => normalizer.observe(notification, at),
@@ -1971,6 +2030,66 @@ impl Normalizing {
                     Some(retained) => self.late_terminal(&accepted, retained, at).await,
                 }
             }
+        }
+    }
+
+    /// via-gaz: the running turn's `userMessage` item recorded its steer
+    /// input `client` (`token`). It is delivered only once its valid
+    /// reply is in too (the two-fact rule): if the reply is not read yet,
+    /// the item waits for it, in decode order, until [`STEER_REPLY_WAIT`]
+    /// past its decode or the turn's seal. Delivered, its
+    /// `steer.delivered` goes out, and its caller learns whether it is on
+    /// the session channel in the seal's section, before the turn's end
+    /// can answer it; otherwise nothing goes out and a valid reply read
+    /// later finds it not recorded.
+    async fn steered(
+        &mut self,
+        delivery: &Arc<Delivery>,
+        steers: &Steers,
+        (client, (token, mut replied)): (&str, (u64, Replied)),
+        (at, decoded_at): (Instant, Instant),
+    ) {
+        let by = decoded_at + STEER_REPLY_WAIT;
+        while replied == Replied::Pending {
+            let changed = steers.changed();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            replied = steers.replied(client);
+            if replied != Replied::Pending {
+                break;
+            }
+            tokio::select! {
+                biased;
+                () = delivery.sealed.cancelled() => {
+                    steers.emitted(client, token, false);
+                    return;
+                }
+                () = &mut changed => replied = steers.replied(client),
+                () = tokio::time::sleep_until(by) => break,
+            }
+        }
+        if replied != Replied::Valid {
+            steers.emitted(client, token, false);
+            delivery.complete(self.tools_open());
+            return;
+        }
+        let accepted = self
+            .held
+            .as_ref()
+            .and_then(|held| held.accepted.clone())
+            .unwrap_or_default();
+        let observation = Observation::SteerDelivered {
+            delivery: SteerDelivery::Partial(STEER_SEMANTICS.into()),
+            token: SteerToken::new(token),
+        };
+        let last = Some(self.tools_open());
+        let sent = self
+            .output_then(delivery, &accepted, observation, (last, at), || {
+                steers.emitted(client, token, true);
+            })
+            .await;
+        if !sent {
+            steers.emitted(client, token, false);
         }
     }
 
@@ -2104,6 +2223,20 @@ impl Normalizing {
         observation: Observation,
         (last, at): (Option<bool>, Instant),
     ) -> bool {
+        self.output_then(delivery, turn, observation, (last, at), || {})
+            .await
+    }
+
+    /// [`Self::output`], running `then` once the item is sent, in the
+    /// seal's critical section.
+    async fn output_then(
+        &mut self,
+        delivery: &Arc<Delivery>,
+        turn: &str,
+        observation: Observation,
+        (last, at): (Option<bool>, Instant),
+        then: impl FnOnce(),
+    ) -> bool {
         let item = ObservationItem {
             at,
             vendor_turn: VendorTurnId::try_from(turn.to_owned()).ok(),
@@ -2128,7 +2261,7 @@ impl Normalizing {
                     self.sink.reserve(&item, self.stall_by.saturating_duration_since(Instant::now())),
                 ) => reserved.unwrap_or(Err(Undelivered::Stalled)),
             };
-            reserved.map(|reserved| delivery.send(reserved, item, last))
+            reserved.map(|reserved| delivery.send(reserved, item, (last, then)))
         };
         match sent {
             Ok(true) => {}
@@ -2143,6 +2276,29 @@ impl Normalizing {
         true
     }
 }
+
+/// via-gaz: the booked steer input whose record `notification` is (a
+/// `userMessage` item started with its client message ID), at its first
+/// record: its client message ID, token and what is known of its reply.
+fn steered(notification: &Notification, steers: &Steers) -> Option<(String, (u64, Replied))> {
+    let Notification::ItemStarted(event) = notification else {
+        return None;
+    };
+    if event.item.kind != ItemKind::UserMessage {
+        return None;
+    }
+    let client = event.item.client_id.as_deref()?;
+    steers
+        .recorded(client)
+        .map(|recorded| (client.to_owned(), recorded))
+}
+
+/// via-gaz: how long a recorded steer input waits for its reply in the
+/// turn's decode order, as a decline waits for its reply's write
+/// ([`DECLINE_DEADLINE`]). The vendor writes the reply as it queues the
+/// input, so it is normally read before the item; past this the input is
+/// not delivered.
+const STEER_REPLY_WAIT: std::time::Duration = DECLINE_DEADLINE;
 
 /// Releases a staged charge no entry took, when dropped.
 struct Unstage(Arc<Registration>);
@@ -2288,7 +2444,7 @@ mod tests {
     async fn send(delivery: &Delivery, sink: &ObservationSink, text: &str, last: bool) -> bool {
         let item = item(text);
         let reserved = sink.reserve(&item, Duration::from_secs(1)).await.unwrap();
-        delivery.send(reserved, item, last.then_some(false))
+        delivery.send(reserved, item, (last.then_some(false), || {}))
     }
 
     fn terminal() -> Retained {
@@ -2409,7 +2565,7 @@ mod tests {
                     biased;
                     () = delivery.sealed.cancelled() => false,
                     reserved = sink.reserve(&item, Duration::from_secs(10)) => {
-                        delivery.send(reserved.unwrap(), item, Some(false))
+                        delivery.send(reserved.unwrap(), item, (Some(false), || {}))
                     }
                 }
             }

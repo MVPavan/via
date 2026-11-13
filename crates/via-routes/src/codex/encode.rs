@@ -254,20 +254,46 @@ pub fn turn_start(
     })
 }
 
-/// `turn/steer` into the expected active turn (packet §3).
+/// `turn/steer` into the expected active turn (packet §3), under the
+/// client message ID the vendor echoes as the `clientId` of the
+/// `userMessage` item that records the input in the turn.
 pub fn turn_steer(
     id: ClientId,
-    thread_id: &str,
-    expected_turn_id: &str,
+    (thread_id, expected_turn_id): (&str, &str),
+    client_message_id: &str,
     text: &str,
 ) -> Result<Vec<u8>, EncodeError> {
     request(
         id,
         "turn/steer",
         &json!({"threadId": thread_id, "expectedTurnId": expected_turn_id,
+            "clientUserMessageId": client_message_id,
             "input": [{"type": "text", "text": text}]}),
     )
 }
+
+/// A `turn/steer` line's bytes beyond its escaped text: its members, a
+/// 20-digit request ID and client message ID, and its two IDs at
+/// [`crate::SHORT_FIELD_MAX`] bytes each, escaped at six bytes per byte.
+const STEER_OVERHEAD: usize = 256 + 2 * 6 * crate::SHORT_FIELD_MAX;
+
+/// The encoded bytes a `turn/steer` carrying `text` takes at most: the
+/// steer lane's charge for it (C2 §2 independent lanes).
+pub fn turn_steer_len(text: &str) -> usize {
+    crate::fake::escaped_text_len(text).saturating_add(STEER_OVERHEAD)
+}
+
+/// The most bytes a `turn/interrupt` line takes: its members and a
+/// 20-digit request ID, and its two IDs at [`crate::SHORT_FIELD_MAX`]
+/// bytes each, escaped at six bytes per byte. Its room in a driver's
+/// control budget is reserved from steer (C2 §2 independent lanes).
+pub const TURN_INTERRUPT_MAX: usize = 256 + 2 * 6 * crate::SHORT_FIELD_MAX;
+
+/// The most bytes a `thread/unsubscribe` line takes: its members and a
+/// 20-digit request ID, and its thread ID at [`crate::SHORT_FIELD_MAX`]
+/// bytes, escaped at six bytes per byte; reserved from steer as
+/// [`TURN_INTERRUPT_MAX`] is.
+pub const THREAD_UNSUBSCRIBE_MAX: usize = 256 + 6 * crate::SHORT_FIELD_MAX;
 
 /// `turn/interrupt` of one turn.
 pub fn turn_interrupt(

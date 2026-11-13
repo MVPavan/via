@@ -7,6 +7,7 @@
     "--output-format",
     "stream-json",
     "--verbose",
+    "--replay-user-messages",
     "--model",
     "claude-sonnet-5-5",
     "--session-id",

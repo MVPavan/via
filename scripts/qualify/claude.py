@@ -4,7 +4,7 @@
 Usage:
   scripts/qualify/claude.py --via target/release/via \
       --evidence scratchpad/qualify/claude-<run> [--model haiku] \
-      [--budget-usd 0.75] [--claude PATH]
+      [--budget-usd 0.75] [--claude PATH] [--cases NAME,...]
   scripts/qualify/claude.py --self-test
 
 Adapter design item 4 (docs/workstreams/rust-foundation/adapters/design.md,
@@ -19,11 +19,13 @@ per-case directories (packet §9); `summary.json` is written on every exit
 path and holds pass, fail, blocked or not_observable per case, the vendor
 versions observed and the reported cost.
 
-The run passes, and exits 0, only when every case passes, every daemon it
-started has stopped, the reported cost stayed within the cap, and every
-envelope reports one vendor version equal to `claude --version`. A pass
-adds that version to the adapter's CHECKED set
-(crates/via-adapters/src/claude/plan.rs). Infrastructure, authentication
+The run passes, and exits 0, only when every selected case passes, every
+daemon it started has stopped, the reported cost stayed within the cap, and
+every envelope reports one vendor version equal to `claude --version`. Only
+a pass of every case (no `--cases`, or all of them) adds that version to the
+adapter's CHECKED set (crates/via-adapters/src/claude/plan.rs); a subset
+pass (`--cases steer`) qualifies only those cases on that version, and
+`summary.json` says which (`qualification`). Infrastructure, authentication
 (outside the auth case), quota, budget or runner failure is `blocked`;
 a case nobody gives evidence for is `not_observable`; neither passes.
 Missing, partial or unverifiable evidence is never a pass: an inspection
@@ -70,6 +72,7 @@ at spawn, so it cannot carry each resume's remaining budget.
 Cases (packet §9 live rows):
   recipe_continuity     claude_live_recipe_continuity
   interrupt             claude_live_interrupt
+  steer                 claude_live_steer
   never_ask             claude_never_ask, live negative
   mcp_switches          claude_live_mcp_resume and the §4 switch table
   usage                 §3 usage scopes against the vendor's own transcript
@@ -128,8 +131,8 @@ the only bound this runner exercises.
 
 Phases, each a fresh daemon on the same state directory, since the mode and
 the inherited-configuration request are daemon configuration:
-  restricted            recipe_continuity, interrupt, never_ask, usage and
-                        mcp_switches' restricted launch
+  restricted            recipe_continuity, interrupt, steer, never_ask, usage
+                        and mcp_switches' restricted launch
   unrestricted          mcp_switches' default-request spawn and resume (the
                         owner's hooks run; accepted)
   unrestricted-mcp-off  mcp_switches' MCP-off launch
@@ -233,8 +236,10 @@ VALUE_FLAGS = {
 }
 # Recipe flags recorded by digest only: instructions, schemas, session IDs.
 DIGEST_FLAGS = {"--append-system-prompt", "--json-schema", "--session-id", "--resume"}
-CASES = ("recipe_continuity", "interrupt", "never_ask", "mcp_switches", "usage",
+CASES = ("recipe_continuity", "interrupt", "steer", "never_ask", "mcp_switches", "usage",
          "private_profile_auth")
+# The packet's steer semantics (§3, §5).
+STEER_SEMANTICS = "queued_after_current_tool"
 TERMINAL = {"completed", "failed", "cancelled", "unknown"}
 SOCKET_MAX = 107
 ANCHOR_SOCKET_TAIL = len("/anchors/") + 32 + len(".sock")
@@ -692,6 +697,7 @@ def self_test():
         (ticks_from_uptime("10000 1\n", 100), 1000000),
         (ticks_from_uptime("1e4 1\n", 100), None),
     ]
+    cases.extend(steer_self_test())
     for state in ('completed', 'failed', 'cancelled', 'unknown'):
         reply = {'state': state}
         rc = 0 if state == 'completed' else 3
@@ -704,6 +710,99 @@ def self_test():
         else:
             cases.append((False, True))
     return [{"got": got, "want": want} for got, want in cases if got != want]
+
+
+def steer_self_test():
+    """`steer_scan` on the record shapes 2.1.319 writes, and on broken ones."""
+    mark = "STEERAB12CD"
+    say = f"Also include the word {mark} in your final reply."
+
+    def rec(**fields):
+        return json.dumps(fields)
+
+    def asst(ident, stop, text=None, tool=False):
+        content = ([{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"c": 1}}]
+                   if tool else [{"type": "text", "text": text}])
+        return rec(type="assistant", message={"id": ident, "stop_reason": stop,
+                                              "content": content})
+
+    prompt = rec(type="user", message={"role": "user", "content": [{"type": "text",
+                                                                    "text": "go"}]})
+    merged = [prompt, asst("m1", "tool_use", tool=True),
+              rec(type="queue-operation", operation="enqueue", content=say),
+              rec(type="user", message={"role": "user", "content": [
+                  {"type": "tool_result", "tool_use_id": "t1"}]}),
+              rec(type="attachment", attachment={"type": "queued_command", "prompt": say}),
+              rec(type="queue-operation", operation="remove", reason="absorbed_mid_turn",
+                  commandUuid="u", content=say),
+              asst("m2", "end_turn", f"DONE {mark}")]
+    plain = [prompt, asst("m1", "end_turn", "essay")]
+    absorbed = rec(type="queue-operation", operation="remove", reason="absorbed_mid_turn",
+                   commandUuid="u", content=say)
+    steered = rec(type="user", message={"role": "user", "content": say})
+    scan = steer_scan
+    return [
+        ({k: scan(merged, mark, f"DONE {mark}")[k] for k in
+          ("absorbed", "absorbed_after_end", "marker_records", "baseline", "vendor_turns",
+           "after_end", "incomplete", "terminal_matches")},
+         {"absorbed": 1, "absorbed_after_end": 0, "marker_records": 2, "baseline": 1,
+          "vendor_turns": 1, "after_end": 0, "incomplete": 0, "terminal_matches": True}),
+        (steer_usable(scan(merged, mark, f"DONE {mark}")), True),
+        # Another execution after the turn's end, finished or not.
+        (scan([*plain, asst("m9", "tool_use", tool=True)], mark, "essay")["after_end"], 1),
+        # R3-C: an identical repeated snapshot of the ending message is no
+        # other execution and adds no text; distinct blocks still join.
+        ({k: scan([*plain, asst("m1", "end_turn", "essay")], mark, "essay")[k]
+          for k in ("after_end", "vendor_turns", "terminal_matches")},
+         {"after_end": 0, "vendor_turns": 1, "terminal_matches": True}),
+        (scan([prompt, asst("m1", None, "ab"), asst("m1", "end_turn", "cd")], mark,
+              "abcd")["terminal_matches"], True),
+        # R3-B: an absorption after the turn's end contradicts a merge into
+        # it; one with no ending message to order it against is unusable.
+        ({k: scan([*plain, absorbed], mark, "essay")[k]
+          for k in ("absorbed", "absorbed_after_end", "terminal_matches")},
+         {"absorbed": 0, "absorbed_after_end": 1, "terminal_matches": True}),
+        (steer_usable(scan([prompt, asst("m1", "tool_use", tool=True), absorbed], mark,
+                           f"DONE {mark}")), False),
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", content=say)], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", commandUuid="u",
+                           content=[say])], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="queue-operation", content=say)], mark)["incomplete"], 1),
+        # N4: s3 observes only from the steer's own record after the
+        # prompt: an empty transcript, or output with no steer record, or a
+        # steer record with no prompt before it, is no boundary.
+        (s3_boundary(scan([], mark)), False),
+        (s3_boundary(scan([*plain, asst("m3", "end_turn", "more")], mark)), False),
+        (s3_boundary(scan([steered, asst("m3", "end_turn", "x")], mark)), False),
+        (s3_boundary(scan([*plain, steered], mark)), True),
+        # A malformed prompt is no baseline: the evidence is incomplete.
+        ({k: scan([rec(type="user", message={}), steered], mark)[k]
+          for k in ("baseline", "incomplete")},
+         {"baseline": 0, "incomplete": 1}),
+        # A queued steer dequeued as a prompt of its own, no output after it.
+        ({k: scan([*plain, rec(type="user", message={"role": "user", "content": say})],
+                  mark)[k] for k in ("marker_records", "after_marker", "absorbed")},
+         {"marker_records": 1, "after_marker": 0, "absorbed": 0}),
+        (scan([*plain, prompt.replace("go", say), asst("m3", "end_turn", "x")],
+              mark)["after_marker"], 1),
+        # Incomplete evidence: never a pass.
+        (scan([*plain, "not json"], mark)["incomplete"], 1),
+        (scan([*plain, "7"], mark)["incomplete"], 1),
+        (scan([*plain, rec(kind="x")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="assistant")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="user", message="x")], mark)["incomplete"], 1),
+        (scan([*plain, rec(type="assistant", message={"id": 3, "content": []})],
+              mark)["incomplete"], 1),
+        (scan(plain, mark, "another text")["terminal_matches"], False),
+        (scan([prompt], mark, "essay")["terminal_matches"], False),
+        # A removal for other input, or with another reason, is no merge.
+        (scan([*plain, rec(type="queue-operation", operation="remove",
+                           reason="absorbed_mid_turn", content="other")], mark)["absorbed"], 0),
+        (scan([*plain, rec(type="queue-operation", operation="remove", reason="cancelled",
+                           content=say)], mark)["absorbed"], 0),
+    ]
 
 
 # --- vendor transcript ------------------------------------------------------------
@@ -1669,7 +1768,7 @@ def check_launch(case, label, launches, *, mode, session, first, mcp_off=False,
                    "--effort": effort, "--max-turns": max_turns}
     wrong = {flag: values.get(flag) for flag, want in want_values.items()
              if values.get(flag) != want}
-    presence = {"-p": True, "--verbose": True,
+    presence = {"-p": True, "--verbose": True, "--replay-user-messages": True,
                 "--restricted": mode == "restricted", "--strict-mcp-config": mcp_off,
                 "--session-id": first, "--resume": not first,
                 "--append-system-prompt": instructions is not None,
@@ -1968,6 +2067,349 @@ def case_interrupt(run, case):
                and "AFTER" in t2["final_text"]
                and t2["vendor_session_id"] == envelope["vendor_session_id"])
     check_launch(case, "t2", launches, mode="restricted", session=session, first=False)
+    run.snapshot(case, "after", tags=(tag,))
+
+
+def steer_events(run, case, label, turn):
+    """The turn's event types, and whether one `steer.delivered` precedes `turn.ended`."""
+    types = [event["type"] for event in run.events(case, label, turn)]
+    delivered = [i for i, t in enumerate(types) if t == "steer.delivered"]
+    ended = types.index("turn.ended") if "turn.ended" in types else None
+    return types, delivered, ended
+
+
+def launches_gone(case, name, sampler):
+    states = [alive(l["pid"], l["start_ticks"]) for l in sampler.launches]
+    if sampler.error:
+        case.not_observable(name, f"launch sampling failed: {sampler.error}")
+    elif None in states:
+        case.not_observable(name, f"a launch was unreadable: {states}")
+    else:
+        case.check(name, bool(states) and not any(states), {"launches": len(states)})
+
+
+def steer_scan(lines, marker, final_text=None):
+    """Vendor-turn evidence from one session's transcript lines, counts
+    only (never text kept):
+    - `absorbed`: `queue-operation` records with `operation:"remove"`,
+      `reason:"absorbed_mid_turn"` whose content holds `marker`, before the
+      first ending message: Claude merged the steer into the running turn
+      (2.1.319; the record's `commandUuid` is VIA's steer uuid, which the
+      runner never sees);
+    - `absorbed_after_end`: such removals after the first ending message,
+      which contradicts a merge into the turn that ended;
+    - `marker_records`: records holding `marker` that took the steer: that
+      queue removal, a `queued_command` attachment, or a user record (the
+      steer dequeued as a prompt of its own);
+    - `baseline`: valid prompt records (`is_prompt`, no `prompt_problem`)
+      before the first marker record, the turn's own input that the steer
+      follows; a malformed one counts as `incomplete`;
+    - `vendor_turns`: distinct assistant messages that ended a turn
+      (`stop_reason:"end_turn"`);
+    - `after_marker`: assistant messages after the first marker record;
+    - `after_end`: assistant messages, other than the ending one, after the
+      first `end_turn` message: another execution, finished or not;
+    - `terminal_matches`: the ending message's text equals `final_text`
+      (None when `final_text` is None); a record repeating a snapshot of a
+      message already seen adds no text;
+    - `incomplete`: records the scan cannot interpret: an unparsable line,
+      a non-object record, a record without a string type, a queue record
+      without a string operation, an `absorbed_mid_turn` removal without a
+      string `commandUuid` and `content`, a user or assistant record
+      without a message object, an assistant message without a string id
+      or a content list. Any makes the evidence incomplete, never a pass."""
+    found = {"absorbed": 0, "absorbed_after_end": 0, "marker_records": 0, "baseline": 0,
+             "incomplete": 0}
+    ended, after_marker, after_end, texts, snapshots = [], set(), set(), {}, set()
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            found["incomplete"] += 1
+            continue
+        if not isinstance(entry, dict) or not isinstance(entry.get("type"), str):
+            found["incomplete"] += 1
+            continue
+        if entry.get("isSidechain"):
+            continue
+        kind = entry["type"]
+        if kind == "queue-operation":
+            if not isinstance(entry.get("operation"), str):
+                found["incomplete"] += 1
+            elif entry["operation"] == "remove" and entry.get("reason") == "absorbed_mid_turn":
+                content = entry.get("content")
+                if not (isinstance(entry.get("commandUuid"), str) and isinstance(content, str)):
+                    found["incomplete"] += 1
+                elif marker in content:
+                    found["absorbed_after_end" if ended else "absorbed"] += 1
+                    found["marker_records"] += 1
+            continue
+        if kind == "attachment":
+            attachment = entry.get("attachment")
+            if (isinstance(attachment, dict) and attachment.get("type") == "queued_command"
+                    and marker in json.dumps(attachment.get("prompt"))):
+                found["marker_records"] += 1
+            continue
+        if kind not in ("user", "assistant"):
+            continue
+        message = entry.get("message")
+        if not isinstance(message, dict):
+            found["incomplete"] += 1
+            continue
+        if kind == "user":
+            if marker in json.dumps(message.get("content")):
+                found["marker_records"] += 1
+            elif not found["marker_records"] and is_prompt(entry):
+                found["incomplete" if prompt_problem(entry) else "baseline"] += 1
+            continue
+        ident, content = message.get("id"), message.get("content")
+        if not isinstance(ident, str) or not isinstance(content, list):
+            found["incomplete"] += 1
+            continue
+        if found["marker_records"]:
+            after_marker.add(ident)
+        if ended and ident != ended[0]:
+            after_end.add(ident)
+        if message.get("stop_reason") == "end_turn" and ident not in ended:
+            ended.append(ident)
+        snapshot = (ident, json.dumps(content, sort_keys=True))
+        if snapshot in snapshots:
+            continue
+        snapshots.add(snapshot)
+        texts.setdefault(ident, []).extend(
+            part["text"] for part in content
+            if isinstance(part, dict) and part.get("type") == "text"
+            and isinstance(part.get("text"), str))
+    terminal = "".join(texts.get(ended[0], [])) if ended else None
+    return {**found, "vendor_turns": len(ended), "after_marker": len(after_marker),
+            "after_end": len(after_end),
+            "terminal_matches": None if final_text is None else (
+                terminal is not None and terminal.strip() == final_text.strip())}
+
+
+def steer_usable(found):
+    """Whether a scan is evidence at all: present, every record
+    interpreted and, for a completed turn, its ending message's text the
+    envelope's final text (so an absorption is ordered against it)."""
+    return (found is not None and not found["incomplete"]
+            and found["terminal_matches"] is not False)
+
+
+def s3_boundary(found):
+    """s3's observation boundary: the steer's own record, after the turn's
+    prompt. Without it, no assistant output after the steer proves
+    nothing (an empty transcript has none)."""
+    return found["marker_records"] >= 1 and found["baseline"] >= 1
+
+
+def steer_evidence(run, case, label, envelope, marker):
+    """`steer_scan` of the envelope's session, recorded as evidence, or
+    None (with a not_observable check) when it is not `steer_usable`."""
+    path = vendor_transcript(run, envelope["vendor_session_id"])
+    final = envelope["final_text"] if envelope["state"] == "completed" else None
+    found = None
+    if path is not None:
+        with open(path) as file:
+            found = steer_scan(file, marker, final)
+    write_json(case.dir / f"{label}-transcript.json", found)
+    if not steer_usable(found):
+        case.not_observable(f"{label}: vendor transcript", f"missing or incomplete: {found}")
+        return None
+    return found
+
+
+def steer_reply(run, case, label, session, marker, results, key=None):
+    """`via steer` with the case's text; (rc, reply, error) into `results`."""
+    extra = () if key is None else ("--op-key", key)
+    results[label] = run.via_call(
+        case.dir, label, "steer", session, "--text",
+        f"Also include the word {marker} in your final reply.", *extra, "--json",
+        timeout=200, handle=run.handles[session])
+
+
+def await_bash(run, case, label, session):
+    """Polls status until Bash runs in the session's turn, or it ended."""
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline and not INTERRUPTED:
+        status = run.status(case, label, session)
+        if status["progress"] is not None and "Bash" in status["progress"]["running_tools"]:
+            return True
+        if status["turns"][-1]["state"] in TERMINAL:
+            return False
+        time.sleep(0.5)
+    return False
+
+
+def spawn_background(run, case, label, ws, prompt):
+    """A background spawn; its receipt, or None with a failed check."""
+    run.budget_guard()
+    run.latch_pending(case, label)
+    _, receipt, err = run.via_call(
+        case.dir, f"{label}-receipt", "spawn", "--json", "--harness", "claude", "--model",
+        run.model, "--cwd", str(ws), "--wall-ms", "240000", "--background", "--prompt", prompt)
+    if receipt is None:
+        case.check(f"{label}: spawn accepted", False, err)
+        return None
+    conform(receipt, "spawn receipt", f"{label} receipt")
+    run.keep_handle(case, receipt)
+    return receipt
+
+
+def settle(run, case, label, receipt, sampler):
+    """The turn's envelope, accounted; Blocked when there is none."""
+    _, envelope, err = run.via_call(case.dir, f"{label}-envelope", "wait", receipt["turn"],
+                                    "--timeout-ms", str(TURN_WAIT_S * 1000), "--json",
+                                    timeout=TURN_WAIT_S + 30)
+    launches_gone(case, f"{label}: Claude launch gone as the turn ends", sampler)
+    write_json(case.dir / f"{label}-launches.json", sampler.launches)
+    if envelope is None:
+        raise Blocked(f"{label}: no envelope within {TURN_WAIT_S} s ({err})")
+    envelope = conform(envelope, "envelope", f"{label} envelope")
+    run.account(case, label, envelope)
+    if sampler.error:
+        case.not_observable(f"{label}: one Claude launch observed",
+                            f"launch sampling failed: {sampler.error}")
+    else:
+        check_launch(case, label, sampler.launches, mode="restricted",
+                     session=receipt["session_id"], first=True)
+    return envelope
+
+
+def steer_error(reply):
+    """The C1 error's `data` of a failed `via steer`, or {}."""
+    return ((reply[2] or {}).get("data") or {}) if reply[0] != 0 else {}
+
+
+def case_steer(run, case):
+    """Steer by a mid-turn user message, taken only while a tool runs and
+    delivered on its replay (packet §5, §9 claude_live_steer). Every part
+    counts vendor turns and late-turn output in the vendor's transcript,
+    not only VIA's view and the processes.
+    s1: a steer while a foreground Bash call runs is merged at the step
+    boundary after it: delivered before the turn's result, one
+    `steer.delivered` before `turn.ended`, the final text carries its
+    marker, one vendor turn.
+    s2: a steer during a tool-free answer is `not_steerable` (or
+    `no_active_turn` once the turn ended): nothing is written, so the marker
+    is nowhere in the transcript, one vendor turn.
+    s3: a steer queued during a Bash call, then cancel: the cancel is
+    acknowledged, which means the interrupt's receipt passed VIA's check
+    that `still_queued` lists at most the unreplayed steer (the runner sees
+    no raw vendor output); the steer is `not_delivered`; no assistant
+    output follows the steer in the transcript (no turn of its own did
+    work), observed only from the steer's own record after the turn's
+    prompt (else not_observable)."""
+    ws = case.dir / "ws"
+    ws.mkdir()
+    tag = "via-qualify-" + secrets.token_hex(4)
+    marker = "STEER" + secrets.token_hex(3).upper()
+    run.snapshot(case, "before", tags=(tag,))
+    bash = ("Use the Bash tool to run exactly this command in the foreground (not in the "
+            f"background) and wait for it to finish: python3 -c 'import time; tag = \"{tag}\"; "
+            "time.sleep({secs})'\nThen reply DONE, and follow any further instruction you "
+            "receive.")
+    results = {}
+    # s1: merged into the running turn.
+    with LaunchSampler(run) as sampler:
+        receipt = spawn_background(run, case, "s1", ws, bash.format(secs=15))
+        if receipt is None:
+            return
+        session = receipt["session_id"]
+        running = await_bash(run, case, "s1-status-running", session)
+        case.check("s1: Bash observed running before the steer", running)
+        steer_reply(run, case, "s1-steer", session, marker, results, key="s1")
+        envelope = settle(run, case, "s1", receipt, sampler)
+    rc, steered, steer_err = results["s1-steer"]
+    case.check("s1: steer delivered with the packet's semantics", rc == 0
+               and isinstance(steered, dict) and steered.get("delivery") == STEER_SEMANTICS
+               and steered.get("turn") == receipt["turn"],
+               {"rc": rc, "reply": steered, "error": steer_err})
+    completed(case, "s1", envelope)
+    case.check("s1: final text carries the steer's marker",
+               isinstance(envelope["final_text"], str) and marker in envelope["final_text"])
+    types, delivered, ended = steer_events(run, case, "s1-events", receipt["turn"])
+    case.check("s1: one steer.delivered before turn.ended", len(delivered) == 1
+               and ended is not None and delivered[0] < ended, types)
+    found = steer_evidence(run, case, "s1", envelope, marker)
+    if found is not None:
+        case.check("s1: Claude absorbed the steer mid-turn (queue removal "
+                   "`absorbed_mid_turn` holding the marker, before the turn's end)",
+                   found["absorbed"] == 1 and found["absorbed_after_end"] == 0, found)
+        case.check("s1: one vendor turn, no execution after it",
+                   found["vendor_turns"] == 1 and found["after_end"] == 0, found)
+    # s2: no tool running.
+    with LaunchSampler(run) as sampler:
+        receipt = spawn_background(run, case, "s2", ws,
+                                   "Use no tools. Write a 700-word essay about rivers.")
+        if receipt is None:
+            return
+        session = receipt["session_id"]
+        time.sleep(4)
+        steer_reply(run, case, "s2-steer", session, marker, results)
+        envelope = settle(run, case, "s2", receipt, sampler)
+    data = steer_error(results["s2-steer"])
+    refused = data.get("kind") == "steer_failed" and data.get("reason") == "not_steerable"
+    case.check("s2: steer refused, nothing written",
+               (refused and data.get("delivery") == "none")
+               or data.get("kind") == "no_active_turn",
+               {"rc": results["s2-steer"][0], "error": results["s2-steer"][2]})
+    if data.get("kind") == "no_active_turn":
+        case.not_observable("s2: refused not_steerable while the answer streams",
+                            "the steer came after the turn ended")
+    else:
+        case.check("s2: refused not_steerable while the answer streams", refused, data)
+    completed(case, "s2", envelope)
+    case.check("s2: final text without the steer's marker",
+               isinstance(envelope["final_text"], str)
+               and marker not in envelope["final_text"])
+    types, delivered, _ = steer_events(run, case, "s2-events", receipt["turn"])
+    case.check("s2: no steer.delivered", not delivered, types)
+    found = steer_evidence(run, case, "s2", envelope, marker)
+    if found is not None:
+        case.check("s2: one vendor turn, no execution after it, the steer nowhere",
+                   found["vendor_turns"] == 1 and found["after_end"] == 0
+                   and found["marker_records"] == 0, found)
+    # s3: cancel with a queued steer.
+    with LaunchSampler(run) as sampler:
+        receipt = spawn_background(run, case, "s3", ws, bash.format(secs=60))
+        if receipt is None:
+            return
+        session = receipt["session_id"]
+        running = await_bash(run, case, "s3-status-running", session)
+        case.check("s3: Bash observed running before the steer", running)
+        steering = threading.Thread(target=steer_reply,
+                                    args=(run, case, "s3-steer", session, marker, results))
+        steering.start()
+        time.sleep(3)
+        rc, cancel, _ = run.via_call(case.dir, "s3-cancel", "cancel", session, "--wait",
+                                     "--json", timeout=150, handle=run.handles[session])
+        steering.join(timeout=200)
+        envelope = settle(run, case, "s3", receipt, sampler)
+    if rc != 0 or cancel is None or "s3-steer" not in results:
+        raise Blocked(f"s3: cancel --wait (rc {rc}) or the steer did not return")
+    conform(cancel, "cancel reply", "s3 cancel reply")
+    data = steer_error(results["s3-steer"])
+    case.check("s3: queued steer not_delivered, delivery uncertain",
+               data.get("kind") == "steer_failed" and data.get("reason") == "not_delivered"
+               and data.get("delivery") == "uncertain",
+               {"rc": results["s3-steer"][0], "reply": results["s3-steer"][1],
+                "error": results["s3-steer"][2]})
+    cancel_info = envelope["cancel"]
+    case.check("s3: turn cancelled, cancel acknowledged (receipt passed the still_queued check)",
+               envelope["state"] == "cancelled" and cancel_info is not None
+               and cancel_info["outcome"] == "acknowledged",
+               {"state": envelope["state"], "cancel": cancel_info,
+                "failure": envelope["failure"]})
+    types, delivered, _ = steer_events(run, case, "s3-events", receipt["turn"])
+    case.check("s3: no steer.delivered", not delivered, types)
+    found = steer_evidence(run, case, "s3", envelope, marker)
+    if found is not None and not s3_boundary(found):
+        case.not_observable("s3: no assistant output after the steer",
+                            f"no steer record after the prompt in the transcript: {found}")
+    elif found is not None:
+        case.check("s3: no assistant output after the steer (a turn of its own for it, "
+                   "if begun, produced nothing)", found["after_marker"] == 0
+                   and found["absorbed"] == 0 and found["absorbed_after_end"] == 0, found)
     run.snapshot(case, "after", tags=(tag,))
 
 
@@ -2397,21 +2839,35 @@ def execute(run, cases, info):
     run.prepare()
     print(f"claude --version: {info['claude_version_cli']}; via: {info['via_version']}; "
           f"model {run.model}; budget {run.budget} USD", flush=True)
-    recipe, interrupt, never_ask, mcp, usage, auth = cases
-    home = auth.dir / "home"
-    home.mkdir(mode=0o700)
-    phase(run, "restricted", {"restricted": True}, None, [
-        (recipe, lambda: case_recipe_continuity(run, recipe)),
-        (interrupt, lambda: case_interrupt(run, interrupt)),
-        (never_ask, lambda: case_never_ask(run, never_ask)),
-        (mcp, lambda: case_mcp_restricted(run, mcp)),
-        (usage, lambda: case_usage(run, usage, getattr(recipe, "usage_inputs", []))),
-    ])
-    phase(run, "unrestricted", {}, None, [(mcp, lambda: case_mcp_unrestricted(run, mcp))])
-    phase(run, "unrestricted-mcp-off", {"inherit": {"mcp_servers": False}}, None,
-          [(mcp, lambda: case_mcp_off(run, mcp))])
-    phase(run, "empty-home", {"restricted": True}, home,
-          [(auth, lambda: case_private_profile(run, auth))])
+    # `--cases` selects; a phase with no selected case starts no daemon.
+    by = {case.name: case for case in cases}
+
+    def steps(*entries):
+        return [(by[name], body) for name, body in entries if name in by]
+
+    def run_phase(name, config, home, entries):
+        if entries:
+            phase(run, name, config, home, entries)
+
+    recipe = by.get("recipe_continuity")
+    home = None
+    if "private_profile_auth" in by:
+        home = by["private_profile_auth"].dir / "home"
+        home.mkdir(mode=0o700)
+    run_phase("restricted", {"restricted": True}, None, steps(
+        ("recipe_continuity", lambda: case_recipe_continuity(run, by["recipe_continuity"])),
+        ("interrupt", lambda: case_interrupt(run, by["interrupt"])),
+        ("steer", lambda: case_steer(run, by["steer"])),
+        ("never_ask", lambda: case_never_ask(run, by["never_ask"])),
+        ("mcp_switches", lambda: case_mcp_restricted(run, by["mcp_switches"])),
+        ("usage", lambda: case_usage(run, by["usage"], getattr(recipe, "usage_inputs", []))),
+    ))
+    run_phase("unrestricted", {}, None, steps(
+        ("mcp_switches", lambda: case_mcp_unrestricted(run, by["mcp_switches"]))))
+    run_phase("unrestricted-mcp-off", {"inherit": {"mcp_servers": False}}, None, steps(
+        ("mcp_switches", lambda: case_mcp_off(run, by["mcp_switches"]))))
+    run_phase("empty-home", {"restricted": True}, home, steps(
+        ("private_profile_auth", lambda: case_private_profile(run, by["private_profile_auth"]))))
 
 
 def cleanup(run, cases, info):
@@ -2444,6 +2900,9 @@ def main():
     parser.add_argument("--budget-usd", type=positive_usd, default=0.75)
     parser.add_argument("--claude", default=shutil.which("claude"),
                         help="Claude Code executable (default: `claude` on PATH)")
+    parser.add_argument("--cases", default=",".join(CASES),
+                        help="comma-separated cases to run (default: all); the summary "
+                             "passes only when every selected case passes")
     parser.add_argument("--self-test", action="store_true",
                         help="check offline parser and terminal-result cases, then exit")
     args = parser.parse_args()
@@ -2453,6 +2912,12 @@ def main():
         return 0 if not failures else 1
     if not args.via or not args.evidence:
         parser.error("--via and --evidence are required")
+    selected = [name for name in args.cases.split(",") if name]
+    unknown = [name for name in selected if name not in CASES]
+    if unknown or not selected or len(set(selected)) != len(selected):
+        parser.error(f"--cases takes distinct names from {', '.join(CASES)}")
+    # Run order follows CASES, whatever the order given.
+    selected = [name for name in CASES if name in selected]
     args.evidence = args.evidence.resolve()
     if "scratchpad" not in args.evidence.parts:
         parser.error("--evidence must be under a scratchpad/ directory")
@@ -2469,7 +2934,8 @@ def main():
     run, cases = None, []
     try:
         run = Run(args)
-        cases = [Case(run, name) for name in CASES]
+        info["cases_selected"] = selected
+        cases = [Case(run, name) for name in selected]
         execute(run, cases, info)
     except BaseException as error:  # the summary is written on every exit path
         info["runner_error"] = f"{type(error).__name__}: {error}"
@@ -2527,7 +2993,7 @@ def verdict(run, cases, info, evidence):
     blocked = ("runner_error" in info or bool(info.get("cleanup_errors")) or bool(interrupted)
                or run.accounting_failed is not None or run.daemon_unverified is not None)
     passed = (stopped and version_ok and within_budget and not blocked
-              and len(records) == len(CASES)
+              and len(records) == len(info.get("cases_selected", CASES))
               and all(record["result"] == "pass" for record in records))
     summary = {
         **info, "ended_at": utc_now(), "interrupted": interrupted,
@@ -2541,10 +3007,15 @@ def verdict(run, cases, info, evidence):
                         "rt" if run.runtime.parent == evidence else str(run.runtime)),
         "daemons": run.daemons, "daemons_stopped": stopped,
         "daemon_unverified": run.daemon_unverified, "excluded": EXCLUDED,
-        "checked_rule": "pass only when every case passes, every daemon stopped, the cost "
-                        "stayed under the cap and every envelope reports the one version "
-                        "`claude --version` gives; fail, blocked and not_observable never "
-                        "pass",
+        "checked_rule": "pass only when every selected case passes, every daemon stopped, "
+                        "the cost stayed under the cap and every envelope reports the one "
+                        "version `claude --version` gives; fail, blocked and not_observable "
+                        "never pass; only a pass of every case qualifies the version for "
+                        "CHECKED",
+        "qualification": ("full: every case; a pass qualifies the version for CHECKED"
+                          if list(info.get("cases_selected", CASES)) == list(CASES) else
+                          "subset: a pass qualifies only the selected cases on this version, "
+                          "not the version for CHECKED"),
         "result": "pass" if passed else "blocked" if blocked else "not_passed",
         "cases": [{"case": r["case"], "result": r["result"], "reason": r["reason"],
                    "evidence": r["evidence"]} for r in records],

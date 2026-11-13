@@ -1,5 +1,5 @@
 {
-  "source": "Codex re-probe c2 (steer during a running tool), 0.159.2, 2026-09-30; model/list reply spliced from re-probe cat (3 of 8 rows, descriptions neutralized); thread/start sandbox echo and turn/start sandboxPolicy adapted from the recorded read-only bound to dangerFullAccess (full, the only bound VIA admits); the stale steer's expected id is synthetic; the idle steer after the terminal dropped; the run ends at VIA's stdin close (await_eof) after its last close, as the probe closed stdin at the end of the run (exit 0 recorded)",
+  "source": "Codex re-probe c2 (steer during a running tool), 0.159.2, 2026-09-30; model/list reply spliced from re-probe cat (3 of 8 rows, descriptions neutralized); thread/start sandbox echo and turn/start sandboxPolicy adapted from the recorded read-only bound to dangerFullAccess (full, the only bound VIA admits); the stale steer's expected id is synthetic (VIA refuses it before any write); the steered userMessage item's clientId set to VIA's clientUserMessageId; the idle steer after the terminal dropped; the run ends at VIA's stdin close (await_eof) after its last close, as the probe closed stdin at the end of the run (exit 0 recorded)",
   "harness": "codex",
   "launches": 1,
   "launch_checkpoints": {
@@ -45,15 +45,15 @@
       "steer": [
         {
           "after": "tool_started",
-          "text": "Also include token VIA_STEER_159 in your final answer.",
-          "expected_vendor_turn": null,
-          "result": "injected"
-        },
-        {
-          "after": "tool_started",
           "text": "Ignore this stale input.",
           "expected_vendor_turn": "019a0000-0000-7000-8000-000000200009",
           "result": "turn_mismatch"
+        },
+        {
+          "after": "tool_started",
+          "text": "Also include token VIA_STEER_159 in your final answer.",
+          "expected_vendor_turn": null,
+          "result": "queued_after_current_tool"
         }
       ],
       "expect": {
@@ -105,7 +105,7 @@
           "progress",
           {
             "kind": "steer.delivered",
-            "delivery": "injected"
+            "delivery": "queued_after_current_tool"
           },
           "final_text",
           {
@@ -134,7 +134,7 @@
           "final_text"
         ],
         "unasserted": [],
-        "notes": "turn/steer with the active turn's id returns {turnId} equal to it: Injected, one steer.delivered, and no second turn/start (vendors/codex.md §3 Steer). A steer whose expected vendor turn is stale gets -32600 `expected active turn id ... but found ...`, mapped from that text to turn_mismatch (C1 §3.4; vendors/codex.md §3: every refusal is -32600, so the mapping uses the operation, the expected id and the message). expected_vendor_turn null means the driver's own active turn id. The steer text appears as a userMessage item and is not final text."
+        "notes": "turn/steer with the active turn's id and VIA's clientUserMessageId returns {turnId} equal to it: the input is queued, and Codex takes it after the running tool, recording it as a userMessage item whose clientId is that id. The reply and that item together are the delivery: partial queued_after_current_tool, one steer.delivered, and no second turn/start (vendors/codex.md §3 Steer). The stale steer, sent first while the tool runs, names a vendor turn other than the accepted one: turn_mismatch before any write (C1 §3.4); the vendor's own -32600 `expected active turn id ... but found ...` maps to the same kind. expected_vendor_turn null means the driver's own active turn id. The steer text appears as a userMessage item and is not final text."
       }
     }
   ]

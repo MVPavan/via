@@ -15,6 +15,7 @@ mod driver_tests;
 mod launch;
 mod normalize;
 mod plan;
+mod steer;
 #[cfg(test)]
 mod tests;
 
@@ -38,6 +39,7 @@ use crate::plan::{
 pub(crate) use driver::{CodexSession, connection_id, run_turn};
 use launch::ServerRecipe;
 use normalize::DiscoveredModel;
+pub(crate) use plan::steer_support;
 
 /// The harness this adapter serves, a [`crate::HARNESSES`] name.
 pub(crate) const HARNESS: &str = "codex";

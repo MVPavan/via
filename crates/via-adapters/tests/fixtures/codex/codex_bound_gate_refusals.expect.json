@@ -28,6 +28,10 @@
       "refusal": "missing_capability:steer"
     },
     {
+      "require": "steer:partial",
+      "refusal": null
+    },
+    {
       "require": "cancel",
       "refusal": null
     },
@@ -55,7 +59,8 @@
           "support": "native"
         },
         "steer": {
-          "support": "unsupported"
+          "support": "partial",
+          "semantics": "queued_after_current_tool"
         },
         "cancel": {
           "support": "native"

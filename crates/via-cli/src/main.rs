@@ -418,9 +418,17 @@ struct SteerArgs {
     /// Input to send to the running turn
     #[arg(long)]
     text: String,
+    /// Steer only if turn N is the running one; otherwise nothing is sent
+    #[arg(long, value_name = "N")]
+    expect_turn: Option<u32>,
     /// Key that makes a retried steer return the original outcome
     #[arg(long, value_name = "KEY")]
     op_key: Option<String>,
+    /// Give up waiting for the answer after this many milliseconds (default
+    /// 30000); the input stays with the turn, and a repeat under the same
+    /// --op-key returns its outcome
+    #[arg(long, value_name = "MS")]
+    timeout_ms: Option<u64>,
     #[command(flatten)]
     handle: HandleArgs,
     /// Print JSON even on a terminal
@@ -783,11 +791,16 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         }
         Command::Steer(args) => {
             let handle = args.handle.read(false)?;
-            let mut params = json!({"session":args.session,"text":args.text,"handle":handle});
-            if let Some(key) = args.op_key {
-                params["op_key"] = Value::String(key);
-            }
-            client::call("steer", &params, true, Output::new(View::Other, args.json))
+            let params = steer_params(&args, &handle);
+            // The bound is the client's own read deadline, never a param.
+            let bound = Duration::from_millis(args.timeout_ms.unwrap_or(30_000).max(1));
+            client::call_within(
+                "steer",
+                &params,
+                true,
+                Output::new(View::Other, args.json),
+                bound,
+            )
         }
         Command::Cancel(args) => cancel(&args),
         Command::Close(args) => close(args),
@@ -1204,9 +1217,39 @@ impl Drop for Interrupt {
 /// Read bound of `cancel --wait`, whose reply waits for the turn's terminal.
 const CANCEL_WAIT_READ: Duration = Duration::from_hours(24);
 
+/// The `steer` request's params from its flags.
+fn steer_params(args: &SteerArgs, handle: &str) -> Value {
+    let mut params = json!({"session":args.session,"text":args.text,"handle":handle});
+    if let Some(turn) = args.expect_turn {
+        params["expect_turn"] = json!(turn);
+    }
+    if let Some(key) = &args.op_key {
+        params["op_key"] = Value::String(key.clone());
+    }
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `--expect-turn` reaches the request; without it the field is absent.
+    #[test]
+    fn steer_forwards_expect_turn() {
+        let parse = |extra: &[&str]| {
+            let mut line = vec!["via", "steer", "s_x", "--text", "t"];
+            line.extend_from_slice(extra);
+            match Cli::try_parse_from(line).map(|cli| cli.command) {
+                Ok(Command::Steer(args)) => steer_params(&args, "h_y"),
+                _ => panic!("steer did not parse"),
+            }
+        };
+        let guarded = parse(&["--expect-turn", "3", "--op-key", "k"]);
+        assert_eq!(guarded["expect_turn"], json!(3));
+        assert_eq!(guarded["op_key"], json!("k"));
+        assert_eq!(guarded["handle"], json!("h_y"));
+        assert!(parse(&[]).get("expect_turn").is_none());
+    }
 
     #[test]
     fn envelope_exit_three_covers_exactly_c1_failed_cancelled_unknown() {

@@ -6,8 +6,10 @@
 //! handshake, a protocol contradiction, a tracking overflow) stops the
 //! vendor with the AD19 order (the interrupt, then stdin EOF after its
 //! result, then S1's close) and ends the turn with that cause, never a
-//! resend.
+//! resend. Steer (packet §5) rides the turn's steer lane: Route writes and
+//! pairs each input, and its `steer.delivered` goes out in decode order.
 
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::{mpsc, oneshot, watch};
@@ -21,13 +23,14 @@ use crate::driver::turn::{
     merge_stops, ordered,
 };
 use crate::driver::{
-    Active, DriverState, ForceWatch, Reservation, Retiring, SessionDriver, TurnCx, TurnSpec, latch,
-    lock, rejected,
+    Active, DriverState, ForceWatch, Reservation, Retiring, SessionDriver, SteerEmissions,
+    SteerTurn, TurnCx, TurnSpec, latch, lock, rejected,
 };
 use crate::harness::Harness;
 use crate::instance::Incompatibility;
 use crate::observation::{
-    AdapterError, Observation, ObservationItem, TurnEnd, TurnEvidence, VendorTerminal,
+    AdapterError, Observation, ObservationItem, SteerDelivery, SteerToken, TurnEnd, TurnEvidence,
+    VendorTerminal,
 };
 use crate::plan::{Category, InheritState, ParamSizes, Refusal, RefusalKind, TurnParams, Warning};
 use crate::runtime::cleanup;
@@ -35,10 +38,11 @@ use crate::{
     AcceptanceToken, Deadline, DriverFailure, DriverHealth, ProcessOwner, RouteError, RouteFailure,
     StartRejected, StopCause, StopOrder, StopWatch,
 };
-use via_routes::StopSources;
 use via_routes::claude::{
-    ClaudeItem, ClaudeRoute, ClaudeRouteResult, ClaudeStart, ClaudeTurn, Message,
+    ClaudeItem, ClaudeRoute, ClaudeRouteResult, ClaudeStart, ClaudeTurn, Message, steer_fence,
+    steer_line_len,
 };
+use via_routes::{SteerRequest, StopSources};
 
 /// The warning a session-cumulative cost lower than the session's last
 /// one gives (packet §5: an unexpected counter reset warns and keeps the
@@ -95,19 +99,28 @@ pub(crate) async fn run_turn(
         Err(end) => return *end,
     };
     process.capacity = capacity;
-    let (steer, _unused) = via_routes::steer::steer_lane(str::len);
+    let (steer, steer_rx) = via_routes::steer::steer_lane(steer_line_len);
     let (close, close_rx) = watch::channel(None);
     let (abort, abort_rx) = watch::channel(None);
     let (done, retiring) = watch::channel(Retiring::Running);
+    let active = Active::new(turn, steer, close);
+    // C2 §2: the turn's end, by any path, answers every steer still
+    // waiting on it.
+    let steer_turn = SteerTurn(Arc::clone(&active.emissions));
     {
         let mut state = driver.state();
-        state.active = Some(Active::new(turn, steer, close));
+        state.active = Some(active);
         state.retiring = Some(retiring);
     }
     // Route reads ahead up to its own bound; one item waits here.
     let (hop, hop_rx) = mpsc::channel::<via_routes::Decoded<ClaudeItem>>(1);
     let hop = via_routes::Hop::new(hop, activity.decode_watermark());
-    let (end, end_rx) = oneshot::channel();
+    // C2 §2: the fence's owner, held for the turn's life, withdraws a
+    // steer write not yet started, at once, when dropped by any path,
+    // `run_turn`'s drop included. Bound after `steer_turn`, so dropped
+    // before it: the withdrawn steer's caller, answered when `steer_turn`
+    // drops, learns nothing was written.
+    let ((end, end_rx), (_fence, fence)) = (oneshot::channel(), steer_fence());
     driver.tracker.spawn(turn_task(TurnTask {
         route: ClaudeRoute::new(Arc::clone(&driver.runtime)),
         process,
@@ -116,7 +129,7 @@ pub(crate) async fn run_turn(
         signals: (wall, force.clone(), stop),
         stops: (close_rx, abort_rx),
         cancel: driver.cancel.clone(),
-        end,
+        end: (end, (steer_rx, fence)),
         reservation,
         state: Arc::clone(&driver.state),
         health: Arc::clone(&driver.health),
@@ -137,6 +150,8 @@ pub(crate) async fn run_turn(
         terminal: None,
         saw_result: false,
         version_recorded: false,
+        steers: Arc::clone(&steer_turn.0),
+        emitting: Vec::new(),
     };
     let cutoff = Deadline::at(wall.instant() + CLEANUP_ALLOWANCE);
     let mut abandonment = Abandonment(Some(&driver.health));
@@ -329,6 +344,10 @@ struct Delivery<'a> {
     /// A `result` reached the normalizer.
     saw_result: bool,
     version_recorded: bool,
+    /// The turn's steer callers awaiting their observation's emission.
+    steers: Arc<SteerEmissions>,
+    /// The tokens of the `steer.delivered` items being delivered.
+    emitting: Vec<u64>,
 }
 
 impl Normalize for Delivery<'_> {
@@ -344,6 +363,25 @@ impl Normalize for Delivery<'_> {
             ClaudeItem::InterruptSent(id) => {
                 self.normalizer.interrupt_sent(id);
                 return Vec::new();
+            }
+            ClaudeItem::SteerWritten => {
+                self.normalizer.steer_written();
+                return Vec::new();
+            }
+            // Route paired Claude's replay with the steer of this token.
+            ClaudeItem::SteerDelivered(token) => {
+                self.normalizer.steer_delivered();
+                self.emitting.push(token);
+                return vec![ObservationItem {
+                    at,
+                    vendor_turn: None,
+                    observation: Observation::SteerDelivered {
+                        delivery: SteerDelivery::Partial(Cow::Borrowed(
+                            super::plan::STEER_SEMANTICS,
+                        )),
+                        token: SteerToken::new(token),
+                    },
+                }];
             }
             // Route wrote the decline whole: only now is it reported and
             // its call's denial suppressed (Q9).
@@ -373,7 +411,14 @@ impl Normalize for Delivery<'_> {
             .collect()
     }
 
-    fn emitted(&mut self, _delivered: bool) {}
+    /// Each steer whose `steer.delivered` the last items carried learns
+    /// whether that observation is on the session channel (C2
+    /// `SteerInput.token`).
+    fn emitted(&mut self, delivered: bool) {
+        for token in self.emitting.drain(..) {
+            self.steers.answer(token, delivered);
+        }
+    }
 }
 
 impl Delivery<'_> {
@@ -672,7 +717,11 @@ struct TurnTask {
         watch::Receiver<Option<StopOrder>>,
     ),
     cancel: CancellationToken,
-    end: oneshot::Sender<ClaudeTurn>,
+    /// Where the turn's end goes, and its steer lane's requests.
+    end: (
+        oneshot::Sender<ClaudeTurn>,
+        (mpsc::Receiver<SteerRequest>, via_routes::claude::SteerFence),
+    ),
     reservation: Reservation,
     state: Arc<Mutex<DriverState>>,
     health: Arc<watch::Sender<DriverHealth>>,
@@ -692,7 +741,7 @@ async fn turn_task(task: TurnTask) {
         signals: (wall, force, core_stop),
         stops: (close, abort),
         cancel,
-        end,
+        end: (end, steer),
         reservation,
         state,
         health,
@@ -724,7 +773,7 @@ async fn turn_task(task: TurnTask) {
         start,
         hop,
         (wall, force, (merged_rx, sources)),
-        routed,
+        (routed, steer),
     );
     let relay = async {
         let Ok(turn_result) = routed_rx.await else {

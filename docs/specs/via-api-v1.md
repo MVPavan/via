@@ -278,7 +278,9 @@ running adapter's version at that turn's `turn.started` commit.
 
 ### 3.4 `steer` — input into the active turn
 
-CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K]`
+CLI: `via steer <session> --text "…" [--expect-turn N] [--op-key K] [--timeout-ms MS]`
+(`--timeout-ms`, default 30000, bounds only the CLI's wait for the reply and
+is not sent; past it the CLI exits 4 and the steer proceeds in the daemon.)
 
 Result: `{turn, delivery}`; `delivery` is `injected` or the declared partial
 semantics (§4.1). Steer on an idle session is `no_active_turn`; a steer
@@ -288,12 +290,16 @@ follows the commit of its `steer.delivered` event; if that commit fails, the
 reply is `store_error`, never success. A steer reaches
 only the turn it selected: if that turn ends before the input is admitted,
 the steer is `turn_mismatch` or `no_active_turn` and no successor receives
-it (C2 `SteerInput.turn`). Errors: `unsupported_verb` (`data.verb:"steer"`),
+it (C2 `SteerInput.turn`). One route exception (owner, 2026-11-13): on
+`claude-cli` a steer that misses its turn can make Claude start a vendor turn
+of its own; VIA stops it on reading the turn's result and answers
+`not_delivered` (C2 A3, Claude packet). Errors: `unsupported_verb` (`data.verb:"steer"`),
 `no_active_turn`, `turn_mismatch`, `invalid_handle`, `admission_refused`
 (`data.reason:"control_lane_full"`: the session's control lane is full and
 nothing was written, C2 §2), and `steer_failed`: `data.reason` `not_steerable`
-with `data.delivery:"none"` (the vendor refused steer in the turn's current
-phase), `not_delivered` with `data.delivery:"uncertain"` (writing the input
+with `data.delivery:"none"` (the turn cannot take a steer now: the vendor
+refused it, or the route takes no input in the turn's current phase or form,
+per its packet), `not_delivered` with `data.delivery:"uncertain"` (writing the input
 began but the vendor never acknowledged it; or, for a keyed steer, the
 daemon-generated outcome of an intent whose owner ended without recording
 one, as above), or `not_recorded` with
@@ -1062,8 +1068,8 @@ queued cancellation whose retry commits stays `cancelled`.
 ### 8.1 Request errors (JSON-RPC `error`, stable `code` and `data.kind`)
 
 ```json
-{"jsonrpc":"2.0","id":7,"error":{"code":-32006,"message":"steer is unsupported on route claude-cli",
- "data":{"kind":"unsupported_verb","verb":"steer","harness":"claude","route":"claude-cli"}}}
+{"jsonrpc":"2.0","id":7,"error":{"code":-32006,"message":"steer is unsupported on route opencode-serve",
+ "data":{"kind":"unsupported_verb","verb":"steer","harness":"opencode","route":"opencode-serve"}}}
 ```
 
 | Code | `kind` | When |
@@ -1176,5 +1182,5 @@ approval.
 | P11 | server key vs per-turn bound | reviewed §Decisions rule; Codex key excludes bound and mixed-bound operation is qualified (`via-5lr.3.4`); OpenCode shares one owned server for all of VIA (one namespace; launch key = namespace plus launch-settings hash) |
 | P12 | live recovery gate | `unknown` everywhere in v1; alternative: enable Codex rejoin after the socket-transport probe (D9) |
 | P13 | version rule | Version rule: every vendor version is supported; refused only on demonstrated handshake breakage; `untested` warns until the maintainers' check (owner OD1, 2026-09-30, superseding the 2026-09-26 P13 approval). Exception (owner, 2026-10-06): `opencode-serve` runs only versions in its `checked` set and refuses any other at its handshake, before the server is published (`handshake_refused`), because one server carries every OpenCode session and an unchecked version's protocol and behaviour are unqualified (`vendors/opencode.md` §12) |
-| Q6 | Claude steer semantics | resolved `unsupported`; busy input can merge into a running result, so no steer input is written |
+| Q6 | Claude steer semantics | resolved `partial: queued_after_current_tool` (via-1l3): admitted only while a tool call runs, since busy input written at any other time can merge into the result or start a turn of its own; otherwise `not_steerable` and nothing is written (C2 A3) |
 | Q7 | Channel sizes (C2 A1 limits) | as written, fixed; disk and WAL thresholds are daemon config (runtime §8) |
