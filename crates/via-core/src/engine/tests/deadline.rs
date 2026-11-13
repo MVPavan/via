@@ -919,7 +919,9 @@ mod barriers {
 
     use serde_json::json;
 
-    use super::super::{FAILPOINT_TOKEN, child, fail_first, open, pause_first, run};
+    use super::super::{
+        FAILPOINT_TOKEN, child, dispatch, fail_first, open, pause_first, resume_raw, run,
+    };
     use super::{
         DEADLINE, HANDLE, RETRY, Still, assert_expired, dispatching, marker, open_root, paused,
         queued, queued_child, root_id, spawning, swept, until_queued, yields,
@@ -935,6 +937,16 @@ mod barriers {
     const EXPIRY: &str = "store.commit.tree_expiry";
     /// The failpoints' poll of a release file, on the clock.
     const POLL: std::time::Duration = std::time::Duration::from_millis(5);
+    /// Core's pause before a same-sequence retry (design §7.2 rows 7, 9).
+    const RETRY_BEFORE: &str = "core.retry.before";
+    /// A writer that finds the session head held acknowledges here.
+    const CONTENDED: &str = "core.head.contended";
+
+    /// Arms `point`'s `occurrence` with `action` in `dir`.
+    fn arm(dir: &Path, point: &str, occurrence: u64, action: &str) {
+        let command = json!({"token":FAILPOINT_TOKEN,"occurrence":occurrence,"action":action});
+        std::fs::write(dir.join(format!("{point}.json")), command.to_string()).unwrap();
+    }
 
     /// Holds Store's writer at its next read, made here, until [`unhold`];
     /// that read's occurrence. Requests sent meanwhile wait behind it.
@@ -1109,6 +1121,139 @@ mod barriers {
             );
             tokio::time::advance(RETRY).await;
             super::spin_until(|| engine.trees.live() == 0).await;
+            still.release().await;
+        });
+    }
+
+    /// Fix round 2 R6 (runtime §7.2 row 9): an expiry write that did not
+    /// commit is retried holding the session head, with the same record. A
+    /// resume of the same session sent while the retry is paused blocks on
+    /// the head (`core.head.contended`) and goes on only once the expiry is
+    /// durable, when Store refuses it after the deadline; the expiry's
+    /// `turn.ended` takes the first attempt's sequence, right after
+    /// `turn.queued`.
+    #[test]
+    fn an_expiry_retry_holds_the_head_against_a_contending_writer() {
+        let Some(root_dir) =
+            child("deadline::barriers::an_expiry_retry_holds_the_head_against_a_contending_writer")
+        else {
+            return;
+        };
+        let points = fail_first(&root_dir, EXPIRY);
+        arm(&points, RETRY_BEFORE, 1, "pause");
+        arm(&points, CONTENDED, 1, "fail_io");
+        paused(async {
+            let still = Still::hold();
+            let engine = open(&root_dir);
+            let (root, opened) = open_root(&engine, DEADLINE).await;
+            let session = queued_child(&engine, &root).await;
+            tokio::time::advance(DEADLINE).await;
+            marker(&points, format!("{RETRY_BEFORE}.1.ack")).await;
+            let contender = {
+                let engine = Arc::clone(&engine);
+                let session = session.clone();
+                tokio::spawn(async move {
+                    let (params, raw) = resume_raw(&session, None);
+                    engine.resume(params, &raw).await
+                })
+            };
+            marker(&points, format!("{CONTENDED}.1.ack")).await;
+            yields(100).await;
+            assert!(!contender.is_finished(), "the resume waits for the head");
+            assert_eq!(queued(&engine, &root).await, 1, "the retry is paused");
+            release(&points, RETRY_BEFORE, 1);
+            tokio::time::advance(POLL).await;
+            let error = contender.await.unwrap().err().unwrap();
+            assert_eq!(
+                (error.kind, &error.data()["deadline_at"]),
+                ("tree_deadline_passed", &opened["deadline_at"]),
+            );
+            assert_expired(&engine, &root, &session).await;
+            assert!(!engine.store_failed());
+            let failure = engine.store_failure_status().unwrap();
+            assert_eq!(failure["scope"], "turn", "{failure}");
+            swept(&engine).await;
+            still.release().await;
+        });
+    }
+
+    /// Fix round 2 N1: a failed settlement read is retried after a backoff,
+    /// not left for a later resolution. The tree's last turn ends, the
+    /// timer's read of its settlement fails, and no resolution follows: the
+    /// retried read disarms the timer long before the deadline.
+    #[test]
+    fn a_failed_final_settlement_read_is_retried_and_disarms_the_timer() {
+        let Some(root_dir) = child(
+            "deadline::barriers::a_failed_final_settlement_read_is_retried_and_disarms_the_timer",
+        ) else {
+            return;
+        };
+        let _points = super::super::wake::counted(&root_dir, &[]);
+        paused(async {
+            let still = Still::hold();
+            let engine = open(&root_dir);
+            let (root, _) = open_root(&engine, DEADLINE).await;
+            let reads = engine.store.read_count();
+            let session = queued_child(&engine, &root).await;
+            // The timer's first read, at its start, found the turn queued.
+            super::spin_until(|| engine.store.read_count() > reads).await;
+            yields(100).await;
+            assert_eq!(engine.trees.live(), 1);
+            engine.faults.settled_unread.store(1, Ordering::Release);
+            // The turn's natural end (its launch fails) wakes the timer,
+            // whose settlement read fails.
+            dispatch(&engine, &session).await;
+            super::spin_until(|| engine.faults.settled_unread.load(Ordering::Acquire) == 0).await;
+            yields(100).await;
+            assert_eq!(engine.trees.live(), 1, "the failed read kept the timer");
+            tokio::time::advance(RETRY).await;
+            super::spin_until(|| engine.trees.live() == 0).await;
+            assert_eq!(queued(&engine, &root).await, 0);
+            still.release().await;
+        });
+    }
+
+    /// Fix round 2 N2: final shutdown that begins while the timer's expiry
+    /// write is in Store lets that write finish and observes its outcome,
+    /// so the session head stays true: the closure pass then force-closes
+    /// the session, `session.closed` after the expiry's `turn.ended`.
+    #[test]
+    fn shutdown_during_an_expiry_write_lets_it_finish_before_the_force_close() {
+        let Some(root_dir) = child(
+            "deadline::barriers::shutdown_during_an_expiry_write_lets_it_finish_before_the_force_close",
+        ) else {
+            return;
+        };
+        let points = pause_first(&root_dir, EXPIRY);
+        paused(async {
+            let still = Still::hold();
+            let engine = open(&root_dir);
+            let (root, _) = open_root(&engine, DEADLINE).await;
+            let session = queued_child(&engine, &root).await;
+            tokio::time::advance(DEADLINE).await;
+            marker(&points, format!("{EXPIRY}.1.ack")).await;
+            crate::engine::lock(&engine.force_sessions).replace(vec![session.clone()]);
+            let stopping = {
+                let engine = Arc::clone(&engine);
+                tokio::spawn(async move { super::super::shutdown(&engine).await })
+            };
+            super::spin_until(|| engine.cancel.is_cancelled()).await;
+            yields(100).await;
+            release(&points, EXPIRY, 1);
+            tokio::time::advance(POLL).await;
+            let report = stopping.await.unwrap();
+            assert!(
+                !report.store_failed
+                    && report.unclosed_sessions == 0
+                    && report.unresolved_turns == 0,
+                "{report:?}"
+            );
+            assert_eq!(
+                super::super::event_types(&engine, &session).await,
+                ["turn.queued", "turn.ended", "session.closed"]
+            );
+            let envelope = super::super::stored_envelope(&engine, &session, 1).await;
+            assert_eq!(envelope["failure"]["class"], "deadline_tree", "{envelope}");
             still.release().await;
         });
     }

@@ -13,7 +13,7 @@ use via_store::{
     DeadlineClock, EXPIRY_STOPPED, RootId, SessionTree, StoreClient, StoreError, TerminalRecord,
 };
 
-use super::journal::Head;
+use super::journal::{self, Head};
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
 use super::queue::{Backoff, Claim, QueuedOutcome, Slot};
 use super::resolve::{Queueing, SubmitFailed};
@@ -212,14 +212,22 @@ impl Engine {
         ));
     }
 
-    /// Whether the tree of `root` has no queued or running turn: a read
-    /// that fails says it has.
-    async fn tree_settled(&self, root: &RootId) -> bool {
-        match self.store.public().root_status(root).await {
-            Ok(Some(status)) => status.queued_turns == 0 && status.running_turns == 0,
-            Ok(None) => true,
-            Err(_) => false,
+    /// Whether the tree of `root` has no queued or running turn; a read
+    /// that fails is an error, not unfinished work: the timer retries it.
+    async fn tree_settled(&self, root: &RootId) -> Result<bool, StoreError> {
+        #[cfg(test)]
+        if self
+            .faults
+            .settled_unread
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err(StoreError::WriterLost);
         }
+        let status = self.store.public().root_status(root).await?;
+        Ok(status.is_none_or(|status| status.queued_turns == 0 && status.running_turns == 0))
     }
 
     /// The timer's sweep of the tree of `root` at its deadline (ownership
@@ -230,16 +238,19 @@ impl Engine {
     /// failed read, are retried after a backoff; the sweep repeats until
     /// Store names none. Store refuses receipts after the deadline, so the
     /// tree gains no new queued turn meanwhile. Under force or the latch
-    /// nothing is written: their paths settle the queue.
-    async fn sweep(&self, root: &RootId) {
+    /// nothing is written: their paths settle the queue. Final shutdown
+    /// (`cancel`) is honoured only between operations: an expiry the sweep
+    /// owns, its Store write included, finishes and its outcome is observed,
+    /// so the session head stays true for the force path.
+    async fn sweep(&self, root: &RootId, cancel: &via_adapters::CancellationToken) {
         let mut backoff = Backoff::new();
-        while self.grant() {
+        while self.grant() && !cancel.is_cancelled() {
             let mut busy = false;
             match self.store.tree_expirable(root).await {
                 Ok(rows) if rows.is_empty() => return,
                 Ok(rows) => {
                     for (session, turn) in rows {
-                        if !self.grant() {
+                        if !self.grant() || cancel.is_cancelled() {
                             return;
                         }
                         let taken = self
@@ -260,7 +271,11 @@ impl Engine {
                 Err(_) => busy = true,
             }
             if busy {
-                tokio::time::sleep(backoff.next()).await;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    () = tokio::time::sleep(backoff.next()) => {}
+                }
             } else {
                 backoff.reset();
             }
@@ -270,9 +285,10 @@ impl Engine {
     /// Commits `turn`, taken `Cancelling{expiry}`, `failed(deadline_tree)`
     /// (design §7.2 row 9's policy): a failed read writes nothing and rolls
     /// the claim back for a later attempt; a commit that did not happen is
-    /// retried once at the same sequence, and a failed retry escalates; an
-    /// uncertain one latches. A stop intent Store found rolls the claim
-    /// back: the stop's owner settles the turn.
+    /// retried once, holding the head, with the same record
+    /// ([`commit_expiry`]), and a failed retry escalates; an uncertain one
+    /// latches. A stop intent Store found rolls the claim back: the stop's
+    /// owner settles the turn.
     pub(super) async fn expire_owned(
         &self,
         slot: &Slot,
@@ -284,60 +300,53 @@ impl Engine {
             return Expiry::Unread;
         };
         let scope = FailureScope::Turn(session, turn);
-        let mut retried = false;
-        loop {
-            let error =
-                match commit_expiry(&self.store, &slot.head, (session, turn), &queueing).await {
-                    Ok(()) => {
-                        self.expired(slot, session, turn);
-                        if retried {
-                            // The retry committed: the first attempt's failure
-                            // is scoped to the turn.
-                            self.store_failure(
-                                FailureSite::QueuedCancel,
-                                WriteOutcome::NotCommitted,
-                                scope,
-                            )
-                            .finish()
-                            .await;
-                        }
-                        return Expiry::Done;
-                    }
-                    Err(error) if error.stopped() => {
-                        slot.cancel_failed(turn, QueuedOutcome::NotCommitted);
-                        return Expiry::Done;
-                    }
-                    Err(error) => error,
-                };
-            let outcome = error.outcome();
-            if outcome == WriteOutcome::NotCommitted && !retried {
-                retried = true;
-                continue;
+        let (committed, retried) =
+            commit_expiry(&self.store, &slot.head, (session, turn), &queueing, true).await;
+        let error = match committed {
+            Ok(()) => {
+                self.expired(slot, session, turn);
+                None
             }
-            let site = if retried {
-                FailureSite::Resolution
-            } else {
-                FailureSite::QueuedCancel
-            };
-            let latching = self.store_failure(site, outcome, scope);
-            let latched = latching.latches();
-            if latched {
-                self.unresolved.fail(session, turn, TurnState::Queued);
+            Err(error) if error.stopped() => {
+                slot.cancel_failed(turn, QueuedOutcome::NotCommitted);
+                None
             }
-            slot.cancel_failed(
-                turn,
-                if outcome == WriteOutcome::NotCommitted {
-                    QueuedOutcome::NotCommitted
-                } else {
-                    QueuedOutcome::Uncertain
-                },
-            );
-            latching.finish().await;
-            return if latched {
-                Expiry::Latched
+            Err(error) => Some(error),
+        };
+        let Some(error) = error else {
+            if retried {
+                // The retry settled it: the first attempt's failure is
+                // scoped to the turn.
+                self.store_failure(FailureSite::QueuedCancel, WriteOutcome::NotCommitted, scope)
+                    .finish()
+                    .await;
+            }
+            return Expiry::Done;
+        };
+        let outcome = error.outcome();
+        let site = if retried {
+            FailureSite::Resolution
+        } else {
+            FailureSite::QueuedCancel
+        };
+        let latching = self.store_failure(site, outcome, scope);
+        let latched = latching.latches();
+        if latched {
+            self.unresolved.fail(session, turn, TurnState::Queued);
+        }
+        slot.cancel_failed(
+            turn,
+            if outcome == WriteOutcome::NotCommitted {
+                QueuedOutcome::NotCommitted
             } else {
-                Expiry::Done
-            };
+                QueuedOutcome::Uncertain
+            },
+        );
+        latching.finish().await;
+        if latched {
+            Expiry::Latched
+        } else {
+            Expiry::Done
         }
     }
 
@@ -367,8 +376,9 @@ impl Engine {
                 .map_err(|_| format!("store_error: {}", crate::ApiError::STORE.kind))?,
         };
         let slot = self.slot_for(session);
-        commit_expiry(&self.store, &slot.head, (session, turn), &queueing)
+        commit_expiry(&self.store, &slot.head, (session, turn), &queueing, false)
             .await
+            .0
             .map_err(|error| {
                 format!(
                     "store_error: queued turn {session}/{} could not expire: {error}",
@@ -414,7 +424,9 @@ pub(super) fn clamped(mut terminal: Terminal, clamped: bool) -> Terminal {
 /// turns from Store. Before that, after its start and each resolution, it
 /// reads whether the tree is settled, and is disarmed when it is and no
 /// receipt touched it since the read began; a receipt after the disarm
-/// arms a new one. It ends at final shutdown.
+/// arms a new one. A failed read is retried after a capped backoff, not
+/// left for the next resolution. It ends at final shutdown, which a sweep
+/// honours between its operations.
 async fn tree_timer(
     engine: Weak<Engine>,
     root: RootId,
@@ -424,32 +436,40 @@ async fn tree_timer(
         tokio::sync::watch::Receiver<u64>,
     ),
 ) {
+    let mut backoff = Backoff::new();
     loop {
-        {
+        let unread = {
             let Some(engine) = engine.upgrade() else {
                 return;
             };
             if let Some(touched) = lock(&engine.trees.timers).get_mut(&root) {
                 *touched = false;
             }
-            if engine.tree_settled(&root).await {
-                let mut timers = lock(&engine.trees.timers);
-                if timers.get(&root) == Some(&false) {
-                    timers.remove(&root);
-                    return;
+            match engine.tree_settled(&root).await {
+                Ok(settled) => {
+                    let mut timers = lock(&engine.trees.timers);
+                    if settled && timers.get(&root) == Some(&false) {
+                        timers.remove(&root);
+                        return;
+                    }
+                    backoff.reset();
+                    None
                 }
+                Err(_) => Some(backoff.next()),
             }
-        }
+        };
+        let reread = async {
+            match unread {
+                Some(delay) => tokio::time::sleep(delay).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => break,
             () = tokio::time::sleep_until(at) => {
                 if let Some(engine) = engine.upgrade() {
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => {}
-                        () = engine.sweep(&root) => {}
-                    }
+                    engine.sweep(&root, &cancel).await;
                 }
                 break;
             }
@@ -458,6 +478,7 @@ async fn tree_timer(
                     break;
                 }
             }
+            () = reread => {}
         }
     }
     if let Some(engine) = engine.upgrade() {
@@ -468,17 +489,23 @@ async fn tree_timer(
 /// Commits `turn` of `session` `failed(deadline_tree)`, `cancel: null`,
 /// with its notice and no submission (ownership §6.3), holding the session
 /// head: it advances by one on a commit and is re-read after an uncertain
-/// one.
+/// one. With `retry`, a first attempt known not committed is retried once
+/// with the same record and sequence, the head held across both attempts
+/// so no other writer takes the sequence in between (design §7.2 row 9, as
+/// [`journal::commit_terminal_with`]); test builds can pause before the
+/// retry at `core.retry.before`. Returns the outcome and whether it
+/// retried.
 async fn commit_expiry(
     store: &StoreClient,
     head: &Head,
     (session, turn): (&SessionId, TurnNumber),
     queueing: &Queueing,
-) -> Result<(), SubmitFailed> {
-    let head = head
-        .lock(store, session)
-        .await
-        .map_err(SubmitFailed::Head)?;
+    retry: bool,
+) -> (Result<(), SubmitFailed>, bool) {
+    let head = match head.lock(store, session).await {
+        Ok(head) => head,
+        Err(error) => return (Err(SubmitFailed::Head(error)), false),
+    };
     let ended_seq = head.next();
     let at = rfc3339(SystemTime::now());
     let terminal = Terminal {
@@ -510,8 +537,10 @@ async fn commit_expiry(
             cancel: None,
         },
     }
-    .to_value()
-    .map_err(|_| SubmitFailed::Encode)?;
+    .to_value();
+    let Ok(event) = event else {
+        return (Err(SubmitFailed::Encode), false);
+    };
     let timestamps = Timestamps {
         queued_at: queueing.queued_at.clone(),
         submitted_at: None,
@@ -531,38 +560,57 @@ async fn commit_expiry(
         Usage::UNAVAILABLE,
         (None, None, &queueing.plan),
     );
-    let envelope = serde_json::to_value(&envelope).map_err(|_| SubmitFailed::Encode)?;
+    let Ok(envelope) = serde_json::to_value(&envelope) else {
+        return (Err(SubmitFailed::Encode), false);
+    };
     let notice = tree::notice(&queueing.plan.frozen, &envelope);
-    let committed = store
-        .commit_tree_expiry(TerminalRecord {
-            session_id: session.clone(),
-            turn,
-            envelope,
-            event,
-            steps: Vec::new(),
-            link_released: false,
-            notice,
-        })
-        .await;
+    let record = TerminalRecord {
+        session_id: session.clone(),
+        turn,
+        envelope,
+        event,
+        steps: Vec::new(),
+        link_released: false,
+        notice,
+    };
+    let again = retry.then(|| journal::duplicate(&record));
+    let mut committed = store.commit_tree_expiry(record).await;
+    let mut retried = false;
+    if let (Err(error), Some(record)) = (&committed, again)
+        && !journal::may_have_committed(error)
+        && !matches!(error, StoreError::Corrupt(_))
+        && !is_stopped(error)
+    {
+        // The first attempt rolled back; the retry holds the same head.
+        #[cfg(feature = "test-failpoints")]
+        let _ = via_store::failpoint::hit_async("core.retry.before").await;
+        retried = true;
+        committed = store.commit_tree_expiry(record).await;
+    }
     match committed {
         Ok(()) => {
             head.committed(1);
-            Ok(())
+            (Ok(()), retried)
         }
         Err(error) => {
             if WriteOutcome::of(&error).head_unknown() {
                 head.lost();
             }
-            Err(SubmitFailed::Commit(error))
+            (Err(SubmitFailed::Commit(error)), retried)
         }
     }
+}
+
+/// Store found a durable stop intent holding the turn (ownership §6.3).
+fn is_stopped(error: &StoreError) -> bool {
+    matches!(error, StoreError::Refused(reason) if *reason == EXPIRY_STOPPED)
 }
 
 impl SubmitFailed {
     /// A durable stop intent holds the turn: nothing was written and it is
     /// not a Store failure (ownership §6.3).
     fn stopped(&self) -> bool {
-        matches!(self, Self::Commit(StoreError::Refused(reason)) if *reason == EXPIRY_STOPPED)
+        matches!(self, Self::Commit(error) if is_stopped(error))
     }
 }
 

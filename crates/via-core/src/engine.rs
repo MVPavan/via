@@ -201,6 +201,8 @@ struct Faults {
     hold_cancel_read: AtomicBool,
     /// This many cancellation reads of the queued turn fail.
     cancel_read_fails: AtomicUsize,
+    /// This many tree settlement reads of a deadline timer fail.
+    settled_unread: AtomicUsize,
     /// The next closing cancellation waits for `release` before `admission`.
     hold_before_close: AtomicBool,
     /// The next receipt commit waits for `release` first, holding `admission`.
