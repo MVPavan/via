@@ -53,10 +53,12 @@ impl Escapee {
     pub(crate) fn stop(self) -> Result<(), String> {
         let raw = i32::try_from(self.pid).map_err(|_| format!("pid {} out of range", self.pid))?;
         let process = Pid::from_raw(raw).ok_or_else(|| format!("pid {raw} is no process"))?;
-        // Gone already, or the pid now names another process: nothing of
-        // ours is left to stop.
-        let Ok(pidfd) = pidfd_open(process, PidfdFlags::empty()) else {
-            return Ok(());
+        // Gone already (`ESRCH`): nothing of ours is left to stop. Any other
+        // failure leaves the escapee unstopped, so it fails the test.
+        let pidfd = match pidfd_open(process, PidfdFlags::empty()) {
+            Ok(pidfd) => pidfd,
+            Err(rustix::io::Errno::SRCH) => return Ok(()),
+            Err(error) => return Err(format!("escapee {}: pidfd_open: {error}", self.pid)),
         };
         if !self.is_live() {
             return Ok(());
