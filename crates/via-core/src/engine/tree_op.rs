@@ -66,6 +66,13 @@ pub(super) struct LiveOp {
 }
 
 impl LiveOp {
+    /// Errors the operation (ownership §3.8): its waiters and joins get
+    /// `store_error`, and its intent stays open for the next start.
+    pub(super) fn error(&self) {
+        self.errored.store(true, Ordering::Release);
+        self.reply.send_replace(Some(Err(errored(self.id))));
+    }
+
     /// The operation of a committed intent row; `deadline` is its absolute
     /// operation deadline on this daemon's clock.
     pub(super) fn of(row: &TreeOpRow, deadline: tokio::time::Instant) -> Arc<Self> {
@@ -230,9 +237,6 @@ impl Engine {
     ) -> Result<TreeReply, ApiError> {
         let node = params.node()?;
         let deadline_ms = params.deadline_ms.unwrap_or(DEFAULT_CLOSE_DEADLINE_MS);
-        if deadline_ms == 0 {
-            return Err(ApiError::INVALID_PARAMS);
-        }
         let request = self
             .tree_request(
                 node,
@@ -251,7 +255,8 @@ impl Engine {
     /// node exists (`root_not_found`, `session_not_found`), the handle is
     /// the node's or an ancestor's (`invalid_handle`), a session node is in
     /// a tree (`invalid_params` naming `session`); then the key and the
-    /// operation's `after_ms`, whose absolute deadline acceptance takes.
+    /// operation's `after_ms` (a close's `deadline_ms` is positive, as
+    /// C1 §3.6's), whose absolute deadline acceptance takes.
     async fn tree_request(
         &self,
         node: Node,
@@ -304,6 +309,9 @@ impl Engine {
                 })
             })
             .transpose()?;
+        if after_ms == 0 && matches!(kind, TreeOpKind::Close(_)) {
+            return Err(ApiError::INVALID_PARAMS);
+        }
         let after_ms = i64::try_from(after_ms).map_err(|_| ApiError::INVALID_PARAMS)?;
         self.trees
             .now_ms()

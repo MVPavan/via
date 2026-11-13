@@ -592,7 +592,7 @@ impl Engine {
             // N5): pending work, never dropped. A turn it runs is in no
             // step above until its run hands it over.
             pending_tasks: report.pending_tasks + usize::from(!drivers_joined) + undrained,
-            failed_tasks: report.failed_tasks + self.trees.failed(),
+            failed_tasks: report.failed_tasks + self.trees.failed() + self.failed_owners(),
             failure: report.failure,
             uncommitted_turns,
             unresolved_turns,

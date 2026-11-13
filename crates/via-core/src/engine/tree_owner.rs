@@ -3,22 +3,26 @@
 //! the operation's result and `done`, and its metadata writes. Acceptance
 //! and joins are [`super::tree_op`]'s.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, Weak, atomic::Ordering};
 use std::time::SystemTime;
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
+use tokio::time::Instant;
 use via_store::{CancelCause, Node, RootClosure, StoreError, TreeOpId, TreeOpRow, TreeTargets};
 
-use super::drive::Cancelled;
 use super::latch::{FailureScope, FailureSite, WriteOutcome};
-use super::queue::{CancelStep, CloseOrder, Owner, StopSpec};
+use super::queue::{CancelStep, CloseOrder, Owner, QueuedOutcome, Slot, StopSpec};
 use super::stop::StopMode;
 use super::tree::unix_ms;
-use super::tree_op::{LiveOp, errored};
+use super::tree_op::LiveOp;
 use super::tree_result::{split, terminal};
 use super::{Admission, Engine, lock};
 use crate::api::rfc3339;
 use crate::{ApiError, SessionId, TurnNumber};
+
+/// A joined queued cancellation's outcome.
+type Joined = watch::Receiver<Option<QueuedOutcome>>;
 
 /// What an owner task ended with.
 pub(super) enum Ended {
@@ -54,12 +58,20 @@ impl Engine {
         lock(&self.tree_ops).insert(op.root.clone(), Arc::clone(op));
         self.tree_owners.send_modify(|owners| *owners += 1);
         let engine = self.me.upgrade().expect("the Engine's own Arc");
-        let op = Arc::clone(op);
+        let owning = Owning {
+            engine: Weak::clone(&self.me),
+            op: Arc::clone(op),
+        };
         let targets = row.targets.clone();
         self.tracker.spawn(async move {
-            let ended = engine.own(&op, &targets, recovered).await;
-            engine.end_owner(&op, ended).await;
+            let ended = engine.own(&owning.op, &targets, recovered).await;
+            engine.end_owner(&owning.op, ended).await;
         });
+    }
+
+    /// Owner tasks that panicked since the Engine opened (runtime §2).
+    pub(super) fn failed_owners(&self) -> usize {
+        self.tree_owners_failed.load(Ordering::Acquire)
     }
 
     /// Publishes an owner task's end (ownership §3.8), under `admission`,
@@ -80,8 +92,7 @@ impl Engine {
                 Ok(result)
             }
             Ended::Errored => {
-                op.errored.store(true, Ordering::Release);
-                op.reply.send_replace(Some(Err(errored(op.id))));
+                op.error();
                 return;
             }
             // A refused close leaves its intent open: unfinished work, as
@@ -151,11 +162,13 @@ impl Engine {
     }
 
     /// A cancel's owner (ownership §3.9): each queued target is cancelled
-    /// through its cancellation owner (this task, or the dispatcher whose
-    /// claim the gate refused, or whose rolled-back claim it refuses), each
-    /// running target gets the cancel order with the operation's absolute
-    /// `force_at`; once every queued target is terminal, the early reply;
-    /// once every target is terminal, the result and `done`.
+    /// through its cancellation owner (this task, one it joined, or the
+    /// dispatcher whose claim the gate refused or to which a rollback was
+    /// handed), each running target gets the cancel order with the
+    /// operation's absolute `force_at`; once every queued target is
+    /// terminal, the early reply; once every target is terminal, the result
+    /// and `done`. No queued target is left waiting for a harness-process
+    /// slot (runtime §6.3).
     async fn own_cancel(
         &self,
         op: &LiveOp,
@@ -163,6 +176,7 @@ impl Engine {
         recovered: bool,
     ) -> Ended {
         let force_at = lock(&op.control).deadline;
+        let mut joined = Vec::new();
         for (session, turn) in targets {
             if self.forced() {
                 return Ended::Stopped(self.stopped());
@@ -170,27 +184,16 @@ impl Engine {
             let Some(slot) = self.slot(session) else {
                 continue;
             };
-            if let CancelStep::Queued = slot.cancel_step(*turn, StopSpec::CancelAt { force_at }) {
-                // Owns the turn's cancellation: runs to its outcome.
-                let cause = Some((CancelCause::Cancel, rfc3339(SystemTime::now())));
-                let cancelled = self
-                    .cancel_queued(&slot, session, (*turn, Owner::Request), false, cause)
-                    .await;
-                if !matches!(cancelled, Cancelled::Committed(_)) {
-                    // Rolled back to `Waiting`: the gate refuses its
-                    // submission and the dispatcher cancels it.
-                    slot.cancel_failed(*turn, cancelled.published());
-                }
+            if let Some(outcome) = self.cancel_step(&slot, session, *turn, force_at).await {
+                joined.push((slot, session, *turn, outcome));
             }
-            // A joined expiry that Store refuses under this operation
-            // (§6.3: the stop wins) hands the turn to its dispatcher with
-            // this operation's cause, as a gated turn is: cancelled with no
-            // harness-process slot. A joined plain cancel's rollback leaves
-            // the turn `Waiting`, for the gate's stop check.
+        }
+        if let Err(ended) = self.settle_joined(joined, force_at).await {
+            return ended;
         }
         // The early reply waits for every queued target's cancellation
         // owner: this task's, a joined one's, or the dispatcher's whose
-        // claim or rolled-back turn the gate refuses.
+        // claim the gate refuses or to which a rollback was handed.
         let Ok(rows) = self.store.target_turns(targets.to_vec()).await else {
             return self.failed_on_store();
         };
@@ -215,6 +218,7 @@ impl Engine {
                     "state": "running",
                     "targets": {"queued": queued, "running": running},
                     "cleanup": "pending",
+                    "recovered": recovered,
                 })));
             }
             Ok(_) => {}
@@ -247,6 +251,97 @@ impl Engine {
         {
             Ok(()) => Ended::Done(result),
             Err(ended) => ended,
+        }
+    }
+
+    /// Waits for the queued cancellations this task joined (ownership
+    /// §3.9). One that rolled back (a plain cancel's or an expiry's, known
+    /// not committed) left its turn `Waiting`, where the
+    /// dispatcher waits for a harness-process slot before the gate: the
+    /// turn is stepped again, and this task owns it. A joined expiry
+    /// that Store refuses under this operation (§6.3: the stop wins) is
+    /// handed to its dispatcher with this operation's cause; its outcome
+    /// is that cancellation's.
+    async fn settle_joined(
+        &self,
+        joined: Vec<(Arc<Slot>, &SessionId, TurnNumber, Joined)>,
+        force_at: Instant,
+    ) -> Result<(), Ended> {
+        for (slot, session, turn, mut outcome) in joined {
+            loop {
+                #[cfg(test)]
+                self.faults.tree_cancel_settling.notify_one();
+                let published = self
+                    .unless_forced(async {
+                        outcome
+                            .wait_for(Option::is_some)
+                            .await
+                            .ok()
+                            .and_then(|outcome| *outcome)
+                    })
+                    .await?;
+                if !matches!(
+                    published,
+                    Some(QueuedOutcome::NotCommitted | QueuedOutcome::ReadFailed)
+                ) {
+                    break;
+                }
+                match self.cancel_step(&slot, session, turn, force_at).await {
+                    Some(next) => outcome = next,
+                    None => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A cancel's step for one target (ownership §3.9): a `Waiting` turn's
+    /// cancellation is this task's, run to its outcome; a claimed or
+    /// running one gets the order with the operation's `force_at`. Returns
+    /// the outcome of a cancellation another owner holds, joined.
+    ///
+    /// A rollback of this task's own cancellation, known not committed, is
+    /// handed to the dispatcher with this operation's cause, as a gated
+    /// turn is (runtime §6.3): it is cancelled with no harness-process
+    /// slot, and callers joined on it wait for that outcome. An uncertain
+    /// one stays `Cancelling`: the daemon latches.
+    async fn cancel_step(
+        &self,
+        slot: &Slot,
+        session: &SessionId,
+        turn: TurnNumber,
+        force_at: Instant,
+    ) -> Option<Joined> {
+        match slot.cancel_step(turn, StopSpec::CancelAt { force_at }) {
+            CancelStep::Queued => {
+                // Owns the turn's cancellation: runs to its outcome.
+                let _held = Held { slot, turn };
+                #[cfg(test)]
+                if self
+                    .faults
+                    .owner_panics
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok()
+                {
+                    panic!("an injected tree operation owner failure");
+                }
+                let cause = Some((CancelCause::Cancel, rfc3339(SystemTime::now())));
+                let cancelled = self
+                    .cancel_queued(slot, session, (turn, Owner::Request), false, cause)
+                    .await;
+                match cancelled.published() {
+                    QueuedOutcome::Committed => {}
+                    QueuedOutcome::Uncertain => slot.cancel_failed(turn, QueuedOutcome::Uncertain),
+                    QueuedOutcome::NotCommitted | QueuedOutcome::ReadFailed => {
+                        slot.gated(turn, CancelCause::Cancel);
+                    }
+                }
+                None
+            }
+            CancelStep::Joined(outcome) => Some(outcome),
+            CancelStep::Ordered(_) | CancelStep::Settling(_) | CancelStep::Absent => None,
         }
     }
 
@@ -410,5 +505,50 @@ impl Engine {
             }
         }
         Err(Ended::Errored)
+    }
+}
+
+/// An owner task's supervision (runtime §2), held by the task as a deadline
+/// timer holds its registration: however the task ends, its operation is
+/// answered. A panic is an internal fault, never retried in this daemon: it
+/// counts as a failed task for final shutdown's report, and the operation
+/// errors as a Store failure errors it (ownership §3.8): its waiters and
+/// joins get `store_error` with `operation_state: "open"`, and its intent,
+/// fences and `closing` marks stay in Store for the next start's replay,
+/// unfinished work for idle exit and `--drain` (runtime §6.3). It does not
+/// latch: the owner writes Store only through paths that report their own
+/// failures. A queued target the task held is released by [`Held`].
+struct Owning {
+    engine: Weak<Engine>,
+    op: Arc<LiveOp>,
+}
+
+impl Drop for Owning {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        if let Some(engine) = self.engine.upgrade() {
+            engine.tree_owners_failed.fetch_add(1, Ordering::AcqRel);
+        }
+        self.op.error();
+    }
+}
+
+/// A queued target's cancellation an owner task holds. If the task panics
+/// holding it, the turn goes to its dispatcher with the operation's cause,
+/// as a rollback does (runtime §6.3): cancelled with no harness-process
+/// slot, its joined callers answered by that cancellation, and nothing
+/// left owned by the dead task. A turn already popped is untouched.
+struct Held<'a> {
+    slot: &'a Slot,
+    turn: TurnNumber,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.slot.gated(self.turn, CancelCause::Cancel);
+        }
     }
 }

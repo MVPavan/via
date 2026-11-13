@@ -1090,7 +1090,10 @@ own after acceptance counts under its own state. `turns` lists at most 64
 running targets; `total` counts them all. `cleanup` covers **this
 operation's running targets**: `pending` until each settled, then
 `quiescent` only if each settled `quiescent`; `quiescent` when there were
-none. `prior_uncertain` is the outstanding cleanup evidence (below) of N's
+none. A target's settlement is read from its durable evidence: its
+`cancel`'s `cleanup`, and the outstanding-cleanup-evidence predicate
+(below) for its own turn; a target with no `cancel` is never `quiescent` by
+that absence alone. `prior_uncertain` is the outstanding cleanup evidence (below) of N's
 **descendants** (not N), open and closed alike.
 
 **Subtree `close`.** Params: `session` or `root`, `handle`, `tree?` (a root

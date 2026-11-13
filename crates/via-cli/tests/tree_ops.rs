@@ -456,11 +456,13 @@ fn o4_tree_cancel_replies_once_its_orders_are_sent() -> TestResult {
             "--json",
         ];
         let early = cli(sandbox, evidence, "cancel_early", &keyed)?;
+        // C1 §3.18's complete early reply.
         check(
-            early["state"] == "running"
-                && early["cleanup"] == "pending"
-                && early["targets"] == json!({"queued":0,"running":2})
-                && early["node"] == root.as_str(),
+            early["operation"].is_u64()
+                && early
+                    == json!({"operation":early["operation"],"node":root,"state":"running",
+                        "targets":{"queued":0,"running":2},"cleanup":"pending",
+                        "recovered":false}),
             || format!("unexpected early reply: {early}"),
         )?;
         // B took its order and holds: the operation is still open.

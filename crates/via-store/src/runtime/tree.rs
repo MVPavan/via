@@ -547,6 +547,10 @@ pub struct TargetTurn {
     pub submitted: bool,
     /// The terminal envelope's `cancel`, once terminal.
     pub cancel: Option<super::TerminalCancel>,
+    /// Once terminal, a submitted turn's own outstanding cleanup evidence
+    /// (ownership §3.11's predicate, for this turn): an anchor it owns, or
+    /// the server anchor its link names, whose absence is not proved.
+    pub unproven: bool,
 }
 
 impl ChildSpawn {

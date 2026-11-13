@@ -411,6 +411,11 @@ result and `done`, which lifts the coverage.
 - `cleanup` covers **this operation's running targets**: `pending` until
   each settled, then `quiescent` only if each settled `quiescent`;
   `quiescent` when there were none, since this operation stopped nothing.
+  A target's settlement is read from its durable evidence: its `cancel`'s
+  `cleanup`, and §3.11's predicate for its own turn (an anchor of its work
+  whose absence is not proved). A target with no `cancel` (it ended on its
+  own, or settled before an order reached it) is never `quiescent` by
+  that absence alone.
 - `prior_uncertain` reports, separately, the **outstanding cleanup
   evidence** (§3.11) of N's descendants (not N), open and closed sessions
   alike, with `incomplete` and a lower-bound `total` when the read stopped

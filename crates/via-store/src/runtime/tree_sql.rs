@@ -1562,8 +1562,17 @@ pub(super) fn read_tree_settle(
     Ok(Some(settle))
 }
 
+/// Whether turn (?1, ?2) has outstanding cleanup evidence (§3.11): an
+/// anchor it owns, read through `anchors_unproven`, or the server anchor
+/// its link names, whose absence is not proved.
+const UNPROVEN_TURN: &str = "SELECT EXISTS(SELECT 1 FROM anchors
+         WHERE absence_time IS NULL AND owner_session=?1 AND owner_turn=?2)
+     OR EXISTS(SELECT 1 FROM server_turns l JOIN anchors a ON a.anchor_id=l.anchor_id
+         WHERE l.session_id=?1 AND l.turn=?2 AND a.absence_time IS NULL)";
+
 /// Captured cancel targets as they stand (§3.9): each turn's state, whether
-/// it has a durable submission, and its terminal's `cancel`.
+/// it has a durable submission, its terminal's `cancel`, and a submitted
+/// terminal turn's own outstanding cleanup evidence.
 pub(super) fn read_target_turns(
     conn: &Connection,
     turns: &[(SessionId, TurnNumber)],
@@ -1573,6 +1582,7 @@ pub(super) fn read_target_turns(
             "SELECT state,submitted_at IS NOT NULL FROM turns WHERE session_id=?1 AND number=?2",
         )
         .map_err(sql_error)?;
+    let mut unproven_turn = conn.prepare_cached(UNPROVEN_TURN).map_err(sql_error)?;
     let mut targets = Vec::with_capacity(turns.len());
     for (session, turn) in turns {
         let (state, submitted): (String, bool) = row
@@ -1582,12 +1592,17 @@ pub(super) fn read_target_turns(
             .optional()
             .map_err(sql_error)?
             .ok_or(StoreError::CorruptEvidence)?;
-        let cancel = if matches!(state.as_str(), "queued" | "running") {
-            None
+        let (cancel, unproven) = if matches!(state.as_str(), "queued" | "running") {
+            (None, false)
         } else {
-            super::sql::read_terminal_facts(conn, session, *turn)?
+            let cancel = super::sql::read_terminal_facts(conn, session, *turn)?
                 .ok_or(StoreError::CorruptEvidence)?
-                .cancel
+                .cancel;
+            let unproven = submitted
+                && unproven_turn
+                    .query_row(params![session.as_str(), turn.get()], |row| row.get(0))
+                    .map_err(sql_error)?;
+            (cancel, unproven)
         };
         targets.push(TargetTurn {
             session: session.clone(),
@@ -1595,6 +1610,7 @@ pub(super) fn read_target_turns(
             state,
             submitted,
             cancel,
+            unproven,
         });
     }
     Ok(targets)

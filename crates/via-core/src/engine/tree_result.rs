@@ -40,18 +40,9 @@ impl Engine {
             *outcomes.entry(row.state.as_str()).or_default() += 1;
         }
         let ran: Vec<&TargetTurn> = rows.iter().filter(|row| row.submitted).collect();
-        let quiescent = ran.iter().all(|row| {
-            row.cancel
-                .as_ref()
-                .is_none_or(|cancel| cancel.cleanup == "quiescent")
-        });
-        let pending = ran.iter().any(|row| {
-            !terminal(row)
-                || row
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|cancel| cancel.cleanup == "pending")
-        });
+        let cleanups: Vec<&str> = ran.iter().map(|row| cleanup(row)).collect();
+        let pending = cleanups.contains(&"pending");
+        let quiescent = cleanups.iter().all(|cleanup| *cleanup == "quiescent");
         let turns: Vec<Value> = ran
             .iter()
             .take(RESULT_TURNS)
@@ -137,6 +128,24 @@ impl Engine {
 /// A captured target that reached a terminal state.
 pub(super) fn terminal(row: &TargetTurn) -> bool {
     !matches!(row.state.as_str(), "queued" | "running")
+}
+
+/// A running target's cleanup from its durable evidence (ownership §3.9,
+/// §3.11): `pending` until it is terminal and its `cancel`, if any,
+/// settled; then `quiescent` only when its `cancel`, if any, settled
+/// `quiescent` and no anchor of its work lacks a proof of absence. A turn
+/// with no `cancel` (one that ended on its own, or settled before an order
+/// reached it) is `quiescent` by that evidence alone, never by the absent
+/// `cancel`.
+fn cleanup(row: &TargetTurn) -> &'static str {
+    let settled = row.cancel.as_ref().map(|cancel| cancel.cleanup.as_str());
+    if !terminal(row) || settled == Some("pending") {
+        "pending"
+    } else if row.unproven || settled.is_some_and(|cleanup| cleanup != "quiescent") {
+        "uncertain"
+    } else {
+        "quiescent"
+    }
 }
 
 /// Targets split by submission at acceptance: queued, then running.

@@ -1438,7 +1438,13 @@ Without `drain` or `force`, a stop with active turns is refused
   (`daemon_stopping`); a forced stop ends an open one's owner task within
   the final shutdown bound without completing its row, which the next start
   replays (§6.3). Idle exit waits for an open operation too, one errored in
-  this daemon (C1 §3.18) included: its intent stays open.
+  this daemon (C1 §3.18) included: its intent stays open. An owner task
+  that panics is an internal fault, never retried in this daemon: it is a
+  failed task in final shutdown's report (`failed_tasks`), and its
+  operation errors as a Store failure errors it (waiters and joins get
+  `store_error`, its intent stays open for the next start's replay); a
+  queued target it held goes to its dispatcher with the operation's cause
+  (§6.3). It does not latch.
 - Daemon shutdown produces no leftover report (C2 §4.2 limitation).
 
 Final shutdown has **one absolute 10 s deadline** covering client closes,
@@ -1522,7 +1528,10 @@ The ownership schema's `tree_ops` row (above) is a tree operation's intent
   stop meanwhile holds is refused by the expiry batch, which names that
   stop as the gate does, nothing written; the turn then goes to its
   dispatcher with the stop's cause, exactly as a gated one does, and is
-  cancelled without waiting for a harness-process slot.
+  cancelled without waiting for a harness-process slot. So is a tree
+  cancel's queued target whose cancellation by the operation's owner does
+  not commit (known not committed); one that another owner held and rolled
+  back is taken again by the operation's owner.
 - **Intent and closure.** The intent batch captures the targets (turn
   addresses for cancel; open session ids deepest first for close), the
   absolute deadline and, for close, the `closing` marks, in one

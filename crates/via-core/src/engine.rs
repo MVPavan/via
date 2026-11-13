@@ -188,6 +188,9 @@ pub struct Engine {
     /// unfinished work for idle exit, `--drain` and a plain stop (ownership
     /// §8.5). A watch, so daemon main re-checks.
     tree_owners: watch::Sender<usize>,
+    /// Tree operation owner tasks that panicked (runtime §2): failed tasks
+    /// in final shutdown's report.
+    tree_owners_failed: AtomicUsize,
     /// The tree clock and the live tree-deadline timers (ownership §6.3).
     trees: deadline::Trees,
     /// Test-only in-process Store fault backend; production builds have none.
@@ -221,6 +224,9 @@ struct Faults {
     timer_panics: AtomicUsize,
     /// This many deadline timers panic right after they claim a turn.
     expiry_panics: AtomicUsize,
+    /// This many tree cancel owner tasks panic right after they take a
+    /// queued target's cancellation.
+    owner_panics: AtomicUsize,
     /// The next deadline timer that reads its tree settled waits for
     /// `release` before it checks for a receipt meanwhile.
     hold_settled: AtomicBool,
@@ -520,6 +526,7 @@ impl Engine {
             diagnostics: Arc::new(tokio::sync::Semaphore::new(DIAGNOSTIC_STEPS)),
             tree_ops: StdMutex::new(HashMap::new()),
             tree_owners: watch::Sender::new(0),
+            tree_owners_failed: AtomicUsize::new(0),
             trees,
             #[cfg(test)]
             faults: Faults::default(),

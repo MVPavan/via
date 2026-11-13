@@ -320,3 +320,122 @@ fn a_refused_expiry_under_a_tree_cancel_settles_without_a_harness_slot() {
         still.release().await;
     });
 }
+
+/// Every harness-process slot held by unrelated work, and `session`'s
+/// dispatcher waiting for one.
+fn occupied(
+    engine: &std::sync::Arc<Engine>,
+    session: &SessionId,
+) -> (
+    tokio::sync::OwnedSemaphorePermit,
+    tokio::task::JoinHandle<()>,
+) {
+    let slots = u32::try_from(engine.slots.available_permits()).unwrap();
+    let occupied = std::sync::Arc::clone(&engine.slots)
+        .try_acquire_many_owned(slots)
+        .unwrap();
+    let dispatcher = tokio::spawn({
+        let engine = std::sync::Arc::clone(engine);
+        let session = session.clone();
+        async move {
+            let _ = engine.dispatcher(session).await;
+        }
+    });
+    (occupied, dispatcher)
+}
+
+/// Fix round 4 #1 (ownership §3.9, runtime §6.3): a tree cancel owner's own
+/// cancellation of a queued target, known not committed, is handed to the
+/// dispatcher with the cancel's cause, as a gated turn is, so it is
+/// cancelled with every harness-process slot still held by unrelated work.
+/// The early reply comes within the operation's bound, no slot freed.
+#[test]
+fn a_rolled_back_tree_cancel_settles_without_a_harness_slot() {
+    let Some(dir) =
+        child("tree_deadline::a_rolled_back_tree_cancel_settles_without_a_harness_slot")
+    else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        let session = queued_child(&engine, &root).await;
+        let (occupied, dispatcher) = occupied(&engine, &session);
+        // The owner's commit fails before it writes: known not committed.
+        engine.faults.cancel_fails.store(1, Ordering::Release);
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"force_after_ms":GRACE_MS});
+        let reply =
+            tokio::time::timeout(Duration::from_millis(GRACE_MS), tree_cancel(&engine, &raw))
+                .await
+                .expect("settled within the operation's bound")
+                .unwrap();
+        assert_eq!(engine.faults.cancel_fails.load(Ordering::Acquire), 0);
+        assert_eq!(reply["state"], "done", "{reply}");
+        assert_eq!(reply["outcomes"]["cancelled"], 1, "{reply}");
+        assert_stopped(&engine, (&dir, &root), &session, "cancel").await;
+        assert_eq!(engine.slots.available_permits(), 0, "a slot was freed");
+        drop(occupied);
+        dispatcher.abort();
+        assert!(!engine.store_failed());
+        still.release().await;
+    });
+}
+
+/// Fix round 4 #1 (ownership §3.9, runtime §6.3): a plain cancel that a
+/// tree cancel joined rolls back, known not committed. The tree cancel's
+/// owner steps the turn again and owns it, so it is cancelled with every
+/// harness-process slot still held by unrelated work. The plain cancel
+/// gets `receipt_not_committed`; the tree cancel's early reply comes within
+/// the operation's bound, no slot freed.
+#[test]
+fn a_joined_plain_cancel_rollback_settles_without_a_harness_slot() {
+    let Some(dir) =
+        child("tree_deadline::a_joined_plain_cancel_rollback_settles_without_a_harness_slot")
+    else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        let session = queued_child(&engine, &root).await;
+        let (occupied, dispatcher) = occupied(&engine, &session);
+        // The plain cancel owns the turn, held before its read; its commit
+        // then fails before it writes.
+        engine
+            .faults
+            .hold_cancel_read
+            .store(true, Ordering::Release);
+        engine.faults.cancel_fails.store(1, Ordering::Release);
+        let raw = json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"force_after_ms":GRACE_MS});
+        let (plain, reply) = tokio::join!(super::cancel(&engine, &session, 1), async {
+            engine.faults.granted.notified().await;
+            let (reply, ()) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(GRACE_MS), tree_cancel(&engine, &raw)),
+                async {
+                    // The tree cancel's owner joined the plain cancel.
+                    engine.faults.tree_cancel_settling.notified().await;
+                    engine.faults.release.notify_one();
+                }
+            );
+            reply
+        });
+        assert_eq!(
+            plain.unwrap_err().kind,
+            crate::ApiError::RECEIPT_NOT_COMMITTED.kind
+        );
+        let reply = reply
+            .expect("settled within the operation's bound")
+            .unwrap();
+        assert_eq!(engine.faults.cancel_fails.load(Ordering::Acquire), 0);
+        assert_eq!(reply["state"], "done", "{reply}");
+        assert_eq!(reply["outcomes"]["cancelled"], 1, "{reply}");
+        assert_stopped(&engine, (&dir, &root), &session, "cancel").await;
+        assert_eq!(engine.slots.available_permits(), 0, "a slot was freed");
+        drop(occupied);
+        dispatcher.abort();
+        assert!(!engine.store_failed());
+        still.release().await;
+    });
+}

@@ -1061,6 +1061,175 @@ fn tree_results_report_outstanding_cleanup_evidence() {
     });
 }
 
+/// Fix round 4 #3 (runtime §2, §6.3; ownership §3.8): a tree cancel owner
+/// task that panics right after it takes its queued target is supervised.
+/// Its waiter and a later join get `store_error` naming the operation,
+/// still open, as an errored one's; the intent stays open in Store and
+/// counts as unfinished work; the target it held goes to its dispatcher
+/// with the operation's cause, which cancels it, never submitted; nothing
+/// latches; final shutdown reports one failed task.
+#[test]
+fn a_panicked_owner_errors_its_operation_and_releases_its_target() {
+    let Some(dir) =
+        child("tree_ops::a_panicked_owner_errors_its_operation_and_releases_its_target")
+    else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        engine.faults.owner_panics.store(1, Ordering::Release);
+        let cancel = json!({"root":root,"handle":ROOT_HANDLE,"tree":true});
+        let answered = |raw: Value| {
+            let engine = &engine;
+            async move {
+                tokio::time::timeout(Duration::from_secs(10), tree_cancel(engine, &raw))
+                    .await
+                    .expect("the operation is answered")
+                    .unwrap_err()
+            }
+        };
+        let error = answered(cancel.clone()).await;
+        let row = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+            .await
+            .expect("the intent stays open");
+        assert!(row.done_ms.is_none());
+        let named = json!({"operation":row.id.0,"operation_state":"open"});
+        assert_eq!(error.kind, ApiError::STORE.kind);
+        assert_eq!(error.detail.as_deref(), Some(&named));
+        let joined = answered(cancel).await;
+        assert_eq!(
+            (joined.kind, joined.detail.as_deref()),
+            (ApiError::STORE.kind, Some(&named))
+        );
+        assert_eq!(engine.tree_operations(), 1);
+        assert_eq!(engine.faults.owner_panics.load(Ordering::Acquire), 0);
+        // The released target: its dispatcher cancels it with no slot.
+        dispatch(&engine, &a).await;
+        assert_eq!(cancel_cause(&dir, &a, 1).as_deref(), Some("cancel"));
+        assert!(submitted_at(&engine, &a, 1).await.is_null());
+        assert!(!engine.store_failed());
+        let report = super::shutdown(&engine).await;
+        assert_eq!(report.failed_tasks, 1, "{report:?}");
+    });
+}
+
+/// Fix round 4 #5 (C1 §3.18 check order, §3.6): a close's `deadline_ms: 0`
+/// is refused only after the node exists, the handle authenticates and a
+/// session node is in a tree, as a plain close's is after its handle.
+#[test]
+fn a_zero_close_deadline_is_checked_after_the_node_and_its_handle() {
+    let Some(dir) =
+        child("tree_ops::a_zero_close_deadline_is_checked_after_the_node_and_its_handle")
+    else {
+        return;
+    };
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let outside = super::new_session(&engine).await;
+        let refused = |raw: Value| {
+            let engine = &engine;
+            async move {
+                let error = tree_close(engine, &raw).await.unwrap_err();
+                let field = error.named.as_ref().and_then(|named| named.field.clone());
+                (error.kind, field.map(std::borrow::Cow::into_owned))
+            }
+        };
+        let named = |kind: &'static str, field: Option<&str>| (kind, field.map(str::to_owned));
+        for (raw, expected) in [
+            (
+                json!({"root":"r_000000000000","handle":ROOT_HANDLE,"deadline_ms":0}),
+                named(ApiError::ROOT_NOT_FOUND.kind, None),
+            ),
+            (
+                json!({"session":"s_000000000000","handle":A_HANDLE,"tree":true,"deadline_ms":0}),
+                named(ApiError::SESSION_NOT_FOUND.kind, None),
+            ),
+            (
+                json!({"root":root,"handle":A_HANDLE,"deadline_ms":0}),
+                named(ApiError::INVALID_HANDLE.kind, None),
+            ),
+            (
+                json!({"session":a,"handle":B_HANDLE,"tree":true,"deadline_ms":0}),
+                named(ApiError::INVALID_HANDLE.kind, None),
+            ),
+            (
+                json!({"session":outside,"handle":super::HANDLE,"tree":true,"deadline_ms":0}),
+                named(ApiError::INVALID_PARAMS.kind, Some("session")),
+            ),
+            (
+                json!({"root":root,"handle":ROOT_HANDLE,"deadline_ms":0}),
+                named(ApiError::INVALID_PARAMS.kind, None),
+            ),
+            (
+                json!({"session":a,"handle":A_HANDLE,"tree":true,"deadline_ms":0}),
+                named(ApiError::INVALID_PARAMS.kind, None),
+            ),
+        ] {
+            assert_eq!(refused(raw.clone()).await, expected, "{raw}");
+        }
+        assert!(!engine.store_failed());
+    });
+}
+
+/// Fix round 4 #2 (ownership §3.9, §3.11; C1 §3.18): a running target's
+/// cleanup comes from its durable evidence, never from an absent `cancel`.
+/// A dispatched turn (its launch fails here: no vendor runs) is held at
+/// `core.run.settling` with an anchor of its own whose absence is not
+/// proved. A tree cancel accepted then sends it no order; its early reply
+/// has the complete C1 §3.18 shape. The turn ends `failed` with
+/// `cancel: null`, and the result's `cleanup` is `uncertain`.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn a_target_settled_without_a_cancel_reports_its_own_cleanup_evidence() {
+    let Some(dir) =
+        child("tree_ops::a_target_settled_without_a_cancel_reports_its_own_cleanup_evidence")
+    else {
+        return;
+    };
+    let points = super::pause_first(&dir, "core.run.settling");
+    run(async {
+        let engine = open(&dir);
+        let root = open_root(&engine, 1).await;
+        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+        let server = serve_starts(&engine);
+        until(|| super::acked(&points, "core.run.settling", 1)).await;
+        db(&dir)
+            .execute(
+                "INSERT INTO anchors(anchor_id,generation,marker,socket_path,owner_session,
+                     owner_turn,uid,boot_id,pid_namespace,phase,record_version)
+                 VALUES('a-turn','g','m','/nonexistent',?1,1,0,'b','n','identified',1)",
+                [a.as_str()],
+            )
+            .unwrap();
+        let cancel = json!({"root":root,"handle":ROOT_HANDLE,"tree":true});
+        let early = tree_cancel(&engine, &cancel).await.unwrap();
+        let operation = early["operation"].clone();
+        assert!(operation.is_u64(), "{early}");
+        assert_eq!(
+            early,
+            json!({"operation":operation,"node":root,"state":"running",
+                "targets":{"queued":0,"running":1},"cleanup":"pending","recovered":false})
+        );
+        super::release_point(&points, "core.run.settling", 1);
+        let mut wait = cancel.clone();
+        wait["wait"] = json!(true);
+        let result = tree_cancel(&engine, &wait).await.unwrap();
+        assert_eq!(result["operation"], operation, "{result}");
+        assert_eq!(
+            result["turns"],
+            json!([{"turn":format!("{a}/1"),"state":"failed","cancel":null}]),
+            "{result}"
+        );
+        assert_eq!(result["cleanup"], "uncertain", "{result}");
+        server.abort();
+        assert!(!engine.store_failed());
+    });
+}
+
 /// Arms `point` to fail every hit from its first on.
 #[cfg(feature = "test-failpoints")]
 fn fail_persistent(dir: &Path, point: &str) -> std::path::PathBuf {
