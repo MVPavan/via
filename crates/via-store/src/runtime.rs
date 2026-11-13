@@ -2052,6 +2052,13 @@ impl StoreClient {
         self.blobs.writes()
     }
 
+    /// Test builds: how many read requests this client's Store writer
+    /// served ([`Store::read_count`]).
+    #[cfg(feature = "test-failpoints")]
+    pub fn read_count(&self) -> u64 {
+        self.lanes.reads()
+    }
+
     fn on(&self, lane: Lane) -> Self {
         Self {
             lane,

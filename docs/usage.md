@@ -679,8 +679,9 @@ result with `via result <turn>`. If an `unknown` turn is later revised, a
 second notice with `revision: 1` follows. Without `--after`, `mailbox`
 returns the notices not yet acknowledged, so the same notices come back
 until you acknowledge them. `--wait-ms N` (max 30,000) waits for a notice;
-if the daemon's store is too slow to answer in that time, the page is empty
-with `"more":true` (and `head` `null` when nothing was read): read again.
+if the daemon's store cannot answer even the first read in that time, the
+page is empty with `"more":true` and `head` `null` (nothing was read): read
+again. A slower later read just ends the wait with the last page read.
 `--follow` keeps waiting and prints each new page until Ctrl-C (exit 130).
 `--limit N` (default 100, max 1000) and `--after SEQ` page through them.
 

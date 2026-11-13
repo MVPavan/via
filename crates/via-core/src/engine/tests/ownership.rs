@@ -290,13 +290,17 @@ fn a_thousand_closed_children_page_and_count_bounded() {
 /// cannot mask a broken wake.
 #[cfg(feature = "test-failpoints")]
 mod long_poll {
+    use std::future::Future;
+    use std::path::Path;
     use std::sync::Arc;
-    use std::time::{Duration, Instant};
+    use std::sync::mpsc;
+    use std::time::Duration;
 
     use serde_json::{Value, json};
+    use tokio::time::Instant;
     use via_store::SubmissionRecord;
 
-    use super::super::wake::{PROMPTLY, counted, hit};
+    use super::super::wake::counted;
     use super::super::{FAILPOINT_TOKEN, child, end_turn_one, end_unknown, open, run, turn};
     use super::{ROOT_HANDLE, open_root, spawn_child};
     use crate::api::{Event, EventBody, rfc3339};
@@ -304,17 +308,100 @@ mod long_poll {
     use crate::{ApiError, SessionId};
 
     const REGISTERED: &str = "core.mailbox.registered";
+    /// Test builds: Store's writer thread hits this before each read it
+    /// serves; armed with `pause`, it holds that read, and so every Store
+    /// request, until released.
+    const READ: &str = "store.read.delay_ms";
+    /// Real time a [`Still`] or a marker wait lasts at most: a liveness
+    /// cap for a stuck test, never part of what a test measures.
+    const CAP: Duration = Duration::from_secs(10);
 
-    /// Starts `mailbox` with `params` on its own task.
+    /// Runs `body` on a current-thread runtime whose clock starts paused:
+    /// the clock moves only when the runtime is idle, and then only to the
+    /// next timer, unless a [`Still`] holds it.
+    fn paused<T>(body: impl Future<Output = T>) -> T {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(body)
+    }
+
+    /// Keeps the paused clock from moving. Store answers on its own thread,
+    /// which the runtime cannot see: waiting for a reply looks idle, and an
+    /// idle paused runtime advances to the next timer, here the long-poll's
+    /// deadline. Tokio does not auto-advance while a blocking task runs
+    /// (`tokio::time::pause`, "Preventing auto-advance"), so one runs until
+    /// [`Still::release`], or for [`CAP`] at most.
+    struct Still {
+        stop: mpsc::Sender<()>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Still {
+        fn hold() -> Self {
+            let (stop, stopped) = mpsc::channel::<()>();
+            let task = tokio::task::spawn_blocking(move || {
+                let _ = stopped.recv_timeout(CAP);
+            });
+            Self { stop, task }
+        }
+
+        /// Lets the clock advance again once the runtime is idle.
+        async fn release(self) {
+            drop(self.stop);
+            self.task.await.unwrap();
+        }
+    }
+
+    /// Waits for the failpoint marker `name`; a blocking wait, so the
+    /// paused clock stays where it is meanwhile.
+    async fn marker(dir: &Path, name: String) {
+        let path = dir.join(name);
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            while !path.exists() {
+                assert!(started.elapsed() < CAP, "{path:?} never came");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    /// The long-poll has made its first read, found nothing and is about
+    /// to wait (`core.mailbox.registered`, counted).
+    async fn registered(dir: &Path) {
+        marker(dir, format!("{REGISTERED}.1.refused")).await;
+    }
+
+    /// Arms Store's next read, the `read`th it serves, to hold until
+    /// [`unhold`]; returns once Store holds it. Engine tests start no
+    /// task of their own, so it is the long-poll's read.
+    async fn held(dir: &Path, read: u64, trigger: impl Future<Output = ()>) {
+        let command = json!({"token":FAILPOINT_TOKEN,"occurrence":read,"action":"pause"});
+        std::fs::write(dir.join(format!("{READ}.json")), command.to_string()).unwrap();
+        trigger.await;
+        marker(dir, format!("{READ}.{read}.ack")).await;
+    }
+
+    fn unhold(dir: &Path, read: u64) {
+        std::fs::write(dir.join(format!("{READ}.{read}.release")), b"").unwrap();
+    }
+
+    /// Starts `mailbox` with `params` on its own task; the reply and the
+    /// clock reading when it came.
     fn poller(
         engine: &Arc<Engine>,
         params: Value,
-    ) -> tokio::task::JoinHandle<Result<Value, ApiError>> {
+    ) -> tokio::task::JoinHandle<(Result<Value, ApiError>, Instant)> {
         let engine = Arc::clone(engine);
         tokio::spawn(async move {
-            engine
+            let reply = engine
                 .mailbox(serde_json::from_value(params).unwrap())
-                .await
+                .await;
+            (reply, Instant::now())
         })
     }
 
@@ -342,9 +429,20 @@ mod long_poll {
             .unwrap();
     }
 
+    /// The empty page at the root's start.
+    fn empty(root: &str) -> Value {
+        json!({"parent":root,"notices":[],"next_after":0,"head":0,"acked_through":0,"more":false})
+    }
+
+    /// A tick of the paused clock: a timer fires at its first whole
+    /// millisecond at or after its deadline.
+    const TICK: Duration = Duration::from_millis(1);
+
     /// A pending long-poll returns as soon as a child's terminal and its
-    /// notice commit; the acceptance committed first wakes it into an
-    /// empty re-read, which it survives.
+    /// notice commit. The clock is held still throughout, so no timer, not
+    /// the 5 s recheck nor the deadline, can end the poll: only the commit
+    /// notification can. Without it the poll waits until the hold's cap
+    /// lapses and then ends at a timer, at least 5 s later on the clock.
     #[test]
     fn a_mailbox_long_poll_returns_as_soon_as_a_notice_commits() {
         let Some(root_dir) =
@@ -353,28 +451,33 @@ mod long_poll {
             return;
         };
         let points = counted(&root_dir, &[REGISTERED]);
-        run(async {
+        paused(async {
+            let still = Still::hold();
             let engine = open(&root_dir);
             let root = open_root(&engine, 4).await;
             let session = spawn_child(&engine, &root).await;
             end_turn_one(&engine, &session, None).await;
             let polling = poller(&engine, json!({"parent":root,"wait_ms":20_000}));
-            hit(&points, REGISTERED, 1).await;
+            registered(&points).await;
             end_unknown(&engine, (&session, 1), (Value::Null, None), json!({})).await;
             let committed = Instant::now();
-            let page = polling.await.unwrap().unwrap();
-            let seen = committed.elapsed();
+            let (page, at) = polling.await.unwrap();
+            still.release().await;
+            let page = page.unwrap();
+            assert_eq!(
+                at - committed,
+                Duration::ZERO,
+                "the poll ended at a timer, not at the commit: {page}"
+            );
             assert_eq!(page["notices"][0]["turn"], format!("{session}/1"), "{page}");
             assert_eq!((&page["head"], &page["next_after"]), (&json!(1), &json!(1)));
-            assert!(
-                seen < PROMPTLY,
-                "the notice was seen {seen:?} after its commit"
-            );
         });
     }
 
     /// A long-poll that finds nothing by `wait_ms` returns the empty page
-    /// at its bound, not before it and not at the recheck.
+    /// at its bound, not before it and not at the recheck. The clock is
+    /// held still until the poll is waiting, so its first read costs no
+    /// clock time; then the next timer it can advance to is the bound.
     #[test]
     fn a_mailbox_long_poll_ends_at_its_bound_with_the_empty_page() {
         let Some(root_dir) = child(
@@ -383,34 +486,33 @@ mod long_poll {
             return;
         };
         let points = counted(&root_dir, &[REGISTERED]);
-        run(async {
+        paused(async {
+            let still = Still::hold();
             let engine = open(&root_dir);
             let root = open_root(&engine, 4).await;
             let started = Instant::now();
-            let page = poller(&engine, json!({"parent":root,"wait_ms":300}))
-                .await
-                .unwrap()
-                .unwrap();
-            let took = started.elapsed();
-            hit(&points, REGISTERED, 1).await;
-            assert_eq!(
-                page,
-                json!({"parent":root,"notices":[],"next_after":0,"head":0,
-                       "acked_through":0,"more":false})
-            );
+            let polling = poller(&engine, json!({"parent":root,"wait_ms":300}));
+            registered(&points).await;
+            still.release().await;
+            let (page, at) = polling.await.unwrap();
+            assert_eq!(page.unwrap(), empty(&root));
+            let took = at - started;
+            let bound = Duration::from_millis(300);
             assert!(
-                took >= Duration::from_millis(300) && took < Duration::from_millis(300) + PROMPTLY,
+                took >= bound && took < bound + TICK,
                 "a 300 ms long-poll took {took:?}"
             );
         });
     }
 
-    /// Fix round 1 #1: `wait_ms` bounds the long-poll's Store reads
-    /// (`store.read.delay_ms` holds each read 800 ms). A re-read pending
-    /// at the bound is cut and the last empty page is the reply; a first
-    /// read pending at the bound gives the empty page at `after` with
-    /// `more: true` and no cursor. Before the fix the cut first read was
-    /// followed by an unbounded read.
+    /// Fix round 1 #1: `wait_ms` bounds the long-poll's Store reads. Each
+    /// case holds the read in Store (a `pause` barrier on that read, whose
+    /// acknowledgement proves Store holds it) and only then lets the clock
+    /// move. A re-read held at the bound is cut and the last empty page is
+    /// the reply; a first read held at the bound gives the empty page at
+    /// `after` with `more: true` and no cursor. The first read stays held
+    /// until the clock is past the bound, so a read issued after the cut,
+    /// as the unbounded fallback did, would answer with the real cursor.
     #[test]
     fn mailbox_wait_ms_bounds_its_store_reads() {
         let Some(root_dir) = child("ownership::long_poll::mailbox_wait_ms_bounds_its_store_reads")
@@ -418,44 +520,56 @@ mod long_poll {
             return;
         };
         let points = counted(&root_dir, &[REGISTERED]);
-        run(async {
+        paused(async {
+            let still = Still::hold();
             let engine = open(&root_dir);
             let root = open_root(&engine, 4).await;
             let session = spawn_child(&engine, &root).await;
             let started = Instant::now();
             let polling = poller(&engine, json!({"parent":root,"wait_ms":400}));
-            hit(&points, REGISTERED, 1).await;
-            let delay = json!({"token":FAILPOINT_TOKEN,"occurrence":1,"action":"delay",
-                "value":800,"persist":true});
-            std::fs::write(points.join("store.read.delay_ms.json"), delay.to_string()).unwrap();
-            // Wakes the poll into a re-read the delay holds past the bound.
-            submit(&engine, &session).await;
-            let page = polling.await.unwrap().unwrap();
-            let took = started.elapsed();
-            assert_eq!(
-                page,
-                json!({"parent":root,"notices":[],"next_after":0,"head":0,
-                       "acked_through":0,"more":false})
-            );
+            registered(&points).await;
+            // The commit wakes the poll into a re-read, its second read.
+            let reread = engine.store.read_count() + 1;
+            held(&points, reread, submit(&engine, &session)).await;
+            still.release().await;
+            let (page, at) = polling.await.unwrap();
+            unhold(&points, reread);
+            assert_eq!(page.unwrap(), empty(&root));
+            let took = at - started;
+            let bound = Duration::from_millis(400);
             assert!(
-                took < Duration::from_millis(400) + PROMPTLY,
-                "a 400 ms long-poll took {took:?}"
+                took >= bound && took < bound + TICK,
+                "a 400 ms long-poll whose re-read was held took {took:?}"
             );
             for (params, next_after) in [
                 (json!({"parent":root,"wait_ms":100}), Value::Null),
                 (json!({"parent":root,"after":0,"wait_ms":100}), json!(0)),
             ] {
+                let still = Still::hold();
+                let first = engine.store.read_count() + 1;
                 let started = Instant::now();
-                let page = poller(&engine, params).await.unwrap().unwrap();
-                let took = started.elapsed();
+                let bound = Duration::from_millis(100);
+                let mut polling = None;
+                held(&points, first, async {
+                    polling = Some(poller(&engine, params.clone()));
+                })
+                .await;
+                still.release().await;
+                // Past the bound, with the first read still held: the poll
+                // has met its deadline before anything more is answered.
+                tokio::time::sleep_until(started + bound + 10 * TICK).await;
+                unhold(&points, first);
+                let (page, at) = polling.unwrap().await.unwrap();
                 assert_eq!(
-                    page,
+                    page.unwrap(),
                     json!({"parent":root,"notices":[],"next_after":next_after,"head":null,
-                           "acked_through":null,"more":true})
+                           "acked_through":null,"more":true}),
+                    "{params}"
                 );
+                let took = at - started;
                 assert!(
-                    took < Duration::from_millis(100) + PROMPTLY,
-                    "a 100 ms long-poll took {took:?}"
+                    took >= bound && took < bound + TICK,
+                    "{params}: a 100 ms long-poll whose first read was held took {took:?}"
                 );
             }
         });
