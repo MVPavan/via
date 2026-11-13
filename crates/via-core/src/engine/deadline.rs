@@ -5,7 +5,7 @@
 //! decision on that clock; Core only acts on their outcome.
 
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -41,6 +41,8 @@ pub(super) struct Trees {
     /// One timer per tree with a deadline and unfinished work, and whether
     /// a receipt registered work since its last settled read began.
     timers: StdMutex<HashMap<RootId, bool>>,
+    /// Timers that panicked: failed tasks, for final shutdown's report.
+    failed: AtomicUsize,
 }
 
 impl Trees {
@@ -63,7 +65,13 @@ impl Trees {
             epoch: (wall, instant),
             clock,
             timers: StdMutex::new(HashMap::new()),
+            failed: AtomicUsize::new(0),
         }
+    }
+
+    /// Timers that panicked since the Engine opened.
+    pub(super) fn failed(&self) -> usize {
+        self.failed.load(Ordering::Acquire)
     }
 
     /// The tree clock, for Store.
@@ -203,13 +211,15 @@ impl Engine {
             timers.insert(root.clone(), false);
             self.unresolved.subscribe_resolved()
         };
-        let at = self.trees.instant(deadline);
-        self.tracker.spawn(tree_timer(
-            Weak::clone(&self.me),
-            root.clone(),
-            at,
-            (self.cancel.clone(), resolved),
-        ));
+        let armed = Armed {
+            engine: Weak::clone(&self.me),
+            root: root.clone(),
+            deadline,
+            cancel: self.cancel.clone(),
+            registered: true,
+        };
+        self.tracker
+            .spawn(tree_timer(armed, self.trees.instant(deadline), resolved));
     }
 
     /// Whether the tree of `root` has no queued or running turn; a read
@@ -419,37 +429,86 @@ pub(super) fn clamped(mut terminal: Terminal, clamped: bool) -> Terminal {
     terminal
 }
 
-/// The timer of the tree of `root` (ownership §6.3). It holds no
+/// A live timer's registration in `timers` (ownership §6.3), held by its
+/// task as a dispatcher holds its `Dispatching` claim: whichever way the
+/// task ends, by its return, a drop or a panic, a registration still its
+/// own leaves `timers`, so no stale entry absorbs later receipts. A panic
+/// is a failed task (runtime §2): it is counted for final shutdown's
+/// report, as Host counts its own, and the tree's timer is armed again
+/// unless final shutdown began; the new timer's first read disarms it when
+/// the tree has no unfinished work.
+struct Armed {
+    engine: Weak<Engine>,
+    root: RootId,
+    /// The tree's deadline, Unix ms, to arm again with.
+    deadline: i64,
+    cancel: via_adapters::CancellationToken,
+    /// The entry in `timers` is still this timer's.
+    registered: bool,
+}
+
+impl Drop for Armed {
+    fn drop(&mut self) {
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        if self.registered {
+            lock(&engine.trees.timers).remove(&self.root);
+        }
+        if std::thread::panicking() {
+            engine.trees.failed.fetch_add(1, Ordering::AcqRel);
+            if !self.cancel.is_cancelled() {
+                engine.arm_tree(&self.root, Some(self.deadline));
+            }
+        }
+    }
+}
+
+/// The timer of the tree of `armed.root` (ownership §6.3). It holds no
 /// sessions: at `at`, the tree's deadline, it sweeps the tree's queued
 /// turns from Store. Before that, after its start and each resolution, it
 /// reads whether the tree is settled, and is disarmed when it is and no
 /// receipt touched it since the read began; a receipt after the disarm
 /// arms a new one. A failed read is retried after a capped backoff, not
 /// left for the next resolution. It ends at final shutdown, which a sweep
-/// honours between its operations.
+/// honours between its operations. Its registration is [`Armed`]'s.
 async fn tree_timer(
-    engine: Weak<Engine>,
-    root: RootId,
+    mut armed: Armed,
     at: tokio::time::Instant,
-    (cancel, mut resolved): (
-        via_adapters::CancellationToken,
-        tokio::sync::watch::Receiver<u64>,
-    ),
+    mut resolved: tokio::sync::watch::Receiver<u64>,
 ) {
+    let root = armed.root.clone();
+    let cancel = armed.cancel.clone();
     let mut backoff = Backoff::new();
     loop {
         let unread = {
-            let Some(engine) = engine.upgrade() else {
+            let Some(engine) = armed.engine.upgrade() else {
                 return;
             };
             if let Some(touched) = lock(&engine.trees.timers).get_mut(&root) {
                 *touched = false;
             }
+            #[cfg(test)]
+            if engine
+                .faults
+                .timer_panics
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                panic!("an injected tree timer failure");
+            }
             match engine.tree_settled(&root).await {
                 Ok(settled) => {
+                    #[cfg(test)]
+                    if settled {
+                        engine.hold(&engine.faults.hold_settled).await;
+                    }
                     let mut timers = lock(&engine.trees.timers);
                     if settled && timers.get(&root) == Some(&false) {
                         timers.remove(&root);
+                        armed.registered = false;
                         return;
                     }
                     backoff.reset();
@@ -468,7 +527,7 @@ async fn tree_timer(
             biased;
             () = cancel.cancelled() => break,
             () = tokio::time::sleep_until(at) => {
-                if let Some(engine) = engine.upgrade() {
+                if let Some(engine) = armed.engine.upgrade() {
                     engine.sweep(&root, &cancel).await;
                 }
                 break;
@@ -480,9 +539,6 @@ async fn tree_timer(
             }
             () = reread => {}
         }
-    }
-    if let Some(engine) = engine.upgrade() {
-        lock(&engine.trees.timers).remove(&root);
     }
 }
 

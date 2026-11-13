@@ -203,6 +203,11 @@ struct Faults {
     cancel_read_fails: AtomicUsize,
     /// This many tree settlement reads of a deadline timer fail.
     settled_unread: AtomicUsize,
+    /// This many deadline timers panic at their next settlement read.
+    timer_panics: AtomicUsize,
+    /// The next deadline timer that reads its tree settled waits for
+    /// `release` before it checks for a receipt meanwhile.
+    hold_settled: AtomicBool,
     /// The next closing cancellation waits for `release` before `admission`.
     hold_before_close: AtomicBool,
     /// The next receipt commit waits for `release` first, holding `admission`.

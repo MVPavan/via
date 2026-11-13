@@ -578,6 +578,77 @@ fn a_receipt_racing_the_disarm_still_expires() {
     });
 }
 
+/// Critical review #2: the `touched` safeguard. The tree's only turn ends
+/// and the timer's read finds the tree settled; held there, before it
+/// disarms, a second child's receipt is published, which only marks the
+/// live timer. Released, the timer sees the mark and stays armed, and at
+/// the deadline the second child expires.
+#[test]
+fn a_receipt_after_a_settled_read_keeps_the_timer() {
+    let Some(root_dir) = child("deadline::a_receipt_after_a_settled_read_keeps_the_timer") else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&root_dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        let first = queued_child(&engine, &root).await;
+        engine.faults.hold_settled.store(true, Ordering::Release);
+        // Its natural end (its launch fails) wakes the timer, whose read
+        // finds the tree settled.
+        dispatch(&engine, &first).await;
+        engine.faults.granted.notified().await;
+        let second = spawn_child(&engine, &root, (SECOND, None))
+            .await
+            .unwrap()
+            .enqueued
+            .unwrap()
+            .0;
+        engine.faults.release.notify_one();
+        yields(100).await;
+        assert_eq!(engine.trees.live(), 1, "the receipt kept the timer");
+        tokio::time::advance(DEADLINE).await;
+        until_queued(&engine, &root, 0).await;
+        assert_failed_never_submitted(&engine, &second).await;
+        swept(&engine).await;
+        still.release().await;
+    });
+}
+
+/// Critical review #1 (runtime §2): a tree timer that fails is supervised.
+/// Its panic removes its registration, counts as a failed task in final
+/// shutdown's report, and arms the tree's timer again, which expires the
+/// tree's queued turn at the deadline.
+#[test]
+fn a_timer_that_panics_is_armed_again_and_still_expires_the_tree() {
+    let Some(root_dir) =
+        child("deadline::a_timer_that_panics_is_armed_again_and_still_expires_the_tree")
+    else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&root_dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        engine.faults.timer_panics.store(1, Ordering::Release);
+        let session = queued_child(&engine, &root).await;
+        spin_until(|| engine.trees.failed() == 1).await;
+        yields(100).await;
+        assert_eq!(engine.trees.live(), 1, "armed again");
+        tokio::time::advance(DEADLINE).await;
+        until_queued(&engine, &root, 0).await;
+        assert_expired(&engine, &root, &session).await;
+        swept(&engine).await;
+        let report = shutdown(&engine).await;
+        assert_eq!(report.failed_tasks, 1, "{report:?}");
+        assert!(
+            !report.store_failed && report.unresolved_turns == 0,
+            "{report:?}"
+        );
+        still.release().await;
+    });
+}
+
 /// Fix round 1 #5: an expiry whose read fails is retried by the timer
 /// after a backoff, with no dispatcher and no permit, and then expires the
 /// turn; the failed read writes nothing and latches nothing.
