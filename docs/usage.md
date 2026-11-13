@@ -366,9 +366,11 @@ repeat with the same key and parameters returns the stored receipt.
 via steer s_7f3k9q2mzr4c --handle-file handle --text "Skip the docs folder."
 ```
 
-Adds the text to the session's running turn. It never starts a turn: with
-no turn running it fails `no_active_turn`, and a steer sent while the turn is
-being submitted waits for its acceptance. On success it prints
+Adds the text to the session's running turn. VIA never starts a turn for
+it: with no turn running it fails `no_active_turn`, and a steer sent while the
+turn is being submitted waits for its acceptance. One exception, on Claude: a
+steer that misses the turn can make Claude start a turn of its own, which VIA
+stops (see the Claude bullet below). On success it prints
 `{turn, delivery}` once the vendor took the input into that turn, with
 `delivery` the route's declared semantics. `--op-key K` makes the call safe to
 retry: a repeat with the same key and byte-identical parameters returns
@@ -686,11 +688,14 @@ Common errors (`data.kind`) and what to do:
 | `queue_full` | 8 turns already queued in the session; wait or cancel some |
 | `wait_timeout` | the turn is still running; call `wait` again or raise `--timeout-ms` |
 | `turn_not_finished` | `result` on a running turn; use `wait` |
-| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait |
+| `admission_refused` | a daemon-wide limit was hit, e.g. free disk space below the floor (default 5 GiB, `disk.free_floor`) or too many unresolved turns; free space or wait. On `steer`, `data.reason: control_lane_full`: too many steers wait in this turn (wait and retry), or the steer is too large for the route (shorten it; waiting will not help) |
+| `no_active_turn` | `steer` found no running turn; nothing was applied. Use `resume` to start a turn |
+| `turn_mismatch` | `steer --expect-turn N` named another turn than the running one; nothing was applied |
+| `steer_failed` | `data.reason: not_steerable`: the turn cannot take a steer now (nothing applied; retry later or `resume`). `not_delivered`: delivery uncertain, the agent may still act on it. `not_recorded`: delivered, but VIA could not record it. See [`steer`](#steer-input-into-the-running-turn) |
 | `version_mismatch` | a daemon from a different `via` binary is running; `via daemon stop` it (it must be idle) and retry |
 | `daemon_stopping` | the daemon is shutting down; retry after it exits |
 | `store_error` | VIA could not persist state; see `via daemon status` (`health`, `store_failure`) and `<state>/via.log`. Do not blindly resend an unkeyed `spawn`; retry with the same `--idempotency-key` |
-| `daemon_unreachable` (exit 4) | read `message`: it carries the daemon's startup error. Common causes: an invalid `daemon.json` (`daemon config invalid: …`, daemon exit 78); `runtime directory too long` (anchor socket paths must fit 108 bytes, so set a shorter `VIA_RUNTIME_DIR`); a daemon serving another state directory |
+| `daemon_unreachable` (exit 4) | on `steer`, the reply did not come within `--timeout-ms` (the steer still proceeds in the daemon): repeat the call with the same `--op-key` to read its outcome. Otherwise read `message`: it carries the daemon's startup error. Common causes: an invalid `daemon.json` (`daemon config invalid: …`, daemon exit 78); `runtime directory too long` (anchor socket paths must fit 108 bytes, so set a shorter `VIA_RUNTIME_DIR`); a daemon serving another state directory |
 
 ## Warnings
 
@@ -751,7 +756,7 @@ are refused (the daemon will not start). Example:
 - **Linux x86_64 only.** macOS, ARM64 Linux and Windows are not supported in
   this release.
 - **`steer`** differs per route:
-  - Claude: accepted only while a tool runs; otherwise `not_steerable`.
+  - Claude: accepted only while a tool runs; otherwise `not_steerable`. A steer that misses the turn can make Claude start a turn of its own, which VIA stops at once; the text may stay in the session's history.
   - Codex: partial; the input joins the running turn after its current tool or model call at the latest.
   - OpenCode: no `steer`; cancel and resume instead.
   - Pi: partial; the input reaches the model at its next call, after any running tool call; text starting with `/skill:` is refused.

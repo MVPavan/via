@@ -290,7 +290,10 @@ follows the commit of its `steer.delivered` event; if that commit fails, the
 reply is `store_error`, never success. A steer reaches
 only the turn it selected: if that turn ends before the input is admitted,
 the steer is `turn_mismatch` or `no_active_turn` and no successor receives
-it (C2 `SteerInput.turn`). Errors: `unsupported_verb` (`data.verb:"steer"`),
+it (C2 `SteerInput.turn`). One route exception (owner, 2026-11-13): on
+`claude-cli` a steer that misses its turn can make Claude start a vendor turn
+of its own; VIA stops it on reading the turn's result and answers
+`not_delivered` (C2 A3, Claude packet). Errors: `unsupported_verb` (`data.verb:"steer"`),
 `no_active_turn`, `turn_mismatch`, `invalid_handle`, `admission_refused`
 (`data.reason:"control_lane_full"`: the session's control lane is full and
 nothing was written, C2 §2), and `steer_failed`: `data.reason` `not_steerable`
