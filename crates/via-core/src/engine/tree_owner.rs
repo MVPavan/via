@@ -15,7 +15,7 @@ use super::latch::{FailureScope, FailureSite, WriteOutcome};
 use super::queue::{CancelStep, CloseOrder, Owner, QueuedOutcome, Slot, StopSpec};
 use super::stop::StopMode;
 use super::tree::unix_ms;
-use super::tree_op::LiveOp;
+use super::tree_op::{LiveOp, OpReply};
 use super::tree_result::{split, terminal};
 use super::{Admission, Engine, lock};
 use crate::api::rfc3339;
@@ -102,15 +102,27 @@ impl Engine {
                 return;
             }
             Ended::Stopped(error) => {
-                if op.close {
-                    let mut closing = lock(&self.closing);
-                    for session in &op.closing {
-                        closing.remove(session);
-                    }
-                }
+                self.release_closing(op);
                 Err(error)
             }
         };
+        self.retire_op(op, reply);
+    }
+
+    /// A close's sessions leave the in-memory closing set: the operation
+    /// a force or the latch stopped no longer holds them here; Store keeps
+    /// its `closing` marks for the next start.
+    fn release_closing(&self, op: &LiveOp) {
+        if op.close {
+            let mut closing = lock(&self.closing);
+            for session in &op.closing {
+                closing.remove(session);
+            }
+        }
+    }
+
+    /// Publishes an operation's final `reply` and leaves the owner count.
+    fn retire_op(&self, op: &LiveOp, reply: OpReply) {
         op.reply.send_replace(Some(reply));
         self.tree_owners
             .send_modify(|owners| *owners = owners.saturating_sub(1));
@@ -184,11 +196,11 @@ impl Engine {
             let Some(slot) = self.slot(session) else {
                 continue;
             };
-            if let Some(outcome) = self.cancel_step(&slot, session, *turn, force_at).await {
+            if let Some(outcome) = self.cancel_step(op, &slot, session, *turn, force_at).await {
                 joined.push((slot, session, *turn, outcome));
             }
         }
-        if let Err(ended) = self.settle_joined(joined, force_at).await {
+        if let Err(ended) = self.settle_joined(op, joined, force_at).await {
             return ended;
         }
         // The early reply waits for every queued target's cancellation
@@ -264,6 +276,7 @@ impl Engine {
     /// is that cancellation's.
     async fn settle_joined(
         &self,
+        op: &LiveOp,
         joined: Vec<(Arc<Slot>, &SessionId, TurnNumber, Joined)>,
         force_at: Instant,
     ) -> Result<(), Ended> {
@@ -286,7 +299,7 @@ impl Engine {
                 ) {
                     break;
                 }
-                match self.cancel_step(&slot, session, turn, force_at).await {
+                match self.cancel_step(op, &slot, session, turn, force_at).await {
                     Some(next) => outcome = next,
                     None => break,
                 }
@@ -307,7 +320,8 @@ impl Engine {
     /// one stays `Cancelling`: the daemon latches.
     async fn cancel_step(
         &self,
-        slot: &Slot,
+        op: &LiveOp,
+        slot: &Arc<Slot>,
         session: &SessionId,
         turn: TurnNumber,
         force_at: Instant,
@@ -315,7 +329,7 @@ impl Engine {
         match slot.cancel_step(turn, StopSpec::CancelAt { force_at }) {
             CancelStep::Queued => {
                 // Owns the turn's cancellation: runs to its outcome.
-                let _held = Held { slot, turn };
+                *lock(&op.held) = Some((Arc::clone(slot), turn));
                 #[cfg(test)]
                 if self
                     .faults
@@ -338,6 +352,7 @@ impl Engine {
                         slot.gated(turn, CancelCause::Cancel);
                     }
                 }
+                *lock(&op.held) = None;
                 None
             }
             CancelStep::Joined(outcome) => Some(outcome),
@@ -508,16 +523,21 @@ impl Engine {
     }
 }
 
-/// An owner task's supervision (runtime §2), held by the task as a deadline
-/// timer holds its registration: however the task ends, its operation is
-/// answered. A panic is an internal fault, never retried in this daemon: it
-/// counts as a failed task for final shutdown's report, and the operation
-/// errors as a Store failure errors it (ownership §3.8): its waiters and
-/// joins get `store_error` with `operation_state: "open"`, and its intent,
-/// fences and `closing` marks stay in Store for the next start's replay,
-/// unfinished work for idle exit and `--drain` (runtime §6.3). It does not
-/// latch: the owner writes Store only through paths that report their own
-/// failures. A queued target the task held is released by [`Held`].
+/// An owner task's supervision (runtime §2, §7), held by the task as a
+/// deadline timer holds its registration (`deadline.rs`'s `Armed`). A
+/// panic is an internal fault, never retried in this daemon, handled as a
+/// timer's is: it counts as a failed task for final shutdown's report, and
+/// it latches at daemon scope as an uncertain write does (`commit_uncertain`,
+/// runtime §7.2): a Store write the dead task made or admitted may or may
+/// not have committed, its turn's terminal included, so no outcome is
+/// assumed. Phase one runs here, so admission and dispatch stop at once.
+/// Then a queued target the task held goes back to `Waiting`, its joined
+/// callers answered `store_error`: under the latch it is never granted nor
+/// cancelled again here (the dispatcher's force path writes nothing), and
+/// restart recovery reads what Store has. The operation ends as one the
+/// latch stopped: its waiters get `store_error`, and its intent, fences and
+/// `closing` marks stay in Store, which the next start's replay finishes
+/// (runtime §6.3, ownership §8.2).
 struct Owning {
     engine: Weak<Engine>,
     op: Arc<LiveOp>,
@@ -528,27 +548,19 @@ impl Drop for Owning {
         if !std::thread::panicking() {
             return;
         }
-        if let Some(engine) = self.engine.upgrade() {
-            engine.tree_owners_failed.fetch_add(1, Ordering::AcqRel);
+        let Some(engine) = self.engine.upgrade() else {
+            return;
+        };
+        engine.tree_owners_failed.fetch_add(1, Ordering::AcqRel);
+        engine.signal.report(
+            FailureSite::TreeOp,
+            WriteOutcome::Uncertain,
+            FailureScope::Daemon,
+        );
+        if let Some((slot, turn)) = lock(&self.op.held).take() {
+            slot.cancel_failed(turn, QueuedOutcome::ReadFailed);
         }
-        self.op.error();
-    }
-}
-
-/// A queued target's cancellation an owner task holds. If the task panics
-/// holding it, the turn goes to its dispatcher with the operation's cause,
-/// as a rollback does (runtime §6.3): cancelled with no harness-process
-/// slot, its joined callers answered by that cancellation, and nothing
-/// left owned by the dead task. A turn already popped is untouched.
-struct Held<'a> {
-    slot: &'a Slot,
-    turn: TurnNumber,
-}
-
-impl Drop for Held<'_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            self.slot.gated(self.turn, CancelCause::Cancel);
-        }
+        engine.release_closing(&self.op);
+        engine.retire_op(&self.op, Err(ApiError::STORE));
     }
 }

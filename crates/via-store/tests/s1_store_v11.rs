@@ -41,6 +41,12 @@ const GOLDEN: &[(&str, &str, &str, &str)] = &[
     ),
     (
         "index",
+        "anchors_unproven_turn",
+        "anchors",
+        "CREATE INDEX anchors_unproven_turn ON anchors(owner_session, owner_turn) WHERE absence_time IS NULL",
+    ),
+    (
+        "index",
         "events_turn",
         "events",
         "CREATE INDEX events_turn ON events(session_id,turn,seq)",

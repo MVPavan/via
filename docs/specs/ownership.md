@@ -772,6 +772,8 @@ CREATE INDEX sessions_tree ON sessions(tree_root, state) WHERE tree_root IS NOT 
 CREATE INDEX sessions_children ON sessions(tree_root, parent_session, state)
   WHERE tree_root IS NOT NULL;
 CREATE INDEX turns_live ON turns(session_id, number) WHERE state IN ('queued','running');
+CREATE INDEX anchors_unproven_turn ON anchors(owner_session, owner_turn)
+  WHERE absence_time IS NULL;
 CREATE TABLE mail (
   owner TEXT NOT NULL,                   -- root id or parent session id
   seq INTEGER NOT NULL CHECK(seq >= 1),
@@ -807,7 +809,9 @@ closure check name the open states (`state IN ('active','idle')`) in
 `turns_live`; restart recovery pages open operations by root through
 `tree_ops_open`; the cleanup evidence read (§3.11) follows
 `anchors_unproven` in anchor order, so its 4,096-row limit bounds the rows
-examined, inside one server anchor's links too.
+examined, inside one server anchor's links too; a cancel target's own
+evidence (§3.9) is one seek of `anchors_unproven_turn` by its turn and one
+of its `server_turns` link, whatever other evidence exists.
 
 Rules the Store enforces in its batches (cross-row or cross-column, so not
 expressible as `ALTER TABLE` column constraints):

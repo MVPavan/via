@@ -55,6 +55,9 @@ pub(super) struct LiveOp {
     /// target sessions and a session node. Empty for a cancel.
     pub(super) closing: HashSet<SessionId>,
     pub(super) control: StdMutex<Control>,
+    /// The queued target whose cancellation the owner task holds, for its
+    /// supervision ([`super::tree_owner`]'s `Owning`).
+    pub(super) held: StdMutex<Option<(Arc<super::queue::Slot>, crate::TurnNumber)>>,
     /// The final reply, retained for later subscribers.
     pub(super) reply: watch::Sender<Option<OpReply>>,
     /// A cancel's early reply, once its queued targets are cancelled and
@@ -100,6 +103,7 @@ impl LiveOp {
                 deadline_ms: row.deadline_ms,
                 current: None,
             }),
+            held: StdMutex::new(None),
             reply: watch::Sender::new(None),
             sent: watch::Sender::new(None),
             errored: AtomicBool::new(false),

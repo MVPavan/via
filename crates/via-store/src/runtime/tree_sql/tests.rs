@@ -10,7 +10,8 @@ use rusqlite::{Connection, StatementStatus, ToSql};
 
 use super::{
     CHILD_COUNTS, CHILDREN_OPEN, EVIDENCE_ROWS, LIVE_TURNS, OPEN_OPERATION, OPEN_OPS_PAGE,
-    SUBTREE_OPEN, TREE_HAS_OPEN, TREE_OPEN, TREE_QUEUED, TREE_TURNS, read_cleanup_evidence,
+    SUBTREE_OPEN, TREE_HAS_OPEN, TREE_OPEN, TREE_QUEUED, TREE_TURNS, UNPROVEN_TURN,
+    read_cleanup_evidence,
 };
 use crate::{
     EVIDENCE_SCAN, EvidenceScope, Node, RootId, STATUS_QUEUE,
@@ -175,6 +176,13 @@ fn status_reads() -> Vec<Read> {
             TREE_QUEUED,
             vec![Box::new(ROOT)],
             "sessions_tree",
+        ),
+        // O4: a cancel target's own cleanup evidence (ownership §3.9).
+        read(
+            "target cleanup evidence",
+            UNPROVEN_TURN,
+            vec![Box::new(PARENT), Box::new(1)],
+            "anchors_unproven_turn",
         ),
     ]
 }
@@ -379,4 +387,78 @@ fn o1_cleanup_evidence_examines_at_most_the_scan_bound() {
     let conn = store(0, u32::try_from(EVIDENCE_SCAN).unwrap());
     let evidence = read_cleanup_evidence(&conn, &root, EvidenceScope::Descendants).unwrap();
     assert!(evidence.incomplete);
+}
+
+/// Adds `count` unproven turn anchors that are not `PARENT`'s turn 1: half
+/// of other sessions, half of other turns of `PARENT`.
+fn unrelated_evidence(conn: &Connection, count: u32) {
+    let tx = conn.unchecked_transaction().unwrap();
+    let mut anchor = tx
+        .prepare(
+            "INSERT INTO anchors(anchor_id,generation,marker,socket_path,owner_session,owner_turn,
+                uid,boot_id,pid_namespace,phase,record_version)
+             VALUES (?1,'g','m','/s',?2,?3,1000,'b','n','intent',1)",
+        )
+        .unwrap();
+    for index in 0..count {
+        let (session, turn) = if index % 2 == 0 {
+            (format!("s_5{index:011}"), 1)
+        } else {
+            (PARENT.to_owned(), 100_000 + index)
+        };
+        anchor
+            .execute(rusqlite::params![format!("0u{index:08}"), session, turn])
+            .unwrap();
+    }
+    drop(anchor);
+    tx.commit().unwrap();
+}
+
+/// Fix round 5 #6 (ownership §1, §3.9, §7.1): a cancel target's own cleanup
+/// evidence is one seek by its turn, never a walk of other evidence. With
+/// 10,000 unrelated unproven turn anchors, sorted before any other, the
+/// read seeks `anchors_unproven_turn` and takes the VM steps it takes with
+/// ten, and still finds the target's own unproven anchor or link.
+#[test]
+fn o4_target_evidence_seeks_its_turn_whatever_other_evidence_exists() {
+    let few = store(10, 10);
+    unrelated_evidence(&few, 10);
+    let many = store(10, 10);
+    unrelated_evidence(&many, 10_000);
+    let read = reads()
+        .into_iter()
+        .find(|read| read.name == "target cleanup evidence")
+        .unwrap();
+    let plan = plan(&many, &read);
+    assert!(
+        plan.iter().any(|line| line
+            == "SEARCH anchors USING INDEX anchors_unproven_turn (owner_session=? AND owner_turn=?)"),
+        "{plan:?}"
+    );
+    // Seeks only: the one scan is the outer `SELECT`'s constant row.
+    assert!(
+        plan.iter()
+            .all(|line| !line.starts_with("SCAN") || line == "SCAN CONSTANT ROW"),
+        "{plan:?}"
+    );
+    assert_eq!(run(&few, &read), run(&many, &read));
+    let unproven = |conn: &Connection| -> bool {
+        conn.query_row(UNPROVEN_TURN, rusqlite::params![PARENT, 1], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    assert!(!unproven(&many));
+    // Its own unproven anchor counts; so does a link to an unproven server.
+    many.execute(
+        "INSERT INTO anchors(anchor_id,generation,marker,socket_path,owner_session,owner_turn,
+            uid,boot_id,pid_namespace,phase,record_version)
+         VALUES ('zz','g','m','/s',?1,1,1000,'b','n','intent',1)",
+        [PARENT],
+    )
+    .unwrap();
+    assert!(unproven(&many));
+    few.execute("INSERT INTO server_turns VALUES (?1,1,'z')", [PARENT])
+        .unwrap();
+    assert!(unproven(&few));
 }

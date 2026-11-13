@@ -1563,9 +1563,10 @@ pub(super) fn read_tree_settle(
 }
 
 /// Whether turn (?1, ?2) has outstanding cleanup evidence (§3.11): an
-/// anchor it owns, read through `anchors_unproven`, or the server anchor
-/// its link names, whose absence is not proved.
-const UNPROVEN_TURN: &str = "SELECT EXISTS(SELECT 1 FROM anchors
+/// anchor it owns, one seek of `anchors_unproven_turn`, or the server
+/// anchor its link names (one primary-key seek each), whose absence is not
+/// proved. Other turns' evidence is never read.
+pub(super) const UNPROVEN_TURN: &str = "SELECT EXISTS(SELECT 1 FROM anchors
          WHERE absence_time IS NULL AND owner_session=?1 AND owner_turn=?2)
      OR EXISTS(SELECT 1 FROM server_turns l JOIN anchors a ON a.anchor_id=l.anchor_id
          WHERE l.session_id=?1 AND l.turn=?2 AND a.absence_time IS NULL)";

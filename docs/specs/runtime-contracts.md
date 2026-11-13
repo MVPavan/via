@@ -1187,7 +1187,7 @@ exactly:
 | `spawn_keys` | PK `key`; FK `session_id`; `identity_len`, `identity_sha256` (32 bytes checked: the exact retry identity's length and SHA-256, never its bytes); `receipt`; kept for the session's lifetime |
 | `operations` | PK (`session_id`, `op_key`); `verb` `resume`, `close` or `steer`; `identity_len`, `identity_sha256`; `turn` with FK (`session_id`, `turn`); `result`; a `resume` row is committed in the same transaction as the queued turn. A close or steer row may have a null result while in progress. A steer row is committed before the steer is checked or its input goes to the driver. Its result is committed exactly once: in the `steer.delivered` transaction, or alone for a refusal. The update must change exactly that open steer row; a missing key, another verb's key or a resolved intent is refused and rolls the transaction back. Restart recovery gives every open steer row the uncertain outcome before admission. The partial index `operations_open_steers` (verb `steer`, result null) finds these rows |
 | `events` | PK (`session_id`, `seq`), FK session; `turn` (deferred composite FK to `turns`); `type`; `event` (canonical JSON; late and time live inside it); index (`session_id`, `turn`, `seq`); `seq` allocated by Core and checked transactionally |
-| `anchors` | PK `anchor_id`; `generation`, `marker`, `socket_path`; owner: either (`owner_session`, `owner_turn`) FK turn, or `owner_server` (exactly one, checked; unique where present); `uid`, `boot_id`, `pid_namespace`; `phase` `intent`, `identified` or `arm_intent`; `record_version`; nullable identity `pid`, `pgid`, `start_ticks`; `vendor_pid`; `absence_time`. Partial index `anchors_unproven` on `anchor_id` where `absence_time IS NULL` |
+| `anchors` | PK `anchor_id`; `generation`, `marker`, `socket_path`; owner: either (`owner_session`, `owner_turn`) FK turn, or `owner_server` (exactly one, checked; unique where present); `uid`, `boot_id`, `pid_namespace`; `phase` `intent`, `identified` or `arm_intent`; `record_version`; nullable identity `pid`, `pgid`, `start_ticks`; `vendor_pid`; `absence_time`. Partial index `anchors_unproven` on `anchor_id` where `absence_time IS NULL`; from v11, partial index `anchors_unproven_turn` on (`owner_session`, `owner_turn`) under the same condition (ownership §7.1) |
 | `server_turns` | PK (`session_id`, `turn`) FK turn; `anchor_id` FK anchor (a server-owned anchor, checked at insert, for a `running` turn); `WITHOUT ROWID`; index on `anchor_id`. Written by Host before the turn's first vendor byte; deleted in the transaction that commits the turn's terminal when the turn's cleanup is `quiescent`, so a remaining link means the turn runs or may have left work on that server; read by restart recovery, final shutdown, and the close and status cleanup predicate |
 | `roots` | PK `id` (`r_` + 12 Crockford); `handle_hash` 32 bytes checked; `receipt` (the `root/open` result); `state` `open`, `closing` or `closed`; `max_children` 1–32; `max_depth` 1–4; nullable `deadline_ms` (absolute Unix ms) and `ceiling` (C1 bound JSON); `mail_head`, `mail_acked` (checked `0 ≤ mail_acked ≤ mail_head`); `close_result`; `label`; `created_ms`, `updated_ms`. Committed by the `root/open` receipt batch with its key. `closed`, its `close_result` and the root close operation's result and `done` commit in one transaction, only once no session of the tree is open, and `closed` never changes back (ownership §3.10) |
 | `root_keys` | PK `key`; FK `root_id`; `identity_len`, `identity_sha256` (32 bytes checked); `receipt`; a namespace of its own, kept for the root's lifetime |
@@ -1439,12 +1439,16 @@ Without `drain` or `force`, a stop with active turns is refused
   the final shutdown bound without completing its row, which the next start
   replays (§6.3). Idle exit waits for an open operation too, one errored in
   this daemon (C1 §3.18) included: its intent stays open. An owner task
-  that panics is an internal fault, never retried in this daemon: it is a
-  failed task in final shutdown's report (`failed_tasks`), and its
-  operation errors as a Store failure errors it (waiters and joins get
-  `store_error`, its intent stays open for the next start's replay); a
-  queued target it held goes to its dispatcher with the operation's cause
-  (§6.3). It does not latch.
+  that panics is an internal fault, never retried in this daemon, handled
+  as a tree deadline timer's panic is (§8): it is a failed task in final
+  shutdown's report (`failed_tasks`), and it latches as an uncertain write
+  does (§7: `store_failure.kind` `commit_uncertain`, scope `daemon`),
+  since a write it made or admitted may or may not have committed. Its
+  waiters and joins get `store_error`; its intent, fences and `closing`
+  marks stay in Store, and the next start's replay finishes the operation
+  (§6.3). A queued target it held goes back to `Waiting`, where the latch
+  refuses its grant and the force path writes nothing for it; restart
+  recovery reads what Store has.
 - Daemon shutdown produces no leftover report (C2 §4.2 limitation).
 
 Final shutdown has **one absolute 10 s deadline** covering client closes,
@@ -1613,7 +1617,10 @@ latches. Other requests, turns and sessions are unaffected.
 
 Core latches daemon health to `StoreFailed` when any write's outcome is
 uncertain, when a turn's resolution write or terminal retry fails in any
-way (a revision known not to have committed excepted), or when SQLite reports corruption. The latch broadcasts through a
+way (a revision known not to have committed excepted), when SQLite reports corruption,
+or when a task that writes Store panics (a tree deadline timer, §8, or a
+tree operation's owner task, §6.2): its writes' outcomes are then
+unknown, so it latches as an uncertain write does (`commit_uncertain`). The latch broadcasts through a
 reserved watch channel and stops admission and dispatch immediately. A
 watcher is independent of Store's work queue.
 

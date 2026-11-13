@@ -227,6 +227,9 @@ struct Faults {
     /// This many tree cancel owner tasks panic right after they take a
     /// queued target's cancellation.
     owner_panics: AtomicUsize,
+    /// This many queued cancellations panic after their terminal commit,
+    /// before the turn leaves the queue.
+    panic_after_cancel_commit: AtomicUsize,
     /// The next deadline timer that reads its tree settled waits for
     /// `release` before it checks for a receipt meanwhile.
     hold_settled: AtomicBool,

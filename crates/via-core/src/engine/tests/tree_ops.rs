@@ -1061,58 +1061,111 @@ fn tree_results_report_outstanding_cleanup_evidence() {
     });
 }
 
-/// Fix round 4 #3 (runtime §2, §6.3; ownership §3.8): a tree cancel owner
-/// task that panics right after it takes its queued target is supervised.
-/// Its waiter and a later join get `store_error` naming the operation,
-/// still open, as an errored one's; the intent stays open in Store and
-/// counts as unfinished work; the target it held goes to its dispatcher
-/// with the operation's cause, which cancels it, never submitted; nothing
-/// latches; final shutdown reports one failed task.
-#[test]
-fn a_panicked_owner_errors_its_operation_and_releases_its_target() {
-    let Some(dir) =
-        child("tree_ops::a_panicked_owner_errors_its_operation_and_releases_its_target")
-    else {
-        return;
-    };
+/// Fix rounds 4 and 5 #3 (runtime §2, §7; ownership §3.8, §8.2): a tree
+/// cancel owner task that panics while it holds its queued target is
+/// supervised as a deadline timer is. It latches `commit_uncertain` at
+/// daemon scope, once; final shutdown reports one failed task. Its waiter
+/// and a join get `store_error`; the intent stays open in Store. The
+/// target goes back to `Waiting`, and its dispatcher, under the latch,
+/// neither submits it nor tries another cancellation (the one failure stays
+/// the only one recorded). The next start's replay finishes the operation,
+/// the target never submitted. `after_commit`: the panic comes after the
+/// target's terminal commit, before the turn leaves the queue; else before
+/// its cancellation reads anything.
+fn a_panicked_owner_latches_and_replay_finishes(dir: &Path, after_commit: bool) {
     run(async {
-        let engine = open(&dir);
-        let root = open_root(&engine, 1).await;
-        let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
-        engine.faults.owner_panics.store(1, Ordering::Release);
-        let cancel = json!({"root":root,"handle":ROOT_HANDLE,"tree":true});
-        let answered = |raw: Value| {
-            let engine = &engine;
-            async move {
-                tokio::time::timeout(Duration::from_secs(10), tree_cancel(engine, &raw))
-                    .await
-                    .expect("the operation is answered")
-                    .unwrap_err()
+        let raw = |root: &str| json!({"root":root,"handle":ROOT_HANDLE,"tree":true,"wait":true,"op_key":"k-p"});
+        let (root, a) = {
+            let engine = open(dir);
+            let root = open_root(&engine, 1).await;
+            let a = spawn_under(&engine, (&root, ROOT_HANDLE), A_HANDLE).await;
+            if after_commit {
+                engine
+                    .faults
+                    .panic_after_cancel_commit
+                    .store(1, Ordering::Release);
+            } else {
+                engine.faults.owner_panics.store(1, Ordering::Release);
             }
+            let answered = |raw: Value| {
+                let engine = &engine;
+                async move {
+                    tokio::time::timeout(Duration::from_secs(10), tree_cancel(engine, &raw))
+                        .await
+                        .expect("the operation is answered")
+                        .unwrap_err()
+                }
+            };
+            assert_eq!(answered(raw(&root)).await.kind, ApiError::STORE.kind);
+            assert!(engine.store_failed());
+            let latched = || {
+                let status = engine.store_failure_status().unwrap();
+                (
+                    status["kind"].clone(),
+                    status["scope"].clone(),
+                    status["count"].clone(),
+                )
+            };
+            let once = (json!("commit_uncertain"), json!("daemon"), json!(1));
+            assert_eq!(latched(), once);
+            let row = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
+                .await
+                .expect("the intent stays open");
+            assert!(row.done_ms.is_none());
+            assert_eq!(answered(raw(&root)).await.kind, ApiError::STORE.kind);
+            // The latch's force path: no grant, and no second cancellation.
+            dispatch(&engine, &a).await;
+            let submitted: bool = db(dir)
+                .query_row(
+                    "SELECT submitted_at IS NOT NULL FROM turns WHERE session_id=?1 AND number=1",
+                    [a.as_str()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!submitted);
+            let committed = cancel_cause(dir, &a, 1);
+            assert_eq!(committed.is_some(), after_commit, "{committed:?}");
+            assert_eq!(latched(), once);
+            let report = super::shutdown(&engine).await;
+            assert_eq!(report.failed_tasks, 1, "{report:?}");
+            (root, a)
         };
-        let error = answered(cancel.clone()).await;
-        let row = op_row(&engine, TreeOpLookup::Open(root_id(&root)))
-            .await
-            .expect("the intent stays open");
-        assert!(row.done_ms.is_none());
-        let named = json!({"operation":row.id.0,"operation_state":"open"});
-        assert_eq!(error.kind, ApiError::STORE.kind);
-        assert_eq!(error.detail.as_deref(), Some(&named));
-        let joined = answered(cancel).await;
+        let engine = open(dir);
+        engine.recover().await.unwrap();
+        engine.hand_off_queued().await.unwrap();
+        let result = tree_cancel(&engine, &raw(&root)).await.unwrap();
         assert_eq!(
-            (joined.kind, joined.detail.as_deref()),
-            (ApiError::STORE.kind, Some(&named))
+            (&result["state"], &result["recovered"], &result["targets"]),
+            (
+                &json!("done"),
+                &json!(true),
+                &json!({"queued":1,"running":0})
+            ),
+            "{result}"
         );
-        assert_eq!(engine.tree_operations(), 1);
-        assert_eq!(engine.faults.owner_panics.load(Ordering::Acquire), 0);
-        // The released target: its dispatcher cancels it with no slot.
-        dispatch(&engine, &a).await;
-        assert_eq!(cancel_cause(&dir, &a, 1).as_deref(), Some("cancel"));
+        assert_eq!(result["outcomes"]["cancelled"], 1, "{result}");
+        assert_eq!(cancel_cause(dir, &a, 1).as_deref(), Some("cancel"));
         assert!(submitted_at(&engine, &a, 1).await.is_null());
         assert!(!engine.store_failed());
-        let report = super::shutdown(&engine).await;
-        assert_eq!(report.failed_tasks, 1, "{report:?}");
     });
+}
+
+#[test]
+fn an_owner_panic_before_its_write_latches_and_replay_finishes() {
+    if let Some(dir) =
+        child("tree_ops::an_owner_panic_before_its_write_latches_and_replay_finishes")
+    {
+        a_panicked_owner_latches_and_replay_finishes(&dir, false);
+    }
+}
+
+#[test]
+fn an_owner_panic_after_its_commit_latches_and_replay_finishes() {
+    if let Some(dir) =
+        child("tree_ops::an_owner_panic_after_its_commit_latches_and_replay_finishes")
+    {
+        a_panicked_owner_latches_and_replay_finishes(&dir, true);
+    }
 }
 
 /// Fix round 4 #5 (C1 §3.18 check order, §3.6): a close's `deadline_ms: 0`

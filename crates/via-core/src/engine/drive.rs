@@ -1333,6 +1333,17 @@ impl Engine {
                 return Cancelled::Failed(outcome);
             }
         };
+        #[cfg(test)]
+        if self
+            .faults
+            .panic_after_cancel_commit
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            panic!("an injected failure after a queued cancellation's commit");
+        }
         slot.pop(turn);
         self.unresolved.resolve(session, turn);
         self.queued.fetch_sub(1, Ordering::AcqRel);
