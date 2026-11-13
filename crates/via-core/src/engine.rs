@@ -205,6 +205,8 @@ struct Faults {
     settled_unread: AtomicUsize,
     /// This many deadline timers panic at their next settlement read.
     timer_panics: AtomicUsize,
+    /// This many deadline timers panic right after they claim a turn.
+    expiry_panics: AtomicUsize,
     /// The next deadline timer that reads its tree settled waits for
     /// `release` before it checks for a receipt meanwhile.
     hold_settled: AtomicBool,

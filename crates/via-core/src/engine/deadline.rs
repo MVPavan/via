@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex as StdMutex, Weak};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, SystemTime};
 
 use via_store::{
@@ -214,12 +214,14 @@ impl Engine {
         let armed = Armed {
             engine: Weak::clone(&self.me),
             root: root.clone(),
-            deadline,
-            cancel: self.cancel.clone(),
             registered: true,
+            claim: None,
         };
-        self.tracker
-            .spawn(tree_timer(armed, self.trees.instant(deadline), resolved));
+        self.tracker.spawn(tree_timer(
+            armed,
+            self.trees.instant(deadline),
+            (self.cancel.clone(), resolved),
+        ));
     }
 
     /// Whether the tree of `root` has no queued or running turn; a read
@@ -249,18 +251,25 @@ impl Engine {
     /// Store names none. Store refuses receipts after the deadline, so the
     /// tree gains no new queued turn meanwhile. Under force or the latch
     /// nothing is written: their paths settle the queue. Final shutdown
-    /// (`cancel`) is honoured only between operations: an expiry the sweep
-    /// owns, its Store write included, finishes and its outcome is observed,
-    /// so the session head stays true for the force path.
-    async fn sweep(&self, root: &RootId, cancel: &via_adapters::CancellationToken) {
+    /// (its fence, or `cancel`) is honoured only between operations: an
+    /// expiry the sweep owns, its Store write included, finishes and its
+    /// outcome is observed, so the session head stays true for the force
+    /// path. The turn the sweep holds is in `held`, for [`Armed`].
+    async fn sweep(
+        &self,
+        root: &RootId,
+        cancel: &via_adapters::CancellationToken,
+        held: &mut Option<Held>,
+    ) {
+        let sweeping = || self.grant() && !self.final_shutdown() && !cancel.is_cancelled();
         let mut backoff = Backoff::new();
-        while self.grant() && !cancel.is_cancelled() {
+        while sweeping() {
             let mut busy = false;
             match self.store.tree_expirable(root).await {
                 Ok(rows) if rows.is_empty() => return,
                 Ok(rows) => {
                     for (session, turn) in rows {
-                        if !self.grant() || cancel.is_cancelled() {
+                        if !sweeping() {
                             return;
                         }
                         let taken = self
@@ -271,7 +280,21 @@ impl Engine {
                             busy = true;
                             continue;
                         };
-                        match self.expire_owned(&slot, &session, turn).await {
+                        *held = Some((Arc::clone(&slot), session.clone(), turn));
+                        #[cfg(test)]
+                        if self
+                            .faults
+                            .expiry_panics
+                            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                                left.checked_sub(1)
+                            })
+                            .is_ok()
+                        {
+                            panic!("an injected tree timer failure after its claim");
+                        }
+                        let expiry = self.expire_owned(&slot, &session, turn).await;
+                        *held = None;
+                        match expiry {
                             Expiry::Done => {}
                             Expiry::Unread => busy = true,
                             Expiry::Latched => return,
@@ -429,22 +452,30 @@ pub(super) fn clamped(mut terminal: Terminal, clamped: bool) -> Terminal {
     terminal
 }
 
+/// The turn a timer's sweep has taken `Cancelling{expiry}`, with its slot.
+type Held = (Arc<Slot>, SessionId, TurnNumber);
+
 /// A live timer's registration in `timers` (ownership §6.3), held by its
 /// task as a dispatcher holds its `Dispatching` claim: whichever way the
 /// task ends, by its return, a drop or a panic, a registration still its
 /// own leaves `timers`, so no stale entry absorbs later receipts. A panic
-/// is a failed task (runtime §2): it is counted for final shutdown's
-/// report, as Host counts its own, and the tree's timer is armed again
-/// unless final shutdown began; the new timer's first read disarms it when
-/// the tree has no unfinished work.
+/// is an internal fault, never retried (runtime §2): it is counted as a
+/// failed task for final shutdown's report, and it latches, as an
+/// uncertain resolution write does (design §7.2): a dead timer's expiry
+/// may or may not have committed, and its session head is no longer known.
+/// Phase one runs here, as Store's read-corruption observer's does, so
+/// admission and dispatch stop at once; final shutdown's entry finishes
+/// it. Then a turn the timer held goes back to `Waiting`, its joined
+/// callers answered `store_error`, so nothing is left owned by the dead
+/// timer: the latch's force path settles it with the rest of the queue,
+/// and restart recovery reads what Store has.
 struct Armed {
     engine: Weak<Engine>,
     root: RootId,
-    /// The tree's deadline, Unix ms, to arm again with.
-    deadline: i64,
-    cancel: via_adapters::CancellationToken,
     /// The entry in `timers` is still this timer's.
     registered: bool,
+    /// The turn the sweep holds, if any.
+    claim: Option<Held>,
 }
 
 impl Drop for Armed {
@@ -457,8 +488,17 @@ impl Drop for Armed {
         }
         if std::thread::panicking() {
             engine.trees.failed.fetch_add(1, Ordering::AcqRel);
-            if !self.cancel.is_cancelled() {
-                engine.arm_tree(&self.root, Some(self.deadline));
+            let claim = self.claim.take();
+            let scope = claim
+                .as_ref()
+                .map_or(FailureScope::Daemon, |(_, session, turn)| {
+                    FailureScope::Turn(session, *turn)
+                });
+            engine
+                .signal
+                .report(FailureSite::Resolution, WriteOutcome::Uncertain, scope);
+            if let Some((slot, _, turn)) = claim {
+                slot.cancel_failed(turn, QueuedOutcome::ReadFailed);
             }
         }
     }
@@ -475,10 +515,12 @@ impl Drop for Armed {
 async fn tree_timer(
     mut armed: Armed,
     at: tokio::time::Instant,
-    mut resolved: tokio::sync::watch::Receiver<u64>,
+    (cancel, mut resolved): (
+        via_adapters::CancellationToken,
+        tokio::sync::watch::Receiver<u64>,
+    ),
 ) {
     let root = armed.root.clone();
-    let cancel = armed.cancel.clone();
     let mut backoff = Backoff::new();
     loop {
         let unread = {
@@ -528,7 +570,7 @@ async fn tree_timer(
             () = cancel.cancelled() => break,
             () = tokio::time::sleep_until(at) => {
                 if let Some(engine) = armed.engine.upgrade() {
-                    engine.sweep(&root, &cancel).await;
+                    engine.sweep(&root, &cancel, &mut armed.claim).await;
                 }
                 break;
             }

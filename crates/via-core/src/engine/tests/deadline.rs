@@ -22,6 +22,7 @@ use super::{
     HANDLE, cancel, child, close, dispatch, event_types, open, resume_raw, run, shutdown,
     stored_envelope,
 };
+use crate::engine::queue::{Claim, Front};
 use crate::engine::{Engine, Receipted};
 use crate::{ApiError, SessionId};
 
@@ -615,14 +616,52 @@ fn a_receipt_after_a_settled_read_keeps_the_timer() {
     });
 }
 
-/// Critical review #1 (runtime §2): a tree timer that fails is supervised.
-/// Its panic removes its registration, counts as a failed task in final
-/// shutdown's report, and arms the tree's timer again, which expires the
-/// tree's queued turn at the deadline.
+/// Critical review #1, round 2 (runtime §2): a tree timer's panic is an
+/// internal fault, never retried. After it, the timer is gone and not
+/// armed again, the daemon is latched (`store_failed`, the failure
+/// `commit_uncertain` at scope `daemon`, naming `affected`), the session's
+/// turn is `Waiting`, owned by no one, nothing was written for it, the
+/// latch's force path settles the queue, and final shutdown reports one
+/// failed task and is not clean.
+async fn assert_escalated(engine: &Engine, session: &SessionId, affected: Value) {
+    spin_until(|| engine.trees.failed() == 1).await;
+    yields(100).await;
+    assert_eq!(engine.trees.live(), 0, "not armed again");
+    assert_eq!(engine.health(), "store_failed");
+    let latched = engine.latched_failure().unwrap();
+    assert_eq!(
+        (
+            &latched["kind"],
+            &latched["scope"],
+            &latched["affected"]["addresses"]
+        ),
+        (&json!("commit_uncertain"), &json!("daemon"), &affected),
+        "{latched}"
+    );
+    let slot = engine.slot(session).unwrap();
+    assert!(
+        matches!(slot.front(), Front::Turn(_, Claim::Waiting)),
+        "nothing is left owned by the dead timer"
+    );
+    assert_eq!(event_types(engine, session).await, ["turn.queued"]);
+    // The latch raised force: the dispatcher's force path settles the
+    // queue without writing.
+    dispatch(engine, session).await;
+    let report = shutdown(engine).await;
+    assert!(
+        report.store_failed && report.failed_tasks == 1 && report.unjoined_dispatchers == 0,
+        "{report:?}"
+    );
+    assert!(!report.is_clean());
+    assert_eq!(event_types(engine, session).await, ["turn.queued"]);
+}
+
+/// [`assert_escalated`] for a timer that panics before it claims a turn,
+/// at its first settlement read.
 #[test]
-fn a_timer_that_panics_is_armed_again_and_still_expires_the_tree() {
+fn a_timer_panic_before_its_claim_latches_and_is_not_retried() {
     let Some(root_dir) =
-        child("deadline::a_timer_that_panics_is_armed_again_and_still_expires_the_tree")
+        child("deadline::a_timer_panic_before_its_claim_latches_and_is_not_retried")
     else {
         return;
     };
@@ -632,19 +671,30 @@ fn a_timer_that_panics_is_armed_again_and_still_expires_the_tree() {
         let (root, _) = open_root(&engine, DEADLINE).await;
         engine.faults.timer_panics.store(1, Ordering::Release);
         let session = queued_child(&engine, &root).await;
-        spin_until(|| engine.trees.failed() == 1).await;
-        yields(100).await;
-        assert_eq!(engine.trees.live(), 1, "armed again");
+        assert_escalated(&engine, &session, json!([])).await;
+        still.release().await;
+    });
+}
+
+/// [`assert_escalated`] for a timer that panics at the deadline right
+/// after its sweep took the turn `Cancelling{expiry}`: the guard releases
+/// the turn to `Waiting` after the latch.
+#[test]
+fn a_timer_panic_after_its_claim_releases_the_turn_and_latches() {
+    let Some(root_dir) =
+        child("deadline::a_timer_panic_after_its_claim_releases_the_turn_and_latches")
+    else {
+        return;
+    };
+    paused(async {
+        let still = Still::hold();
+        let engine = open(&root_dir);
+        let (root, _) = open_root(&engine, DEADLINE).await;
+        let session = queued_child(&engine, &root).await;
+        engine.faults.expiry_panics.store(1, Ordering::Release);
         tokio::time::advance(DEADLINE).await;
-        until_queued(&engine, &root, 0).await;
-        assert_expired(&engine, &root, &session).await;
-        swept(&engine).await;
-        let report = shutdown(&engine).await;
-        assert_eq!(report.failed_tasks, 1, "{report:?}");
-        assert!(
-            !report.store_failed && report.unresolved_turns == 0,
-            "{report:?}"
-        );
+        let turn = format!("{}/1", session.as_str());
+        assert_escalated(&engine, &session, json!([turn])).await;
         still.release().await;
     });
 }
