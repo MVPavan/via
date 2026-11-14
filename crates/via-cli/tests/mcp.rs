@@ -65,10 +65,9 @@ fn scenario(
     let evidence = Evidence::new(name, &sandbox.fake, &sandbox.fixture)?;
     run_scenario(
         evidence,
-        |evidence| {
-            body(&sandbox, evidence)?;
-            record(&sandbox, evidence)
-        },
+        // Each body records while its daemon runs: the CLI would start
+        // another one after it.
+        |evidence| body(&sandbox, evidence),
         |evidence| collect_available(evidence, &sandbox.state, &sandbox.teardown),
     )
     .require_pass()
@@ -625,7 +624,8 @@ fn mcp_e2e_reads_equal_their_c1_methods_within_scope() -> TestResult {
             }
             evidence
                 .write("mcp_transcript.ndjson", &transcript)
-                .map_err(infra)
+                .map_err(infra)?;
+            record(sandbox, evidence)
         },
     )
 }
@@ -820,7 +820,7 @@ fn mcp_e2e_guard_refuses_under_a_via_agent_and_serves_outside() -> TestResult {
                     })?;
                 }
             }
-            Ok(())
+            record(sandbox, evidence)
         },
     )
 }
@@ -858,6 +858,7 @@ fn mcp_e2e_guard_refuses_a_second_daemons_worker_by_its_anchor() -> TestResult {
                 guarded(sandbox, "second")? == Err("under_via_agent".to_owned()),
                 || "the second daemon's worker was served".to_owned(),
             )?;
+            record(sandbox, evidence)?;
             first_daemon.shutdown()
         },
     )
@@ -914,7 +915,7 @@ fn mcp_e2e_a_call_retries_for_a_socket_slot_and_the_refusals_are_counted() -> Te
             drop(waiters);
             sandbox.release_gate("held")?;
             wait_done(sandbox, evidence, &session)?;
-            Ok(())
+            record(sandbox, evidence)
         },
     )
 }
@@ -952,7 +953,7 @@ fn mcp_e2e_a_cancelled_wait_releases_its_daemon_waiter() -> TestResult {
             check(status.code() == Some(0), || format!("exit {status}"))?;
             sandbox.release_gate("held")?;
             wait_done(sandbox, evidence, &session)?;
-            Ok(())
+            record(sandbox, evidence)
         },
     )
 }
