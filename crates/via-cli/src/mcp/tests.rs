@@ -23,9 +23,13 @@ use tokio::{
 };
 
 use super::{
+    End,
     daemon::{Attempt, C1, Failure, Reply, until_hello},
     exec::{Authority, Context},
-    frame, guard, serve,
+    frame::{self, Frame},
+    guard,
+    output::Out,
+    serve, session,
     tools::parse_target,
 };
 
@@ -143,13 +147,23 @@ impl C1 for Fake {
 struct Session {
     input: Option<DuplexStream>,
     output: BufReader<DuplexStream>,
+    stderr: BufReader<DuplexStream>,
     daemon: mpsc::Receiver<Request>,
     server: JoinHandle<i32>,
     peak: Arc<AtomicUsize>,
     started: Instant,
 }
 
-fn start_with(node: &str, authority: Authority, marked: bool, limits: frame::Limits) -> Session {
+/// The scripted daemon's two ends and the context over it.
+fn context(
+    node: &str,
+    authority: Authority,
+    marked: bool,
+) -> (
+    Arc<Context<Fake>>,
+    mpsc::Receiver<Request>,
+    Arc<AtomicUsize>,
+) {
     let (requests, daemon) = mpsc::channel(64);
     let peak = Arc::new(AtomicUsize::new(0));
     let fake = Fake {
@@ -158,13 +172,43 @@ fn start_with(node: &str, authority: Authority, marked: bool, limits: frame::Lim
         peak: Arc::clone(&peak),
     };
     let node = parse_target(node).expect("node");
-    let context = Arc::new(Context::new(fake, node, authority, marked));
+    (
+        Arc::new(Context::new(fake, node, authority, marked)),
+        daemon,
+        peak,
+    )
+}
+
+fn start_with(node: &str, authority: Authority, marked: bool, limits: frame::Limits) -> Session {
+    start_io(
+        node,
+        authority,
+        marked,
+        limits,
+        64 * 1024 * 1024,
+        1024 * 1024,
+    )
+}
+
+/// A session whose stdout and stderr pipes hold `stdout` and `stderr`
+/// bytes: one the test does not read holds the server's writes there.
+fn start_io(
+    node: &str,
+    authority: Authority,
+    marked: bool,
+    limits: frame::Limits,
+    stdout: usize,
+    stderr: usize,
+) -> Session {
+    let (context, daemon, peak) = context(node, authority, marked);
     let (input, server_in) = tokio::io::duplex(64 * 1024);
-    let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
-    let server = tokio::spawn(serve(context, server_in, server_out, limits));
+    let (server_out, output) = tokio::io::duplex(stdout);
+    let (server_err, errors) = tokio::io::duplex(stderr);
+    let server = tokio::spawn(serve(context, server_in, server_out, server_err, limits));
     Session {
         input: Some(input),
         output: BufReader::new(output),
+        stderr: BufReader::new(errors),
         daemon,
         server,
         peak,
@@ -172,16 +216,89 @@ fn start_with(node: &str, authority: Authority, marked: bool, limits: frame::Lim
     }
 }
 
+fn limits() -> frame::Limits {
+    frame::Limits {
+        complete_within: frame::COMPLETE_WITHIN,
+        max_line: frame::MAX_LINE,
+    }
+}
+
+/// A session served from frames the test queues directly, so that many
+/// can be ready at once, as a fast client's are.
+struct Injected {
+    frames: mpsc::Sender<io::Result<Frame>>,
+    output: BufReader<DuplexStream>,
+    daemon: mpsc::Receiver<Request>,
+    server: JoinHandle<End>,
+    _writers: tokio::task::JoinSet<()>,
+}
+
+fn start_injected(node: &str) -> Injected {
+    let (context, daemon, _) = context(node, Authority::Handle(HANDLE.to_owned()), false);
+    let (frames, frames_rx) = mpsc::channel(100_000);
+    let (out, writers) = Out::new();
+    let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
+    let mut tasks = tokio::task::JoinSet::new();
+    writers.spawn(&out, server_out, tokio::io::sink(), &mut tasks);
+    let server = tokio::spawn(session(context, frames_rx, out));
+    Injected {
+        frames,
+        output: BufReader::new(output),
+        daemon,
+        server,
+        _writers: tasks,
+    }
+}
+
+impl Injected {
+    /// Queues one frame now, without yielding to the server.
+    fn push(&self, message: &Value) {
+        let line = serde_json::to_vec(message).expect("encode");
+        self.frames
+            .try_send(Ok(Frame::Line(line)))
+            .expect("frame queued");
+    }
+
+    async fn line(&mut self) -> Value {
+        let mut line = String::new();
+        let read = timeout(SAFETY, self.output.read_line(&mut line))
+            .await
+            .expect("a line in time")
+            .expect("read");
+        assert!(read > 0, "stdout ended");
+        serde_json::from_str(&line).expect("JSON line")
+    }
+
+    async fn request(&mut self) -> Request {
+        timeout(SAFETY, self.daemon.recv())
+            .await
+            .expect("a daemon request in time")
+            .expect("daemon channel open")
+    }
+
+    fn init(&self) {
+        self.push(&json!({"jsonrpc":"2.0","id":0,"method":"initialize",
+            "params":{"protocolVersion":"2025-11-25","capabilities":{},
+                "clientInfo":{"name":"test","version":"0"}}}));
+        self.push(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
+    }
+
+    /// Lines up to and including the one with `id`.
+    async fn until(&mut self, id: u64) -> Vec<Value> {
+        let mut lines = Vec::new();
+        loop {
+            let line = self.line().await;
+            let done = line["id"] == id;
+            lines.push(line);
+            if done {
+                return lines;
+            }
+        }
+    }
+}
+
 fn start(node: &str) -> Session {
-    start_with(
-        node,
-        Authority::Handle(HANDLE.to_owned()),
-        false,
-        frame::Limits {
-            complete_within: frame::COMPLETE_WITHIN,
-            max_line: frame::MAX_LINE,
-        },
-    )
+    start_with(node, Authority::Handle(HANDLE.to_owned()), false, limits())
 }
 
 impl Session {
@@ -386,6 +503,20 @@ async fn mcp_framing_a_stall_ends_the_server_also_during_a_drain() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn mcp_framing_an_overlong_line_without_newline_ends_the_server_also_during_a_drain() {
+    let mut session = start(ROOT);
+    let held = draining(&mut session).await;
+    let first = Instant::now();
+    session.write(&vec![b'a'; frame::MAX_LINE + 1]).await;
+    let refused = session.line().await;
+    assert_eq!(refused["error"]["code"], -32600, "{refused}");
+    assert_eq!(refused["id"], Value::Null);
+    assert_eq!(first.elapsed(), frame::COMPLETE_WITHIN);
+    assert_eq!(session.exit().await, 1);
+    assert!(held.closed(), "shutdown closes the drained connection");
+}
+
+#[tokio::test(start_paused = true)]
 async fn mcp_framing_stdin_eof_exits_zero_at_once_also_during_a_drain() {
     let mut session = start(ROOT);
     let held = draining(&mut session).await;
@@ -394,6 +525,250 @@ async fn mcp_framing_stdin_eof_exits_zero_at_once_also_during_a_drain() {
     assert_eq!(session.exit().await, 0);
     assert_eq!(at.elapsed(), Duration::ZERO);
     assert!(held.closed());
+}
+
+// ------------------------------------------------- output and control
+
+/// A tiny stdout the test stops reading after `initialize`.
+fn held_stdout() -> Session {
+    start_io(
+        ROOT,
+        Authority::Handle(HANDLE.to_owned()),
+        false,
+        limits(),
+        1024,
+        1024 * 1024,
+    )
+}
+
+impl Session {
+    /// 300 pings whose replies fill the held stdout many times over.
+    async fn fill_stdout(&mut self) {
+        for id in 1000..1300 {
+            self.send(&json!({"jsonrpc":"2.0","id":id,"method":"ping"}))
+                .await;
+        }
+    }
+}
+
+/// Rows 1 and 15 of review rv-mcp-m1: a client that stops reading stdout
+/// holds back no cancellation, deadline, queue expiry or EOF.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_held_stdout_holds_back_no_cancellation_deadline_expiry_or_eof() {
+    let mut session = held_stdout();
+    session.init().await;
+    session.fill_stdout().await;
+    // Cancellation closes a watched wait.
+    session
+        .call(
+            1,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":60_000}),
+        )
+        .await;
+    session.node_facts().await;
+    session.request().await.ok(session_status(A, ROOT, 1));
+    let first = session.request().await;
+    assert_eq!(first.method, "wait");
+    session.cancel(1).await;
+    // D: the next wait's connection closes at its own D, 40 s on; a status
+    // queued behind it expires at 30 s, and the wait queued after that
+    // starts at 40 s.
+    session
+        .call(
+            2,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":40_000}),
+        )
+        .await;
+    let admitted = Instant::now();
+    session.call(3, "status", json!({})).await;
+    session
+        .call(
+            4,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":60_000}),
+        )
+        .await;
+    let scope = session.request().await;
+    assert!(first.closed(), "cancellation closed the first wait");
+    scope.ok(session_status(A, ROOT, 1));
+    let second = session.request().await;
+    assert_eq!(second.method, "wait");
+    let next = session.request().await;
+    assert_eq!(admitted.elapsed(), Duration::from_secs(40));
+    assert!(second.closed(), "D closed the second wait");
+    assert_eq!(
+        next.params,
+        json!({"session":A,"limit":1}),
+        "call 3 expired; call 4's scope read is next"
+    );
+    // EOF: exit 0 at once, with stdout still held.
+    let at = Instant::now();
+    drop(session.input.take());
+    assert_eq!(session.exit().await, 0);
+    assert_eq!(at.elapsed(), Duration::ZERO, "EOF writes nothing more");
+    assert!(next.closed());
+}
+
+/// Row 1: a stalled line ends a server whose stdout is held, 10 s after
+/// its first byte plus the bounded flush of its `-32600`.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_held_stdout_holds_back_no_framing_failure() {
+    let mut session = held_stdout();
+    session.init().await;
+    session.fill_stdout().await;
+    let first = Instant::now();
+    session.write(br#"{"jsonrpc":"2.0","id":1,"#).await;
+    assert_eq!(session.exit().await, 1);
+    assert_eq!(first.elapsed(), frame::COMPLETE_WITHIN + super::FINAL_FLUSH);
+}
+
+/// Row 2: a stderr nobody reads holds back no reply and no EOF; lines past
+/// its bound are dropped and counted.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_held_stderr_holds_back_nothing() {
+    let mut session = start_io(
+        ROOT,
+        Authority::Unusable("no_handle"),
+        false,
+        limits(),
+        64 * 1024 * 1024,
+        256,
+    );
+    session.init().await;
+    for id in 1..=200 {
+        session.call(id, "status", json!({})).await;
+        // Each refusal writes one diagnostic line.
+        let reply = session.reply().await;
+        assert_eq!(reply["id"], id);
+        assert_eq!(error_kind(&reply), "not_authorized");
+    }
+    let at = Instant::now();
+    drop(session.input.take());
+    let mut stderr = std::mem::replace(&mut session.stderr, BufReader::new(tokio::io::duplex(1).0));
+    assert_eq!(session.exit().await, 0);
+    assert_eq!(at.elapsed(), Duration::ZERO);
+    let mut written = String::new();
+    let _ = timeout(
+        SAFETY,
+        tokio::io::AsyncReadExt::read_to_string(&mut stderr, &mut written),
+    )
+    .await;
+    assert!(
+        written.lines().count() <= super::output::DIAGNOSTICS_MAX + 2,
+        "{written}"
+    );
+    assert!(
+        written.starts_with("via mcp: status: -: not_authorized"),
+        "{written}"
+    );
+}
+
+/// Row 3: a flood of ready input holds back no queued call's expiry. The
+/// whole flood is ready when the queued call's D passes; its `expired`
+/// answer comes before the ping queued behind the flood.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_notification_flood_holds_back_no_expiry() {
+    let mut session = start_injected(ROOT);
+    session.init();
+    session.push(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"status","arguments":{}}}));
+    session.push(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"status","arguments":{}}}));
+    session.push(&json!({"jsonrpc":"2.0","id":5,"method":"ping"}));
+    let held = session.request().await;
+    assert_eq!(session.until(5).await.len(), 2, "initialize, then the ping");
+    for _ in 0..20_000 {
+        session.push(&json!({"jsonrpc":"2.0","method":"notifications/unknown"}));
+    }
+    session.push(&json!({"jsonrpc":"2.0","id":9,"method":"ping"}));
+    // Call 2's D passes with the flood all ready.
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let lines = session.until(9).await;
+    let expired = lines
+        .iter()
+        .position(|line| line["id"] == 2)
+        .expect("call 2 answered before the ping behind the flood");
+    assert_eq!(error_kind(&lines[expired]), "expired");
+    drop(held);
+}
+
+/// Row 4: a call cancelled after its answer was queued, while stdout is
+/// behind, is never answered.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_cancellation_racing_the_answer_s_output_wins() {
+    let mut session = held_stdout();
+    session.init().await;
+    // Two `tools/list` replies, far larger than stdout holds.
+    for id in [10, 11] {
+        session
+            .send(&json!({"jsonrpc":"2.0","id":id,"method":"tools/list"}))
+            .await;
+    }
+    session.call(99, "status", json!({})).await;
+    session.node_facts().await;
+    session.request().await.ok(root_status());
+    // The answer is queued behind the two replies.
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    session.cancel(99).await;
+    session
+        .send(&json!({"jsonrpc":"2.0","id":100,"method":"ping"}))
+        .await;
+    let mut ids = Vec::new();
+    loop {
+        let line = session.line().await;
+        ids.push(line["id"].clone());
+        if line["id"] == 100 {
+            break;
+        }
+    }
+    assert_eq!(ids, [json!(10), json!(11), json!(100)], "no answer to 99");
+}
+
+/// Row 5: a cancellation that arrives with the reply of an acknowledging
+/// `mailbox`'s first read sends no acknowledgement.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_cancellation_racing_a_read_before_an_ack_sends_no_ack() {
+    let mut session = start_injected(ROOT);
+    session.init();
+    session.push(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"mailbox","arguments":{"ack_through":3}}}));
+    let facts = session.request().await;
+    assert_eq!(facts.method, "status");
+    // Both ready before the server runs again.
+    facts.ok(root_status());
+    session.push(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}}));
+    session.push(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    let lines = session.until(2).await;
+    assert!(lines.iter().all(|line| line["id"] != 1), "{lines:?}");
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    if let Ok(request) = session.daemon.try_recv() {
+        panic!("sent after the cancellation: {}", request.method);
+    }
+    drop(session.frames);
+    assert_eq!(session.server.await.expect("server"), End::Eof);
+}
+
+/// Row 6: a reply first ready at D loses to D.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_reply_ready_together_with_d_loses_to_d() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, "status", json!({})).await;
+    let admitted = Instant::now();
+    session.node_facts().await;
+    let read = session.request().await;
+    read.ok_at(admitted + Duration::from_secs(30), root_status());
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), Duration::from_secs(30));
+    assert_eq!(error_kind(&reply), "daemon_unreachable");
+    assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_reply");
 }
 
 // --------------------------------------------------------------- protocol
@@ -1093,7 +1468,8 @@ async fn mcp_wait_past_thirty_seconds_steps_on_fresh_connections_with_progress()
         assert!(steps >= 2, "{steps}");
         match token {
             Some(_) => {
-                assert!(!progress.is_empty());
+                // §5.2: one notification after each step without a result.
+                assert_eq!(progress.len(), steps, "{progress:?}");
                 assert!(
                     progress.windows(2).all(|pair| pair[0] < pair[1]),
                     "{progress:?}"
@@ -1151,56 +1527,106 @@ async fn held_read(session: &mut Session, name: &str, arguments: Value) -> Reque
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn mcp_drain_unwatched_reads_hold_one_connection_until_their_reply() {
-    let cases = [
-        ("capabilities", json!({}), "models"),
-        ("status", json!({"target":A}), "status"),
-        ("events", json!({"target":A}), "events"),
-        ("mailbox", json!({}), "mailbox"),
-        ("events", json!({"target":A,"wait_ms":500}), "events"),
-        ("mailbox", json!({"wait_ms":500}), "mailbox"),
-    ];
-    for expire in [false, true] {
-        for (name, arguments, held_method) in &cases {
-            let mut session = start(ROOT);
-            session.init().await;
-            let held = held_read(&mut session, name, arguments.clone()).await;
-            assert_eq!(held.method, *held_method);
-            if held.method != "status" && held.method != "models" {
-                assert_eq!(held.params["wait_ms"], 0, "{name}");
-            }
-            session.call(2, "status", json!({})).await;
-            if expire {
-                // D passes: answered at D, the read drains on.
-                let reply = session.reply().await;
-                assert_eq!(reply["id"], 1);
-                assert_eq!(error_kind(&reply), "daemon_unreachable");
-                // Call 2 was admitted at the same instant: it expires too.
-                let expired = session.reply().await;
-                assert_eq!(error_kind(&expired), "expired");
-                session.call(3, "status", json!({})).await;
-            } else {
-                for _ in 0..3 {
-                    session.cancel(1).await;
-                }
-            }
-            assert_eq!(session.ping(9).await["id"], 9, "{name}: no response");
-            assert!(!held.closed(), "{name}: the connection is kept");
-            assert!(!session.requested(), "{name}: the next call waits");
-            held.ok(json!({"events":[],"notices":[],"next_after":0,"more":false}));
-            let next = session.request().await;
-            assert_eq!(next.method, "status", "{name}");
-            next.ok(root_status());
-            let reply = session.reply().await;
-            assert_eq!(reply["id"], if expire { 3 } else { 2 }, "{name}: {reply}");
-            assert_eq!(
-                session.peak.load(Ordering::SeqCst),
-                1,
-                "{name}: one connection at a time"
-            );
+/// One unwatched read held by the daemon, then cancelled three times or
+/// left to its D: no response for it, its connection kept until its reply,
+/// the next call started only then, and one connection at a time.
+async fn drain_case(name: &str, arguments: Value, held_method: &str, expire: bool) {
+    let mut session = start(ROOT);
+    session.init().await;
+    let held = held_read(&mut session, name, arguments).await;
+    assert_eq!(held.method, held_method);
+    if held.method != "status" && held.method != "models" {
+        assert_eq!(held.params["wait_ms"], 0, "{name}");
+    }
+    session.call(2, "status", json!({})).await;
+    if expire {
+        // D passes: answered at D, the read drains on.
+        let reply = session.reply().await;
+        assert_eq!(reply["id"], 1);
+        assert_eq!(error_kind(&reply), "daemon_unreachable");
+        // Call 2 expires behind the drain.
+        let expired = session.reply().await;
+        assert_eq!(error_kind(&expired), "expired");
+        session.call(3, "status", json!({})).await;
+    } else {
+        for _ in 0..3 {
+            session.cancel(1).await;
         }
     }
+    assert_eq!(session.ping(9).await["id"], 9, "{name}: no response");
+    assert!(!held.closed(), "{name}: the connection is kept");
+    assert!(!session.requested(), "{name}: the next call waits");
+    held.ok(json!({"events":[],"notices":[],"next_after":0,"more":false}));
+    let next = session.request().await;
+    assert_eq!(next.method, "status", "{name}");
+    next.ok(root_status());
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], if expire { 3 } else { 2 }, "{name}: {reply}");
+    assert_eq!(
+        session.peak.load(Ordering::SeqCst),
+        1,
+        "{name}: one connection at a time"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_capabilities_holds_its_connection_until_models_replies() {
+    drain_case("capabilities", json!({}), "models", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_capabilities_holds_its_connection_until_models_replies() {
+    drain_case("capabilities", json!({}), "models", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_status_holds_its_connection_until_its_reply() {
+    drain_case("status", json!({"target":A}), "status", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_status_holds_its_connection_until_its_reply() {
+    drain_case("status", json!({"target":A}), "status", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_zero_wait_events_page_holds_its_connection() {
+    drain_case("events", json!({"target":A}), "events", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_zero_wait_events_page_holds_its_connection() {
+    drain_case("events", json!({"target":A}), "events", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_zero_wait_mailbox_page_holds_its_connection() {
+    drain_case("mailbox", json!({}), "mailbox", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_zero_wait_mailbox_page_holds_its_connection() {
+    drain_case("mailbox", json!({}), "mailbox", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_short_events_wait_first_step_holds_its_connection() {
+    drain_case("events", json!({"target":A,"wait_ms":500}), "events", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_short_events_wait_first_step_holds_its_connection() {
+    drain_case("events", json!({"target":A,"wait_ms":500}), "events", true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_short_mailbox_wait_first_step_holds_its_connection() {
+    drain_case("mailbox", json!({"wait_ms":500}), "mailbox", false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_expired_short_mailbox_wait_first_step_holds_its_connection() {
+    drain_case("mailbox", json!({"wait_ms":500}), "mailbox", true).await;
 }
 
 // ------------------------------------------------------------------ node
@@ -1346,15 +1772,7 @@ fn mcp_guard_an_unreadable_or_vanished_stat_ends_the_walk_unrefused() {
 
 #[tokio::test(start_paused = true)]
 async fn mcp_authority_a_missing_handle_refuses_every_call() {
-    let mut session = start_with(
-        ROOT,
-        Authority::Unusable("no_handle"),
-        false,
-        frame::Limits {
-            complete_within: frame::COMPLETE_WITHIN,
-            max_line: frame::MAX_LINE,
-        },
-    );
+    let mut session = start_with(ROOT, Authority::Unusable("no_handle"), false, limits());
     session.init().await;
     session.call(1, "status", json!({})).await;
     let reply = session.reply().await;
@@ -1371,4 +1789,152 @@ fn mcp_result_final_text_is_cut_at_a_utf8_boundary() {
     assert_eq!(cut["final_text"], "aé");
     assert_eq!(cut["final_text_truncated"], json!({"bytes":7,"kept":3}));
     assert_eq!(super::exec::truncated(envelope.clone(), 7), envelope);
+}
+
+// ------------------------------------------------------ the real transport
+
+/// A scripted daemon on a real Unix socket in a private runtime directory;
+/// records every method sent to it.
+struct ScriptedSocket {
+    _dir: tempfile::TempDir,
+    paths: crate::client::Paths,
+    methods: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+/// Answers `hello` and `daemon/status` with what `replies` builds from the
+/// server's own Store path; any other method with an empty result.
+fn scripted_socket(replies: impl Fn(&str, &str) -> Value + Send + 'static) -> ScriptedSocket {
+    use std::os::unix::fs::DirBuilderExt as _;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let runtime = dir.path().join("runtime");
+    let state = dir.path().join("state");
+    for path in [&runtime, &state] {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(path)
+            .expect("dir");
+    }
+    let store = state.join("store.sqlite3").display().to_string();
+    let listener = tokio::net::UnixListener::bind(runtime.join("via.sock")).expect("bind");
+    let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = Arc::clone(&methods);
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let request: Value = serde_json::from_str(&line).expect("request");
+                let method = request["method"].as_str().unwrap_or_default().to_owned();
+                seen.lock().expect("methods").push(method.clone());
+                let mut reply = replies(&method, &store);
+                reply["jsonrpc"] = json!("2.0");
+                reply["id"] = request["id"].clone();
+                let mut bytes = serde_json::to_vec(&reply).expect("encode");
+                bytes.push(b'\n');
+                if write.write_all(&bytes).await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    ScriptedSocket {
+        _dir: dir,
+        paths: crate::client::Paths { state, runtime },
+        methods,
+    }
+}
+
+impl ScriptedSocket {
+    fn methods(&self) -> Vec<String> {
+        self.methods.lock().expect("methods").clone()
+    }
+
+    /// The real transport over this socket, with `table` for the guard.
+    fn socket(&self, table: Table) -> super::daemon::Socket {
+        super::daemon::Socket {
+            paths: crate::client::Paths {
+                state: self.paths.state.clone(),
+                runtime: self.paths.runtime.clone(),
+            },
+            guard: guard::Guard::with(Box::new(table), 100),
+        }
+    }
+}
+
+/// Row 7: when the guard refuses, a version-mismatched `hello` (one that
+/// names no `daemon_pid`) is followed by no `daemon/stop`: the ancestry
+/// rule runs after every `hello`, with the socket peer's pid.
+#[tokio::test]
+async fn mcp_guard_runs_after_a_mismatched_hello_before_any_restart_traffic() {
+    let daemon = scripted_socket(|method, store| match method {
+        "hello" => json!({"error":{"code":-32001,"message":"versions differ",
+            "data":{"kind":"version_mismatch","store_path":store}}}),
+        _ => json!({"result":{"stopping":true}}),
+    });
+    // This test process is the scripted daemon, and the server's parent.
+    let table = Table(vec![(
+        100,
+        Ok(std::process::id()),
+        Err(io::ErrorKind::NotFound),
+    )]);
+    let by = Instant::now() + Duration::from_secs(5);
+    let result = daemon.socket(table).request("status", json!({}), by).await;
+    assert_eq!(result.err(), Some(Failure::UnderVia));
+    assert_eq!(
+        daemon.methods(),
+        ["hello"],
+        "no daemon/stop after the refusal"
+    );
+}
+
+/// Row 23: as the CLI, every normal `hello` is followed by `daemon/status`
+/// on the same connection; a daemon on another Store gets no request.
+#[tokio::test]
+async fn mcp_daemon_a_daemon_on_another_store_gets_no_request() {
+    let other = tempfile::tempdir().expect("temp dir");
+    let elsewhere = other.path().join("store.sqlite3").display().to_string();
+    let daemon = scripted_socket(move |method, _| match method {
+        "hello" => json!({"result":{"api_version":1,"daemon_pid":1}}),
+        _ => json!({"result":{"store_path":elsewhere}}),
+    });
+    let by = Instant::now() + Duration::from_secs(5);
+    let result = daemon
+        .socket(Table(vec![]))
+        .request("status", json!({}), by)
+        .await;
+    assert_eq!(result.err(), Some(Failure::OtherStore));
+    assert_eq!(daemon.methods(), ["hello", "daemon/status"]);
+    // A daemon on this server's Store is served.
+    let same = scripted_socket(|method, store| match method {
+        "hello" => json!({"result":{"api_version":1,"daemon_pid":1}}),
+        "daemon/status" => json!({"result":{"store_path":store}}),
+        _ => json!({"result":{"ok":true}}),
+    });
+    let result = same
+        .socket(Table(vec![]))
+        .request("status", json!({}), by)
+        .await;
+    assert_eq!(result, Ok(Ok(json!({"ok":true}))));
+    assert_eq!(same.methods(), ["hello", "daemon/status", "status"]);
+}
+
+/// Row 13: `children` passes an empty `label` to C1 `list`, which matches
+/// it; past C1's 120 bytes the label is refused, naming the field.
+#[tokio::test(start_paused = true)]
+async fn mcp_children_an_empty_label_is_a_filter() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, "children", json!({"label":""})).await;
+    session.node_facts().await;
+    let list = session.request().await;
+    assert_eq!(list.method, "list");
+    assert_eq!(list.params, json!({"parent":ROOT,"label":""}));
+    list.ok(json!({"sessions":[],"next_cursor":null}));
+    assert_eq!(session.reply().await["result"]["isError"], false);
+    session
+        .call(2, "children", json!({"label":"x".repeat(121)}))
+        .await;
+    let reply = session.reply().await;
+    assert_eq!(error_kind(&reply), "invalid_params");
+    assert_eq!(structured(&reply)["error"]["data"]["field"], "label");
 }

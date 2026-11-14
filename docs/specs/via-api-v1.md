@@ -821,7 +821,8 @@ named `connections` before 2026-10-05 (owner).
 (runtime §8): `limit` is the daemon's socket slots (32); `in_use` counts the
 connections holding one, the asking connection included; `refused` counts
 connections closed for want of a slot since the daemon started. It is a
-measurement, not an admission rule: slots stay first come, first served
+measurement, not an admission rule: a slot goes to whichever connection
+finds one free, with no queue and no fairness guarantee
 (`docs/specs/mcp.md` §7). Added 2026-11-14 with `via mcp` (bead via-o7k.1).
 
 `via daemon stop [--drain|--force]` refuses while any session is active

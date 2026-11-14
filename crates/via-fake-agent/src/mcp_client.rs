@@ -33,8 +33,11 @@ pub(crate) struct Chain {
     pub(crate) wrappers: u32,
     /// The last level sets `PR_SET_DUMPABLE` 0 before it starts the command.
     pub(crate) nondumpable: bool,
-    /// The last level exits as soon as the command started.
+    /// The last level exits as soon as the command started, after writing
+    /// the command's pid to `pid_file`.
     pub(crate) orphan: bool,
+    /// Set by the client for an orphaning chain.
+    pub(crate) pid_file: Option<String>,
     /// The command line; set by the client.
     pub(crate) argv: Vec<String>,
 }
@@ -96,6 +99,9 @@ fn chain(spec: &str) -> Result<i32, Box<dyn std::error::Error>> {
     let (program, args) = chain.argv.split_first().ok_or("empty argv")?;
     let mut child = Command::new(program).args(args).spawn()?;
     if chain.orphan {
+        if let Some(file) = &chain.pid_file {
+            fs::write(file, child.id().to_string())?;
+        }
         return Ok(0);
     }
     Ok(child.wait()?.code().unwrap_or(2))
@@ -103,13 +109,18 @@ fn chain(spec: &str) -> Result<i32, Box<dyn std::error::Error>> {
 
 /// Runs the step: writes the lines, collects the replies, closes stdin,
 /// then waits for the command's stdout to end (the server exited, also
-/// when reparented) and records the chain's exit.
+/// when reparented) and records the chain's exit. An orphaning chain is
+/// waited for first, and the command's reparenting confirmed, before any
+/// line is written.
 pub(crate) fn run(sync_dir: &Path, client: Client) -> Result<(), Box<dyn std::error::Error>> {
     super::validate_name(&client.name)?;
+    let pid_file = sync_dir.join(format!("{}.pid", client.name));
     let chain = Chain {
         argv: client.argv,
+        pid_file: client.chain.orphan.then(|| pid_file.display().to_string()),
         ..client.chain
     };
+    let orphan = chain.orphan;
     let stderr = fs::File::create(sync_dir.join(format!("{}.stderr", client.name)))?;
     let mut command = Command::new(env::current_exe()?);
     command
@@ -125,6 +136,17 @@ pub(crate) fn run(sync_dir: &Path, client: Client) -> Result<(), Box<dyn std::er
     let mut child = command.spawn()?;
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
     let stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut status = None;
+    if orphan {
+        // The chain's exit reparents the command (the kernel moves its
+        // children before the exit is reaped); confirm it from `/proc`.
+        let chain_pid = child.id();
+        status = Some(child.wait()?);
+        let server: u32 = fs::read_to_string(&pid_file)?.trim().parse()?;
+        if parent(server)? == chain_pid {
+            return Err("the orphaned command was not reparented".into());
+        }
+    }
     let (lines_tx, lines_rx) = mpsc::sync_channel(64);
     let reader = thread::spawn(move || {
         for line in BufReader::new(stdout).lines() {
@@ -149,7 +171,10 @@ pub(crate) fn run(sync_dir: &Path, client: Client) -> Result<(), Box<dyn std::er
     }
     fs::write(sync_dir.join(format!("{}.replies", client.name)), replies)?;
     drop(stdin);
-    let status = child.wait()?;
+    let status = match status {
+        Some(status) => status,
+        None => child.wait()?,
+    };
     // The server's stdout ends when it exits, wherever it was reparented.
     while !reader.is_finished() && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(5));
@@ -159,4 +184,15 @@ pub(crate) fn run(sync_dir: &Path, client: Client) -> Result<(), Box<dyn std::er
         status.code().unwrap_or(-1).to_string(),
     )?;
     Ok(())
+}
+
+/// `pid`'s parent (`/proc/<pid>/stat` field 4, after the name's last `)`).
+fn parent(pid: u32) -> Result<u32, Box<dyn std::error::Error>> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, rest) = stat.rsplit_once(')').ok_or("malformed stat")?;
+    Ok(rest
+        .split_whitespace()
+        .nth(1)
+        .ok_or("malformed stat")?
+        .parse()?)
 }

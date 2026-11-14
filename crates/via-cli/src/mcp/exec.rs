@@ -7,18 +7,32 @@ use std::{pin::pin, sync::Mutex, time::Duration};
 
 use serde_json::{Value, json};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::watch,
     time::{Instant, sleep_until},
 };
 
 use super::{
     daemon::{C1, Failure, Reply},
+    output::Out,
     protocol,
     tools::{Target, Tool},
 };
 
 /// Longest bound of one C1 blocking read (§5.1).
 const STEP_MAX: Duration = Duration::from_secs(30);
+
+/// [`STEP_MAX`], or in test builds `VIA_TEST_MCP_STEP_MS`, so that a
+/// daemon-backed test sees several steps in seconds.
+fn step_max() -> Duration {
+    #[cfg(feature = "test-failpoints")]
+    if let Some(ms) = std::env::var("VIA_TEST_MCP_STEP_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    STEP_MAX
+}
 
 /// Kept back from each step for connect, `hello` and the reply (§5.1); a
 /// later step is sent only while its bound is at least this.
@@ -60,18 +74,6 @@ impl<D> Context<D> {
     }
 }
 
-/// Lines to stdout, through the writer task.
-#[derive(Clone)]
-pub(super) struct Out(pub(super) mpsc::Sender<Value>);
-
-impl Out {
-    pub(super) async fn send(&self, line: Value) {
-        // Safe to ignore: the writer ended because stdout failed, and the
-        // client can receive nothing more.
-        let _ = self.0.send(line).await;
-    }
-}
-
 /// One admitted call (§2.2).
 pub(super) struct Call {
     pub(super) tool: Tool,
@@ -81,8 +83,9 @@ pub(super) struct Call {
     pub(super) progress: Option<Value>,
 }
 
-/// The call's one answer and its progress notifications; nothing is sent
-/// once the client cancelled the call.
+/// The call's one answer and its progress notifications; nothing is
+/// queued once the client cancelled the call, and nothing queued is written
+/// after (`output`).
 pub(super) struct Responder {
     pub(super) id: Value,
     pub(super) out: Out,
@@ -96,12 +99,13 @@ impl Responder {
         *self.cancelled.borrow()
     }
 
-    async fn answer(&mut self, result: Value) {
+    fn answer(&mut self, result: &Value) {
         if self.answered || self.cancelled() {
             return;
         }
         self.answered = true;
-        self.out.send(protocol::success(&self.id, &result)).await;
+        self.out
+            .send_for(&protocol::success(&self.id, result), &self.cancelled);
     }
 }
 
@@ -127,6 +131,7 @@ fn unreachable(failure: Failure, extra: &Value) -> Value {
     let reason = match failure {
         Failure::NoDaemon => "no_daemon",
         Failure::NoSocket => "no_socket",
+        Failure::OtherStore => "other_store",
         Failure::NoReply | Failure::Lost | Failure::UnderVia => "no_reply",
     };
     let mut data = json!({"reason": reason});
@@ -328,24 +333,25 @@ async fn cancellation(cancelled: &mut watch::Receiver<bool>) {
 /// at D. Returns only once no request of the call is in flight: a request
 /// the daemon does not watch is drained to its reply first (§5.3).
 pub(super) async fn run<D: C1>(ctx: std::sync::Arc<Context<D>>, call: Call, reply: Responder) {
-    let mut run = Run {
+    let mut execution = Execution {
         ctx: &ctx,
         call: &call,
         reply,
         method: "-",
     };
-    let outcome = run.execute().await;
+    let outcome = execution.execute().await;
     match outcome {
-        Ok(result) => run.reply.answer(ok(&result)).await,
+        Ok(result) => execution.reply.answer(&ok(&result)),
         Err(Stop::Error(error)) => {
-            run.log(&error);
-            run.reply.answer(error).await;
+            execution.log(&error);
+            execution.reply.answer(&error);
         }
         Err(Stop::Ended) => {}
     }
 }
 
-struct Run<'a, D> {
+/// One admitted call while it runs.
+struct Execution<'a, D> {
     ctx: &'a Context<D>,
     call: &'a Call,
     reply: Responder,
@@ -353,29 +359,32 @@ struct Run<'a, D> {
     method: &'static str,
 }
 
-impl<D: C1> Run<'_, D> {
+impl<D: C1> Execution<'_, D> {
     /// One stderr line per tool error: the tool, the C1 method and the
     /// kind (§2.3), never ids, handles or text.
     fn log(&self, error: &Value) {
         let kind = error["structuredContent"]["error"]["kind"]
             .as_str()
             .unwrap_or("internal");
-        // Safe to ignore: stderr is diagnostics only.
-        let _ = std::io::Write::write_all(
-            &mut std::io::stderr().lock(),
-            format!(
-                "via mcp: {}: {}: {kind}\n",
-                self.call.tool.name(),
-                self.method
-            )
-            .as_bytes(),
-        );
+        self.reply.out.diagnostic(&format!(
+            "{}: {}: {kind}",
+            self.call.tool.name(),
+            self.method
+        ));
     }
 
-    /// One C1 request within the call's deadline. At D the call is
-    /// answered `at_deadline`; on cancellation nothing is answered. Either
-    /// way a watched request's connection is closed at once and any other
-    /// is drained to its reply (§5.3), and the call ends.
+    /// The call ends at D: answered `at_deadline`, nothing more is sent.
+    fn at_deadline(&mut self, at_deadline: &Value) -> Stop {
+        self.log(at_deadline);
+        self.reply.answer(at_deadline);
+        Stop::Ended
+    }
+
+    /// One C1 request within the call's deadline. A cancelled call, or one
+    /// past D, sends no new request. Cancellation answers nothing; at D the
+    /// call is answered `at_deadline`, also when the reply is first seen at
+    /// D. Either way a watched request's connection is closed at once and
+    /// any other is drained to its reply (§5.3), and the call ends.
     async fn send(
         &mut self,
         method: &'static str,
@@ -383,17 +392,23 @@ impl<D: C1> Run<'_, D> {
         watched: bool,
         at_deadline: Value,
     ) -> Result<Sent, Stop> {
+        // The server loop sets cancellation in this task, between polls, so
+        // it cannot change from here until the request was first polled.
+        if self.reply.cancelled() {
+            return Err(Stop::Ended);
+        }
+        let deadline = self.call.deadline;
+        if Instant::now() >= deadline {
+            return Err(self.at_deadline(&at_deadline));
+        }
         self.method = method;
-        let request = self.ctx.daemon.request(method, params, self.call.deadline);
+        let request = self.ctx.daemon.request(method, params, deadline);
         let mut request = pin!(request);
         let mut cancelled = self.reply.cancelled.clone();
-        let deadline = self.call.deadline;
+        // The request is polled before D's timer, so it has started before
+        // either later branch drains it.
         tokio::select! {
             biased;
-            done = &mut request => Ok(match done {
-                Ok(reply) => Sent::Reply(reply),
-                Err(failure) => Sent::Failed(failure),
-            }),
             () = cancellation(&mut cancelled) => {
                 if !watched {
                     // Drained: the reply is discarded (§5.3).
@@ -401,13 +416,19 @@ impl<D: C1> Run<'_, D> {
                 }
                 Err(Stop::Ended)
             }
+            done = &mut request => match done {
+                // A reply first seen at D loses to D (§5.1); a failure keeps
+                // its own reason (`no_socket` at D).
+                Ok(_) if Instant::now() >= deadline => Err(self.at_deadline(&at_deadline)),
+                Ok(reply) => Ok(Sent::Reply(reply)),
+                Err(failure) => Ok(Sent::Failed(failure)),
+            },
             () = sleep_until(deadline) => {
-                self.log(&at_deadline);
-                self.reply.answer(at_deadline).await;
+                let stop = self.at_deadline(&at_deadline);
                 if !watched {
                     drop(request.await);
                 }
-                Err(Stop::Ended)
+                Err(stop)
             }
         }
     }
@@ -518,7 +539,7 @@ impl<D: C1> Run<'_, D> {
         refuse()
     }
 
-    async fn progress(&mut self, message: &str) {
+    fn progress(&mut self, message: &str) {
         let Some(token) = &self.call.progress else {
             return;
         };
@@ -530,7 +551,7 @@ impl<D: C1> Run<'_, D> {
         self.reply.last_progress = progress;
         let total = millis(self.call.deadline - self.call.admitted);
         let line = protocol::progress(token, progress, total, message);
-        self.reply.out.send(line).await;
+        self.reply.out.send_for(&line, &self.reply.cancelled);
     }
 
     /// §5.1's loop until `end`: the first step always, later ones while
@@ -543,10 +564,11 @@ impl<D: C1> Run<'_, D> {
         step: &mut impl Blocking,
         extra: &Value,
     ) -> Result<Value, Stop> {
+        let step_max = step_max();
         let bound = |end: Instant| {
             end.saturating_duration_since(Instant::now())
                 .saturating_sub(SLACK)
-                .min(STEP_MAX)
+                .min(step_max)
         };
         let mut last: Option<Value> = None;
         loop {
@@ -571,11 +593,12 @@ impl<D: C1> Run<'_, D> {
             let Some(result) = last.as_ref() else {
                 continue;
             };
+            // §5.2: after each step without a result, the last one included.
+            let message = step.message(result, millis(self.call.admitted.elapsed()));
+            self.progress(&message);
             if bound(end) < SLACK {
                 return Ok(result.clone());
             }
-            let message = step.message(result, millis(self.call.admitted.elapsed()));
-            self.progress(&message).await;
         }
     }
 

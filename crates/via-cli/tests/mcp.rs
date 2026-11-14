@@ -2,14 +2,23 @@
 //! real binary, a real daemon and Store, and the fake vendor: each read
 //! tool's result against its C1 method's, the scope rule and node
 //! validation, the standalone guard's process shapes (spec
-//! `docs/specs/mcp.md` §2.4), socket contention and its counter, a
-//! cancelled wait releasing its daemon waiter, and a secrecy scan. The
-//! protocol, admission, deadline and drain cases run in-process with
-//! paused time (`src/mcp/tests.rs`).
+//! `docs/specs/mcp.md` §2.4), socket contention and its counter, a held
+//! stdout and stderr, and a secrecy scan. In test builds, with the
+//! daemon's failpoints: a cancelled wait releasing its registered waiter, a
+//! long wait's steps on fresh connections, and a drained unwatched read.
+//! The protocol, admission, deadline and drain cases also run in-process
+//! with paused time (`src/mcp/tests.rs`).
 
 #[path = "support/daemon.rs"]
 #[expect(dead_code, reason = "shared support; this file uses part of it")]
 mod daemon;
+#[cfg(feature = "test-failpoints")]
+#[path = "support/failpoints.rs"]
+#[expect(dead_code, reason = "shared support; this file uses part of it")]
+mod failpoints;
+#[cfg(feature = "test-failpoints")]
+#[path = "support/hits.rs"]
+mod hits;
 #[path = "support/outer_cleanup.rs"]
 mod outer_cleanup;
 #[path = "support/scenario.rs"]
@@ -920,15 +929,190 @@ fn mcp_e2e_a_call_retries_for_a_socket_slot_and_the_refusals_are_counted() -> Te
     )
 }
 
-/// An MCP cancellation of a pending `wait` closes its connection: the
-/// daemon releases the waiter and its slot, and the call gets no reply.
+// --------------------------------------------------------- held output
+
+/// `via mcp` for a root with no handle, in `sandbox`: every call is
+/// refused `not_authorized` before any daemon request, with one stderr line.
+fn unauthorized(sandbox: &Sandbox, stdout: Stdio, stderr: Stdio) -> Result<Child, ScenarioError> {
+    let mut command = sandbox.command();
+    command
+        .args(["mcp", "--node", "r_9c2kq7m1zt4a"])
+        .env("VIA_TEST_MCP_FRAME_MS", "500")
+        .stdin(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr);
+    command.spawn().map_err(infra)
+}
+
+/// A child killed and reaped when dropped, also on a failed check.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+}
+
+/// Waits up to `within` for `child` to exit.
+fn exit_within(child: &mut Child, within: Duration) -> Result<ExitStatus, ScenarioError> {
+    let deadline = Instant::now() + within;
+    loop {
+        if let Some(status) = child.try_wait().map_err(infra)? {
+            return Ok(status);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(failure("via mcp did not exit in time"));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn initialize() -> String {
+    json!({"jsonrpc":"2.0","id":0,"method":"initialize",
+        "params":{"protocolVersion":"2025-11-25","capabilities":{}}})
+    .to_string()
+}
+
+/// Review rv-mcp-m1 rows 1 and 15: a client that never reads stdout. 300
+/// `tools/list` replies are far more than the pipe holds; at EOF the
+/// server exits 0 at once, and after a stalled line it exits 1.
 #[test]
-fn mcp_e2e_a_cancelled_wait_releases_its_daemon_waiter() -> TestResult {
+fn mcp_e2e_a_held_stdout_holds_back_no_eof_or_framing_failure() -> TestResult {
+    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
+    for stall in [false, true] {
+        let mut child = Reaped(unauthorized(&sandbox, Stdio::piped(), Stdio::null())?);
+        let child = &mut child.0;
+        let held = child.stdout.take();
+        let mut stdin = child.stdin.take().ok_or("no stdin")?;
+        writeln!(stdin, "{}", initialize())?;
+        for id in 1..=300 {
+            writeln!(
+                stdin,
+                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
+            )?;
+        }
+        if stall {
+            // Lowered to 500 ms in test builds; 10 s otherwise.
+            write!(stdin, r#"{{"jsonrpc":"2.0","#)?;
+            stdin.flush()?;
+            let status = exit_within(child, Duration::from_secs(15))?;
+            assert_eq!(status.code(), Some(1), "a stalled line ends the server");
+        } else {
+            drop(stdin);
+            let status = exit_within(child, Duration::from_secs(5))?;
+            assert_eq!(status.code(), Some(0), "EOF ends the server");
+        }
+        drop(held);
+    }
+    Ok(())
+}
+
+/// Row 2: a client that never reads stderr. 3,000 refused calls each write
+/// a diagnostic line, far more than the pipe holds: every reply still
+/// comes, and EOF still exits 0.
+#[test]
+fn mcp_e2e_a_held_stderr_holds_back_no_reply_or_eof() -> TestResult {
+    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
+    let mut child = Reaped(unauthorized(&sandbox, Stdio::piped(), Stdio::piped())?);
+    let child = &mut child.0;
+    let held = child.stderr.take();
+    let stdout = child.stdout.take().ok_or("no stdout")?;
+    let mut stdin = child.stdin.take().ok_or("no stdin")?;
+    let (lines, replies) = mpsc::channel();
+    thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let Ok(line) = line else { return };
+            if lines.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    writeln!(stdin, "{}", initialize())?;
+    replies.recv_timeout(REPLY)?;
+    for id in 1..=3000 {
+        writeln!(
+            stdin,
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"status","arguments":{{}}}}}}"#
+        )?;
+        let reply: Value = serde_json::from_str(&replies.recv_timeout(REPLY)?)?;
+        assert_eq!(reply["id"], id);
+        assert_eq!(
+            reply["result"]["structuredContent"]["error"]["kind"],
+            "not_authorized"
+        );
+    }
+    drop(stdin);
+    let status = exit_within(child, Duration::from_secs(5))?;
+    assert_eq!(status.code(), Some(0));
+    drop(held);
+    Ok(())
+}
+
+// --------------------------------------------- with the daemon's failpoints
+
+/// A sandbox's failpoint controller and directory.
+#[cfg(feature = "test-failpoints")]
+fn failpoints(sandbox: &Sandbox) -> Result<(failpoints::Failpoints, PathBuf), ScenarioError> {
+    let root = sandbox
+        .state
+        .parent()
+        .ok_or_else(|| infra("sandbox state has no parent"))?;
+    let controller = failpoints::Failpoints::new(root).map_err(infra)?;
+    Ok((controller, root.join("failpoints")))
+}
+
+/// The Unix sockets `pid` holds open, as `socket:[inode]` links, less
+/// those in `baseline` (the runtime's own, such as tokio's signal pair).
+#[cfg(feature = "test-failpoints")]
+fn sockets_of(pid: u32, baseline: &[String]) -> Result<Vec<String>, ScenarioError> {
+    let mut sockets = Vec::new();
+    for entry in fs::read_dir(format!("/proc/{pid}/fd")).map_err(infra)? {
+        let Ok(link) = fs::read_link(entry.map_err(infra)?.path()) else {
+            continue;
+        };
+        let link = link.display().to_string();
+        if link.starts_with("socket:") && !baseline.contains(&link) {
+            sockets.push(link);
+        }
+    }
+    Ok(sockets)
+}
+
+/// Polls `hits` of `point` until it reaches `count`.
+#[cfg(feature = "test-failpoints")]
+fn await_hits(dir: &Path, point: &str, count: u64) -> Result<(), ScenarioError> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while hits::hits(dir, point).map_err(infra)? < count {
+        if Instant::now() >= deadline {
+            return Err(failure(format!("{point} never reached {count} hits")));
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+/// Row 9: an MCP cancellation of a `wait` whose waiter the daemon has
+/// registered (`core.wait.registered`, counted) closes its connection:
+/// the daemon releases the slot, no other waiter registers, and the call
+/// gets no reply.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn mcp_e2e_a_cancelled_wait_releases_its_registered_daemon_waiter() -> TestResult {
+    const REGISTERED: &str = "core.wait.registered";
     scenario(
         "mcp_e2e_cancel_wait",
         |_| json!({"scripts":[turn_script("held", &[], Some("held"))]}),
         |sandbox, evidence| {
-            let _daemon = Daemon::start(sandbox, evidence)?;
+            let (controller, dir) = failpoints(sandbox)?;
+            hits::count(&dir, REGISTERED).map_err(infra)?;
+            let _daemon = Daemon::start_with(sandbox, evidence, |command| {
+                controller.activate(command);
+            })?;
             let handle = handle_file(sandbox, ROOT_HANDLE)?;
             let root = root_open(sandbox, evidence, "root_open", ROOT_HANDLE)?;
             let session = spawn(sandbox, evidence, "held", Some((&root, &handle)), "held")?;
@@ -936,12 +1120,15 @@ fn mcp_e2e_a_cancelled_wait_releases_its_daemon_waiter() -> TestResult {
             let mut probe = Raw::open(sandbox)?;
             let mut server = Mcp::standalone(sandbox, &root, &handle)?;
             server.init()?;
-            // The node's facts are read once; the tree wait on the node then
-            // needs no scope read, so its one connection is the wait's.
             server.read(1, "status", &json!({}))?;
+            let before = hits::hits(&dir, REGISTERED).map_err(infra)?;
             server.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
-                "params":{"name":"wait","arguments":{"target": root, "tree": true, "timeout_ms": 60_000}}}))?;
-            await_sockets(&mut probe, |sockets| sockets["in_use"] == 2)?;
+                "params":{"name":"wait","arguments":{"target": format!("{session}/1"), "timeout_ms": 60_000}}}))?;
+            // The daemon's waiter exists before the cancellation.
+            await_hits(&dir, REGISTERED, before + 1)?;
+            check(sockets(&mut probe)?["in_use"] == 2, || {
+                "the wait's connection and the probe".to_owned()
+            })?;
             server.send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":3}}))?;
             await_sockets(&mut probe, |sockets| sockets["in_use"] == 1)?;
             server.send(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}))?;
@@ -949,10 +1136,170 @@ fn mcp_e2e_a_cancelled_wait_releases_its_daemon_waiter() -> TestResult {
             check(pong["id"] == 2, || {
                 format!("the cancelled call was answered: {pong}")
             })?;
+            check(
+                hits::hits(&dir, REGISTERED).map_err(infra)? == before + 1,
+                || "a second waiter registered".to_owned(),
+            )?;
             let (status, _, _) = server.close()?;
             check(status.code() == Some(0), || format!("exit {status}"))?;
             sandbox.release_gate("held")?;
             wait_done(sandbox, evidence, &session)?;
+            record(sandbox, evidence)
+        },
+    )
+}
+
+/// Row 10: a `wait` past one step's bound (lowered to 1 s by
+/// `VIA_TEST_MCP_STEP_MS`) sends each step on a fresh connection: each
+/// step's waiter, held at registration, sees the server with exactly one
+/// socket, a different one each time. Progress comes once per step, only
+/// with a token, increasing.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn mcp_e2e_a_long_wait_steps_on_fresh_connections() -> TestResult {
+    const REGISTERED: &str = "core.wait.registered";
+    scenario(
+        "mcp_e2e_long_wait",
+        |_| json!({"scripts":[turn_script("held", &[], Some("held"))]}),
+        |sandbox, evidence| {
+            let (controller, dir) = failpoints(sandbox)?;
+            hits::count(&dir, REGISTERED).map_err(infra)?;
+            let daemon = Daemon::start_with(sandbox, evidence, |command| {
+                controller.activate(command);
+            })?;
+            let handle = handle_file(sandbox, ROOT_HANDLE)?;
+            let root = root_open(sandbox, evidence, "root_open", ROOT_HANDLE)?;
+            let session = spawn(sandbox, evidence, "held", Some((&root, &handle)), "held")?;
+            sandbox.await_gate("held")?;
+            let mut next = hits::hits(&dir, REGISTERED).map_err(infra)? + 1;
+            controller.arm(REGISTERED, next, "pause").map_err(infra)?;
+            for token in [Some("p1"), None] {
+                let mut command = sandbox.command();
+                command
+                    .env("VIA_TEST_MCP_STEP_MS", "1000")
+                    .args(["mcp", "--node", &root, "--handle-file"])
+                    .arg(&handle);
+                let mut server = Mcp::spawn(command)?;
+                server.init()?;
+                // Idle: no connection is held between calls.
+                server.read(9, "status", &json!({}))?;
+                let baseline = sockets_of(server.child.id(), &[])?;
+                let mut params = json!({"name":"wait",
+                    "arguments":{"target": format!("{session}/1"), "timeout_ms": 4000}});
+                if let Some(token) = token {
+                    params["_meta"] = json!({"progressToken": token});
+                }
+                server
+                    .send(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":params}))?;
+                let mut seen = Vec::new();
+                for _ in 0..2 {
+                    controller
+                        .wait_ack(REGISTERED, next, "pause", daemon.pid(), REPLY)
+                        .map_err(infra)?;
+                    seen.push(sockets_of(server.child.id(), &baseline)?);
+                    // Arming clears the point's markers: the next step's
+                    // pause is armed before this one is released.
+                    controller
+                        .arm(REGISTERED, next + 1, "pause")
+                        .map_err(infra)?;
+                    controller.release(REGISTERED, next).map_err(infra)?;
+                    next += 1;
+                }
+                let mut progress = Vec::new();
+                let answer = loop {
+                    let line = server.recv()?;
+                    if line["method"] == "notifications/progress" {
+                        progress.push(line["params"]["progress"].as_u64().unwrap_or(0));
+                    } else {
+                        break line;
+                    }
+                };
+                check(
+                    seen.iter().all(|sockets| sockets.len() == 1) && seen[0] != seen[1],
+                    || format!("each step on one fresh connection: {seen:?}"),
+                )?;
+                check(
+                    answer["result"]["structuredContent"]["timed_out"] == true,
+                    || format!("wait: {answer}"),
+                )?;
+                let expected = if token.is_some() { 2 } else { 0 };
+                check(
+                    progress.len() == expected && progress.windows(2).all(|pair| pair[0] < pair[1]),
+                    || format!("progress {progress:?}, token {token:?}"),
+                )?;
+                server.close()?;
+            }
+            controller.disarm(REGISTERED).map_err(infra)?;
+            sandbox.release_gate("held")?;
+            wait_done(sandbox, evidence, &session)?;
+            record(sandbox, evidence)
+        },
+    )
+}
+
+/// Row 10: an unwatched `events` page read (`wait_ms` 0) held in its Store
+/// read (`store.read.stall`), cancelled three times with a call queued
+/// behind it: no response for it, the server keeps its one connection
+/// until the read's reply (`daemon/status.sockets.in_use` never counts a
+/// second), and the queued call starts only then.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn mcp_e2e_a_cancelled_unwatched_read_drains_on_one_connection() -> TestResult {
+    const STALL: &str = "store.read.stall";
+    scenario(
+        "mcp_e2e_drain",
+        |_| json!({"scripts":[turn_script("child", &[], None)]}),
+        |sandbox, evidence| {
+            let (controller, dir) = failpoints(sandbox)?;
+            hits::count(&dir, STALL).map_err(infra)?;
+            let daemon = Daemon::start_with(sandbox, evidence, |command| {
+                controller.activate(command);
+            })?;
+            let handle = handle_file(sandbox, ROOT_HANDLE)?;
+            let root = root_open(sandbox, evidence, "root_open", ROOT_HANDLE)?;
+            let child = spawn(sandbox, evidence, "child", Some((&root, &handle)), "child")?;
+            wait_done(sandbox, evidence, &child)?;
+            let mut probe = Raw::open(sandbox)?;
+            // A session node: its own events need no scope read.
+            let mut server = Mcp::standalone(sandbox, &child, &handle)?;
+            server.init()?;
+            server.read(1, "status", &json!({}))?;
+            let baseline = sockets_of(server.child.id(), &[])?;
+            let next = hits::hits(&dir, STALL).map_err(infra)? + 1;
+            controller.arm(STALL, next, "pause").map_err(infra)?;
+            server.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"events","arguments":{"target": child}}}))?;
+            controller
+                .wait_ack(STALL, next, "pause", daemon.pid(), REPLY)
+                .map_err(infra)?;
+            for _ in 0..3 {
+                server.send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}))?;
+            }
+            server.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"status","arguments":{}}}))?;
+            // Best effort over a window: the queued call opens no second
+            // connection while the read is held.
+            let window = Instant::now() + Duration::from_millis(500);
+            while Instant::now() < window {
+                let sockets = sockets(&mut probe)?;
+                check(sockets["in_use"] == 2, || {
+                    format!("the drained read and the probe only: {sockets}")
+                })?;
+                let held = sockets_of(server.child.id(), &baseline)?;
+                check(held.len() == 1, || {
+                    format!("the server holds one connection: {held:?}")
+                })?;
+                thread::sleep(Duration::from_millis(20));
+            }
+            controller.disarm(STALL).map_err(infra)?;
+            controller.release(STALL, next).map_err(infra)?;
+            let reply = server.recv()?;
+            check(
+                reply["id"] == 3 && reply["result"]["isError"] == false,
+                || format!("the queued call, after the drain: {reply}"),
+            )?;
+            let (status, _, _) = server.close()?;
+            check(status.code() == Some(0), || format!("exit {status}"))?;
             record(sandbox, evidence)
         },
     )

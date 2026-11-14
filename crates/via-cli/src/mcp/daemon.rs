@@ -1,6 +1,7 @@
 //! The server's C1 client (spec `docs/specs/mcp.md` §2.3): one fresh
-//! connection per request, `hello` first, the CLI's auto-start, and the
-//! pre-`hello` retry within the call's deadline.
+//! connection per request, `hello` first, the standalone guard at every
+//! `hello`, the CLI's Store check and auto-start, and the pre-`hello` retry
+//! within the call's deadline.
 
 use std::{io, time::Duration};
 
@@ -30,8 +31,12 @@ pub(super) enum Failure {
     /// The connection failed after the request was written: whether the
     /// daemon served it is unknown.
     Lost,
-    /// The standalone guard's ancestry rule refused (§2.4); nothing was sent.
+    /// The standalone guard's ancestry rule refused (§2.4); nothing more
+    /// was sent after `hello`.
     UnderVia,
+    /// The daemon on this socket uses another Store than this server's
+    /// state directory names (the CLI's check, §2.3); nothing was sent.
+    OtherStore,
 }
 
 /// The seam between a call and the daemon: one request, on a connection
@@ -107,8 +112,9 @@ where
     }
 }
 
-/// A connection whose `hello` was answered, and that answer.
-type Hello = (BufReader<UnixStream>, Value);
+/// A connection whose `hello` was answered, that answer, and the peer's
+/// pid from the socket.
+type Hello = (BufReader<UnixStream>, Value, Option<u32>);
 
 impl Socket {
     /// One connect and `hello`, bounded by `by`.
@@ -127,27 +133,29 @@ impl Socket {
             Err(_) => return Err(Failure::NoDaemon),
         };
         // C1 §1: the peer is checked before any byte is written.
-        match stream.peer_cred() {
-            Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {}
+        let peer = match stream.peer_cred() {
+            Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {
+                peer.pid().and_then(|pid| u32::try_from(pid).ok())
+            }
             Ok(_) | Err(_) => return Err(Failure::NoDaemon),
-        }
+        };
         let mut stream = BufReader::new(stream);
         let hello = json!({"api_version": 1, "client_version": client::binary_version(),
             "client": "via-mcp"});
         match timeout_at(by, exchange(&mut stream, 1, "hello", &hello)).await {
             Err(_) => Err(Failure::NoReply),
             Ok(Err(_)) => Ok(Attempt::Refused),
-            Ok(Ok(reply)) => Ok(Attempt::Ready((stream, reply))),
+            Ok(Ok(reply)) => Ok(Attempt::Ready((stream, reply, peer))),
         }
     }
 
-    /// A connection whose `hello` succeeded, with its `daemon_pid`, or the
-    /// `hello` error to pass on. Auto-starts as the CLI; a version-mismatched
-    /// daemon on this Store is stopped while idle and replaced once.
-    async fn connect(
-        &self,
-        by: Instant,
-    ) -> Result<Result<(BufReader<UnixStream>, Option<u32>), Value>, Failure> {
+    /// A connection whose `hello` succeeded and whose daemon uses this
+    /// server's Store, or the error to pass on. After every `hello`, before
+    /// anything else is sent, the guard (§2.4) runs with the daemon's pid
+    /// (`hello`'s `daemon_pid`, else the socket peer's). Auto-starts as the
+    /// CLI; a version-mismatched daemon on this Store is stopped while idle
+    /// and replaced once.
+    async fn connect(&self, by: Instant) -> Result<Result<BufReader<UnixStream>, Value>, Failure> {
         if self.paths.runtime.exists() && crate::server::validate_dir(&self.paths.runtime).is_err()
         {
             return Err(Failure::NoDaemon);
@@ -155,18 +163,22 @@ impl Socket {
         let mut starter = Starter::new();
         let mut restarted = false;
         loop {
-            let (mut stream, hello) = until_hello(
+            let (mut stream, hello, peer) = until_hello(
                 by,
                 || self.attempt(by),
                 || starter.check().is_ok() && starter.advance(&self.paths).is_ok(),
             )
             .await?;
             starter.ready();
+            let daemon_pid = hello["result"]["daemon_pid"]
+                .as_u64()
+                .and_then(|pid| u32::try_from(pid).ok())
+                .or(peer);
+            if self.guard.refuses(daemon_pid) {
+                return Err(Failure::UnderVia);
+            }
             let Some(error) = hello.get("error") else {
-                let pid = hello["result"]["daemon_pid"]
-                    .as_u64()
-                    .and_then(|pid| u32::try_from(pid).ok());
-                return Ok(Ok((stream, pid)));
+                return self.same_store(stream, by).await;
             };
             let store = error["data"]["store_path"].as_str().unwrap_or_default();
             if restarted
@@ -203,6 +215,31 @@ impl Socket {
     }
 }
 
+impl Socket {
+    /// The CLI's check after a normal `hello` (`client::request_within`):
+    /// `daemon/status` on the same connection names this server's Store.
+    async fn same_store(
+        &self,
+        mut stream: BufReader<UnixStream>,
+        by: Instant,
+    ) -> Result<Result<BufReader<UnixStream>, Value>, Failure> {
+        let Ok(Ok(status)) =
+            timeout_at(by, exchange(&mut stream, 2, "daemon/status", &json!({}))).await
+        else {
+            return Err(Failure::NoReply);
+        };
+        if let Some(error) = status.get("error") {
+            return Ok(Err(error.clone()));
+        }
+        let reported = status["result"]["store_path"].as_str().unwrap_or_default();
+        if client::same_store(&self.paths.state.join("store.sqlite3"), reported).unwrap_or(false) {
+            Ok(Ok(stream))
+        } else {
+            Err(Failure::OtherStore)
+        }
+    }
+}
+
 impl C1 for Socket {
     async fn request(
         &self,
@@ -210,16 +247,12 @@ impl C1 for Socket {
         params: Value,
         by: Instant,
     ) -> Result<Reply, Failure> {
-        let (mut stream, daemon_pid) = match self.connect(by).await? {
+        let mut stream = match self.connect(by).await? {
             Ok(ready) => ready,
             Err(error) => return Ok(Err(error)),
         };
-        // §2.4: checked at every `hello`, before the request.
-        if self.guard.refuses(daemon_pid) {
-            return Err(Failure::UnderVia);
-        }
         // No timer here: a caller that keeps this future drains the reply.
-        let reply = exchange(&mut stream, 2, method, &params)
+        let reply = exchange(&mut stream, 3, method, &params)
             .await
             .map_err(|_| Failure::Lost)?;
         Ok(match reply.get("error") {

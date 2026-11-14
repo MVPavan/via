@@ -834,7 +834,7 @@ handle you give it. It serves read tools only in this release:
 | `status` | A session's or root's status (C1 `status`) |
 | `children` | One page of a node's children (C1 `list`), filtered by `state` or `label` |
 | `wait` | Waits for a turn (`s_…/N`), a bare session's latest turn, or a whole tree (`tree: true`) to end, up to `timeout_ms` (default 30,000, max 600,000) |
-| `result` | A turn's envelope, final text cut to `max_text_bytes` if given |
+| `result` | A turn's envelope, its final text cut to `max_text_bytes` (default 32,768) |
 | `mailbox` | One page of the node's completion notices, waiting up to `wait_ms`; `ack_through` acknowledges first |
 | `events` | One page of a session's events, optionally filtered by `types` and waiting up to `wait_ms` |
 
@@ -845,7 +845,11 @@ status through `capabilities`. `--handle-file` names a file holding the
 node's handle or an ancestor's (without it, `VIA_HANDLE`); the server
 reads it once at start and never prints it. Without a usable handle every
 call is refused `not_authorized`. The server starts the daemon as the CLI
-does, connects once per call and keeps no connection between calls.
+does, and checks, as the CLI does, that the daemon uses this state
+directory's Store (`daemon_unreachable`, reason `other_store`, otherwise).
+It opens one connection per C1 request, at most one at a time (a call such
+as `capabilities`, or a long `wait`, makes several in turn), and keeps none
+between calls.
 
 **Claude Code.** In the project's `.mcp.json` (or with `claude mcp add`):
 
@@ -865,10 +869,14 @@ args = ["mcp", "--node", "r_9c2kq7m1zt4a", "--handle-file", "/path/to/root.handl
 tool_timeout_sec = 660
 ```
 
-**Time limits.** A `wait` or a waiting `mailbox` or `events` runs as long as
-its `timeout_ms` or `wait_ms`, plus up to a second; the default bound (30 s)
-fits every client's default. Set the client's own per-call limit above the
-largest bound you use: Claude Code's per-server `timeout` (else
+**Time limits.** Each call's deadline counts from when the server read it,
+time spent waiting behind other calls included: a `wait` or a waiting
+`mailbox` or `events` answers within its `timeout_ms` or `wait_ms`, every
+other call within 30 s. A `mailbox` that both acknowledges (`ack_through`)
+and waits answers within the larger of its `wait_ms` and 30 s, since the
+acknowledgement keeps its own 30 s. The default bound (30 s) fits every
+client's default. Set the client's own per-call limit above the largest
+bound you use: Claude Code's per-server `timeout` (else
 `MCP_TOOL_TIMEOUT`), in milliseconds; Codex's `tool_timeout_sec` is 60 by
 default, so raise it or keep bounds at most 50,000 ms. A call that a client
 gives up on is cancelled: a `wait` stops at once; a read the daemon is

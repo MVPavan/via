@@ -14,7 +14,9 @@ M1 (bead via-o7k.1) built §1–§5, §6.1, §6.3 and §7 for the read tools:
 §8, and the user text in `docs/usage.md`. As built, a line that is not
 JSON at all is answered `-32700` (JSON-RPC's parse error) rather than
 `-32600`, and §2.2's 4 MiB queue bound counts each queued call's whole
-request line, which is never less than its arguments.
+request line, which is never less than its arguments. Its first review
+(rv-mcp-m1) added §2.1's output rule, §2.3's Store check and
+`daemon_unreachable` reason `other_store`, and §5.3's ordering rules.
 
 **Rule for every choice below: the smallest mechanism that lets an agent
 delegate through VIA without gaining authority or bounds.** "C1 §n" refers
@@ -76,6 +78,17 @@ a server restart rests on caller-supplied keys (§4.3).
 - **Server info:** `{name: "via", version: <binary version>}`. No
   `instructions` text (owner question Q2).
 - **End:** stdin EOF shuts the server down at once (§5.3); exit 0.
+- **Output never holds back serving.** stdout and stderr are queues that
+  the server never waits on; their writers drain them. A client that stops
+  reading stdout therefore delays no deadline, cancellation, EOF or framing
+  failure. stdout holds at most 1,024 lines and 16 MiB; past either, the
+  client has stopped reading while it keeps writing, and the server ends
+  (exit 1). stderr holds 64 lines; past that a line is dropped and counted,
+  and the count is written before the next line that fits. Input is taken
+  ahead of a running call's reply (so a cancellation already received
+  applies first), but at most 16 frames in a row before the running call
+  is polled again, and the queue's deadlines are checked before every
+  frame: a flood of input holds back neither.
 
 ### 2.2 Admission and the call deadline
 
@@ -117,6 +130,14 @@ a server restart rests on caller-supplied keys (§4.3).
 - **Starting the daemon.** Standalone: as the CLI does (auto-start, and the
   CLI's idle-restart on `version_mismatch` when the Store path matches).
   Injected: never; a missing daemon is `daemon_unreachable`.
+- **After every `hello`**, before anything else is sent on the connection:
+  the guard (§2.4), with `hello`'s `daemon_pid`, or the socket peer's pid
+  when `hello` names none (a `version_mismatch` reply), so that no restart
+  traffic precedes it. Then, as the CLI (`client.rs` `request_within`), a
+  normal `hello` is followed by `daemon/status` on the same connection:
+  a daemon whose `store_path` is not this state directory's Store gets no
+  request, and the call is `daemon_unreachable` with `data.reason:
+  "other_store"`. The request then follows on that connection.
 - **Refused connections.** A connection closed before the `hello` reply
   (no free socket slot, or a stopping daemon) is retried with backoff
   (100 ms doubling to 2 s) while D allows, then answered
@@ -377,7 +398,7 @@ message, data}}` and the same as text, so the model can correct itself
 | `invalid_params` | the arguments fail the tool's schema or §3's rules (a missing `key`, per-turn parameters with `steer`/`auto`, a bare session for plain `cancel`); `data.field` names the first; or the daemon's own `invalid_params` with its `data` |
 | any other C1 `data.kind` (C1 §8.1) | the daemon's refusal, passed through with its `data` (for example `bound_exceeds_parent`, `tree_limit`, `invalid_handle`, `children_open`, `queue_full`, `steer_failed`, `idempotency_conflict` as `invalid_params` kind2) |
 | `out_of_scope` | §6.3's rule refused the target before any C1 request; `data: {target, node}` |
-| `daemon_unreachable` | no connection, no `hello` reply, or (for a read) no reply before D; `data.reason`: `no_daemon`, `no_socket`, `no_reply` |
+| `daemon_unreachable` | no connection, no `hello` reply, or (for a read) no reply before D; `data.reason`: `no_daemon`, `no_socket`, `no_reply`, or `other_store` (the daemon uses another Store, §2.3) |
 | `outcome_unknown` | a mutation was sent and its reply did not arrive before D, or the connection failed after sending; `data: {method, key}` (`key` absent for plain `cancel` and `close`, which are repeated as they were) |
 | `server_busy` | the call queue is full (§2.2) |
 | `expired` | the call's D passed before it started (§2.2); nothing was sent |
@@ -444,7 +465,8 @@ end E: E = D (§2.2), except an acknowledging `mailbox`, where E = P
 ### 5.2 Progress
 
 If the `tools/call` request carried `_meta.progressToken`, the server sends
-`notifications/progress` after each step that ended without a result:
+`notifications/progress` after each step that ended without a result, the
+last one included:
 `progress` = elapsed ms since admission (increasing), `total` = D −
 admission, and a short `message`: for tree waits the last `queued` and
 `running` counts, otherwise the elapsed time only; never ids, prompts or
@@ -467,7 +489,11 @@ the connection does, and holds its slot until then. `models` alone can
 take 20 s (`intake.rs` `DISCOVERY_BOUND`).
 
 **Cancellation.** On `notifications/cancelled` for an admitted call the
-server sends no response for it (MCP cancellation), and:
+server sends no response for it (MCP cancellation): no line of the call
+is queued after it, and a line already queued but not yet taken by the
+stdout writer is dropped, also when the call has ended meanwhile. A
+cancelled call starts no further C1 request; one whose reply is ready
+together with its cancellation takes the cancellation. Then:
 
 - **queued:** the call is dropped; nothing was sent;
 - **a peer-watched read running:** the server closes the connection;
@@ -489,7 +515,9 @@ with `tree`.
 **D and a drain are separate.** D bounds the caller's answer (§2.2): when
 it passes during a running call, the call is answered at once
 (`outcome_unknown` for a mutation, §5.1's table for a read) and its
-request is handled as for a cancellation. A drain then lasts until the
+request is handled as for a cancellation. A reply first seen at D loses to
+D; a transport failure seen at D keeps its own reason (`no_socket`). No
+request is started at or after D. A drain then lasts until the
 daemon replies or closes the connection; the server sets no timer on it.
 Each C1 request is bounded by the daemon's own limits (`close`, C1 §3.6,
 can outlast its own `deadline_ms` while a lane drains). While a drain
@@ -498,7 +526,9 @@ its D.
 
 **Shutdown** (stdin EOF, or an unresyncable frame, §2.1). The server
 answers nothing more, closes any daemon connection at once, and exits
-(0, or 1 after a framing failure), without waiting for a drain. That keeps
+(0, or 1 after a framing failure), without waiting for a drain. At EOF
+nothing more is written; after a framing failure the lines already queued,
+its `-32600` last, get at most 1 s to reach stdout. That keeps
 exit bounded and **does not withdraw a request already sent**: the daemon
 reads the complete request line and serves an unwatched request to its
 end even after the peer closes (`handle_client` dispatches before it

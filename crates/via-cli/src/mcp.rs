@@ -12,6 +12,7 @@ mod daemon;
 mod exec;
 mod frame;
 mod guard;
+mod output;
 mod protocol;
 mod tools;
 
@@ -23,15 +24,16 @@ use std::{collections::VecDeque, io, path::PathBuf, pin::Pin, sync::Arc, time::D
 use clap::Args;
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncWrite, BufReader},
     sync::{mpsc, watch},
     task::JoinSet,
     time::{Instant, sleep_until, timeout},
 };
 
 use daemon::C1;
-use exec::{Authority, Call, Context, Out, Responder, tool_error};
+use exec::{Authority, Call, Context, Responder, tool_error};
 use frame::Frame;
+use output::Out;
 use protocol::Message;
 use tools::Target;
 
@@ -53,11 +55,15 @@ const QUEUE_CALLS: usize = 8;
 /// request lines.
 const QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
-/// How long the last queued lines may take to reach stdout at exit.
+/// How long the lines queued before a framing failure, its `-32600`
+/// last, may take to reach stdout (§2.1). EOF writes nothing more (§5.3).
 const FINAL_FLUSH: Duration = Duration::from_secs(1);
 
-/// Lines queued for the writer; full: the sender waits for stdout.
-const OUT_LINES: usize = 64;
+/// Frames handled in a row before the running call is polled again: ready
+/// input comes first, so that a cancellation already received applies
+/// before a reply that arrived with it, but a flood never starves the
+/// running call. The queue's expiry runs before every frame (§2.2).
+const BURST: usize = 16;
 
 /// `via mcp --node ID [--handle-file F]`: serves until stdin ends (exit
 /// 0) or a line cannot be resynchronized (exit 1).
@@ -88,43 +94,81 @@ pub(crate) async fn run(args: McpArgs) -> anyhow::Result<i32> {
         Arc::new(context),
         tokio::io::stdin(),
         tokio::io::stdout(),
+        tokio::io::stderr(),
         frame::Limits::get(),
     )
     .await)
 }
 
-/// Serves one MCP session over `input` and `output`; the exit code.
-async fn serve<D, R, W>(context: Arc<Context<D>>, input: R, output: W, limits: frame::Limits) -> i32
+/// How a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// stdin ended: exit 0 at once, nothing more written (§5.3).
+    Eof,
+    /// A line could not be resynchronized: its `-32600` gets a bounded
+    /// flush, then exit 1 (§2.1).
+    Framing,
+    /// stdin failed, or stdout overflowed (`output`): exit 1 at once.
+    Failed,
+}
+
+/// Serves one MCP session over `input`, `output` and `diagnostics`; the
+/// exit code.
+async fn serve<D, R, W, E>(
+    context: Arc<Context<D>>,
+    input: R,
+    output: W,
+    diagnostics: E,
+    limits: frame::Limits,
+) -> i32
 where
     D: C1,
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
+    E: AsyncWrite + Unpin + Send + 'static,
 {
-    let mut tasks = JoinSet::new();
+    let mut reader = JoinSet::new();
     // Full: the reader waits before reading the next line.
-    let (frames_tx, mut frames) = mpsc::channel(1);
-    tasks.spawn(read_frames(input, limits, frames_tx));
-    let (out_tx, out_rx) = mpsc::channel(OUT_LINES);
-    let mut writer = JoinSet::new();
-    writer.spawn(write_lines(output, out_rx));
+    let (frames_tx, frames) = mpsc::channel(1);
+    reader.spawn(read_frames(input, limits, frames_tx));
+    let (out, writers) = Out::new();
+    let mut writing = JoinSet::new();
+    writers.spawn(&out, output, diagnostics, &mut writing);
+    // Shutdown (§5.3): `session` drops a running call and its daemon
+    // connection, and every `Out` with them.
+    let end = session(context, frames, out).await;
+    // The reader may be blocked on stdin; process exit ends it.
+    reader.abort_all();
+    if end == End::Framing {
+        // Safe to ignore: a stdout that does not drain in time loses them.
+        let _ = timeout(FINAL_FLUSH, async {
+            while writing.join_next().await.is_some() {}
+        })
+        .await;
+    }
+    writing.abort_all();
+    match end {
+        End::Eof => 0,
+        End::Framing | End::Failed => 1,
+    }
+}
+
+/// Serves `frames` until the session ends.
+async fn session<D: C1>(
+    context: Arc<Context<D>>,
+    mut frames: mpsc::Receiver<io::Result<Frame>>,
+    out: Out,
+) -> End {
     let mut server = Server {
         context,
-        out: Out(out_tx),
+        out,
         initialized: false,
         queue: VecDeque::new(),
         queued_bytes: 0,
         running: None,
+        finished: Vec::new(),
     };
-    let code = server.serve(&mut frames).await;
-    // Shutdown (§5.3): a running call and its daemon connection are
-    // dropped at once; lines already queued get a bounded flush.
-    drop(server);
-    // Safe to ignore: a stdout that does not drain in time loses them.
-    let _ = timeout(FINAL_FLUSH, writer.join_next()).await;
-    writer.abort_all();
-    // The reader may be blocked on stdin; process exit ends it.
-    tasks.abort_all();
-    code
+    server.serve(&mut frames).await
 }
 
 /// Reads frames until EOF, a stalled line or a read error.
@@ -138,20 +182,6 @@ async fn read_frames<R: AsyncRead + Unpin>(
         let frame = frame::read(&mut input, limits).await;
         let more = matches!(frame, Ok(Frame::Line(_) | Frame::TooLong));
         if frames.send(frame).await.is_err() || !more {
-            return;
-        }
-    }
-}
-
-/// Writes each line and flushes it; ends when stdout fails or every
-/// sender is gone.
-async fn write_lines<W: AsyncWrite + Unpin>(mut output: W, mut lines: mpsc::Receiver<Value>) {
-    while let Some(line) = lines.recv().await {
-        let Ok(mut bytes) = serde_json::to_vec(&line) else {
-            continue;
-        };
-        bytes.push(b'\n');
-        if output.write_all(&bytes).await.is_err() || output.flush().await.is_err() {
             return;
         }
     }
@@ -178,6 +208,9 @@ struct Server<D> {
     queue: VecDeque<Queued>,
     queued_bytes: usize,
     running: Option<Running>,
+    /// Ended calls whose lines stdout still holds: a cancellation for one
+    /// still stops them (`output`). Pruned once no line holds the flag.
+    finished: Vec<(Value, watch::Sender<bool>)>,
 }
 
 /// Resolves when the running call ends; never while none runs.
@@ -196,76 +229,83 @@ async fn until(at: Option<Instant>) {
     }
 }
 
-async fn refuse_envelope(out: &Out, id: &Value, message: &str) {
-    out.send(protocol::error(id, protocol::INVALID_PARAMS, message))
-        .await;
-}
-
-/// Answers a call that never started: `server_busy` or `expired`.
-async fn refuse(out: &Out, id: &Value, call: &Call, kind: &str, message: &str) {
-    // Safe to ignore: stderr is diagnostics only.
-    let _ = io::Write::write_all(
-        &mut io::stderr().lock(),
-        format!("via mcp: {}: -: {kind}\n", call.tool.name()).as_bytes(),
-    );
-    let error = tool_error(kind, message, json!({}));
-    out.send(protocol::success(id, &error)).await;
-}
-
-async fn expired(out: &Out, queued: &Queued) {
-    refuse(
-        out,
-        &queued.id,
-        &queued.call,
-        "expired",
-        "the call's deadline passed before it started; nothing was sent",
-    )
-    .await;
-}
-
 impl<D: C1> Server<D> {
-    async fn serve(&mut self, frames: &mut mpsc::Receiver<io::Result<Frame>>) -> i32 {
+    /// Each pass expires the queue, then takes, in this order: stdout's
+    /// overflow; a frame, unless [`BURST`] were taken in a row; the running
+    /// call's end; the next queued deadline; and after a burst, a pass that
+    /// only polled the running call.
+    async fn serve(&mut self, frames: &mut mpsc::Receiver<io::Result<Frame>>) -> End {
+        let mut taken = 0;
         loop {
+            self.expire();
             let expiry = self.queue.iter().map(|queued| queued.call.deadline).min();
             tokio::select! {
                 biased;
-                frame = frames.recv() => match frame {
-                    None | Some(Ok(Frame::Eof)) => return 0,
-                    Some(Err(_)) => return 1,
-                    Some(Ok(Frame::Stalled)) => {
-                        let line = protocol::error(&Value::Null, protocol::INVALID_REQUEST,
-                            "line not complete in time");
-                        self.out.send(line).await;
-                        return 1;
-                    }
-                    Some(Ok(Frame::TooLong)) => {
-                        let line = protocol::error(&Value::Null, protocol::INVALID_REQUEST,
-                            "line too long");
-                        self.out.send(line).await;
-                    }
-                    Some(Ok(Frame::Line(line))) => self.message(&line).await,
-                },
-                () = finished(&mut self.running) => {
-                    self.running = None;
-                    self.start_next().await;
+                () = self.out.overflowed() => {
+                    self.out.diagnostic("stdout is not read; ending");
+                    return End::Failed;
                 }
-                () = until(expiry) => self.expire().await,
+                frame = frames.recv(), if taken < BURST => {
+                    taken += 1;
+                    let Some(frame) = frame else { return End::Eof };
+                    if let Some(end) = self.frame(frame) {
+                        return end;
+                    }
+                }
+                () = finished(&mut self.running) => {
+                    taken = 0;
+                    if let Some(running) = self.running.take() {
+                        self.finished.push((running.id, running.cancel));
+                    }
+                    self.start_next();
+                }
+                () = until(expiry) => {
+                    taken = 0;
+                    self.expire();
+                }
+                () = std::future::ready(()), if taken >= BURST => taken = 0,
             }
         }
     }
 
-    async fn message(&mut self, line: &[u8]) {
+    fn frame(&mut self, frame: io::Result<Frame>) -> Option<End> {
+        match frame {
+            Ok(Frame::Eof) => Some(End::Eof),
+            Err(_) => Some(End::Failed),
+            Ok(Frame::Stalled) => {
+                let line = protocol::error(
+                    &Value::Null,
+                    protocol::INVALID_REQUEST,
+                    "line not complete in time",
+                );
+                self.out.send(&line);
+                Some(End::Framing)
+            }
+            Ok(Frame::TooLong) => {
+                let line =
+                    protocol::error(&Value::Null, protocol::INVALID_REQUEST, "line too long");
+                self.out.send(&line);
+                None
+            }
+            Ok(Frame::Line(line)) => {
+                self.message(&line);
+                None
+            }
+        }
+    }
+
+    fn message(&mut self, line: &[u8]) {
         if line.iter().all(u8::is_ascii_whitespace) {
             return;
         }
         match protocol::classify(line) {
             Message::Unparsable => {
                 let line = protocol::error(&Value::Null, protocol::PARSE_ERROR, "parse error");
-                self.out.send(line).await;
+                self.out.send(&line);
             }
             Message::Invalid { id } => {
                 let line = protocol::error(&id, protocol::INVALID_REQUEST, "invalid request");
-                self.out.send(line).await;
+                self.out.send(&line);
             }
             // Never a reply to a notification or a response (§2.1).
             Message::Response => {}
@@ -275,12 +315,12 @@ impl<D: C1> Server<D> {
                 }
             }
             Message::Request { id, method, params } => {
-                self.request(id, &method, params, line.len()).await;
+                self.request(id, &method, params, line.len());
             }
         }
     }
 
-    async fn request(&mut self, id: Value, method: &str, params: Option<Value>, bytes: usize) {
+    fn request(&mut self, id: Value, method: &str, params: Option<Value>, bytes: usize) {
         let reply = match method {
             "initialize" if !self.initialized => match protocol::initialize(params.as_ref()) {
                 Ok(result) => {
@@ -299,39 +339,59 @@ impl<D: C1> Server<D> {
             }
             "ping" => protocol::success(&id, &json!({})),
             "tools/list" => protocol::success(&id, &tools::list()),
-            "tools/call" => return self.call(id, params, bytes).await,
+            "tools/call" => return self.call(id, params, bytes),
             _ => protocol::error(&id, protocol::METHOD_NOT_FOUND, "method not found"),
         };
-        self.out.send(reply).await;
+        self.out.send(&reply);
+    }
+
+    fn refuse_envelope(&self, id: &Value, message: &str) {
+        self.out
+            .send(&protocol::error(id, protocol::INVALID_PARAMS, message));
+    }
+
+    /// Answers a call that never started: `server_busy` or `expired`.
+    fn refuse(&self, id: &Value, call: &Call, kind: &str, message: &str) {
+        self.out
+            .diagnostic(&format!("{}: -: {kind}", call.tool.name()));
+        let error = tool_error(kind, message, json!({}));
+        self.out.send(&protocol::success(id, &error));
+    }
+
+    fn expired(&self, queued: &Queued) {
+        self.refuse(
+            &queued.id,
+            &queued.call,
+            "expired",
+            "the call's deadline passed before it started; nothing was sent",
+        );
     }
 
     /// Admits a `tools/call` (§2.2): D is fixed now; the call starts at
     /// once when none runs, else waits in the bounded queue.
-    async fn call(&mut self, id: Value, params: Option<Value>, bytes: usize) {
+    fn call(&mut self, id: Value, params: Option<Value>, bytes: usize) {
         let admitted = Instant::now();
         let Some(Value::Object(envelope)) = params else {
-            return refuse_envelope(&self.out, &id, "tools/call needs params").await;
+            return self.refuse_envelope(&id, "tools/call needs params");
         };
         let Some(Value::String(name)) = envelope.get("name") else {
-            return refuse_envelope(&self.out, &id, "tools/call needs a name").await;
+            return self.refuse_envelope(&id, "tools/call needs a name");
         };
         let empty = Map::new();
         let arguments = match envelope.get("arguments") {
             None => &empty,
             Some(Value::Object(arguments)) => arguments,
-            Some(_) => {
-                return refuse_envelope(&self.out, &id, "arguments must be an object").await;
-            }
+            Some(_) => return self.refuse_envelope(&id, "arguments must be an object"),
         };
         let tool = match tools::parse(name, arguments) {
-            None => return refuse_envelope(&self.out, &id, "unknown tool").await,
+            None => return self.refuse_envelope(&id, "unknown tool"),
             Some(Err(invalid)) => {
                 let error = tool_error(
                     "invalid_params",
                     &invalid.message,
                     json!({"field": invalid.field}),
                 );
-                self.out.send(protocol::success(&id, &error)).await;
+                self.out.send(&protocol::success(&id, &error));
                 return;
             }
             Some(Ok(tool)) => tool,
@@ -351,14 +411,7 @@ impl<D: C1> Server<D> {
         if self.running.is_none() {
             self.start(id, call);
         } else if self.queue.len() >= QUEUE_CALLS || self.queued_bytes + bytes > QUEUE_BYTES {
-            refuse(
-                &self.out,
-                &id,
-                &call,
-                "server_busy",
-                "the server's call queue is full",
-            )
-            .await;
+            self.refuse(&id, &call, "server_busy", "the server's call queue is full");
         } else {
             self.queued_bytes += bytes;
             self.queue.push_back(Queued { id, call, bytes });
@@ -379,11 +432,13 @@ impl<D: C1> Server<D> {
     }
 
     /// Starts the next queued call whose D has not passed.
-    async fn start_next(&mut self) {
+    fn start_next(&mut self) {
+        self.finished
+            .retain(|(_, cancel)| cancel.receiver_count() > 0);
         while let Some(queued) = self.queue.pop_front() {
             self.queued_bytes -= queued.bytes;
             if Instant::now() >= queued.call.deadline {
-                expired(&self.out, &queued).await;
+                self.expired(&queued);
                 continue;
             }
             self.start(queued.id, queued.call);
@@ -392,13 +447,16 @@ impl<D: C1> Server<D> {
     }
 
     /// Answers every queued call whose D passed `expired` (§2.2).
-    async fn expire(&mut self) {
+    fn expire(&mut self) {
         let now = Instant::now();
+        if !self.queue.iter().any(|queued| now >= queued.call.deadline) {
+            return;
+        }
         let mut kept = VecDeque::with_capacity(self.queue.len());
         while let Some(queued) = self.queue.pop_front() {
             if now >= queued.call.deadline {
                 self.queued_bytes -= queued.bytes;
-                expired(&self.out, &queued).await;
+                self.expired(&queued);
             } else {
                 kept.push_back(queued);
             }
@@ -423,6 +481,13 @@ impl<D: C1> Server<D> {
             && running.id == *id
         {
             running.cancel.send_replace(true);
+            return;
+        }
+        // An ended call whose answer stdout has not taken yet.
+        self.finished
+            .retain(|(_, cancel)| cancel.receiver_count() > 0);
+        if let Some((_, cancel)) = self.finished.iter().find(|(ended, _)| ended == id) {
+            cancel.send_replace(true);
         }
     }
 }

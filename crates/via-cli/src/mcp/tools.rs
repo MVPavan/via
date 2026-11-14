@@ -186,14 +186,19 @@ impl<'a> Args<'a> {
     }
 
     fn string(&self, name: &str, max: usize) -> Result<Option<String>, Invalid> {
+        self.text(name, 1, max)
+    }
+
+    /// A string of `min` to `max` bytes.
+    fn text(&self, name: &str, min: usize, max: usize) -> Result<Option<String>, Invalid> {
         match self.0.get(name) {
             None => Ok(None),
-            Some(Value::String(text)) if !text.is_empty() && text.len() <= max => {
+            Some(Value::String(text)) if (min..=max).contains(&text.len()) => {
                 Ok(Some(text.clone()))
             }
             Some(_) => Err(invalid(
                 name,
-                format!("{name} must be a string of 1 to {max} bytes"),
+                format!("{name} must be a string of {min} to {max} bytes"),
             )),
         }
     }
@@ -309,7 +314,8 @@ fn children(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
     Ok(Tool::Children {
         target,
         state,
-        label: args.string("label", 120)?,
+        // C1 `list` matches the empty label too (C1 §4: at most 120 bytes).
+        label: args.text("label", 0, 120)?,
         limit: args.uint("limit", 1, 200)?,
         cursor: args.string("cursor", 64)?,
     })
