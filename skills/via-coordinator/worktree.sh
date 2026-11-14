@@ -22,6 +22,9 @@ wt_setup() {
   common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir) \
     || { stop "no git directory for $repo"; return 1; }
   wts=$(cd -P -- "$2" && pwd -P) || { stop "no worktrees directory: $2"; return 1; }
+  case "$repo$common$wts" in
+    *[[:cntrl:]]*) stop "a repository or worktrees path contains a control character (a newline?)"; return 1 ;;
+  esac
   base_sha=$(git -C "$repo" rev-parse --verify "$3^{commit}") || { stop "no base commit: $3"; return 1; }
   git -C "$repo" rev-parse -q --verify "refs/heads/$4^{commit}" >/dev/null \
     || { stop "no target branch: refs/heads/$4"; return 1; }
@@ -140,7 +143,7 @@ wt_closed_ok() {
 # systemd --user). Not seen: other users' and non-dumpable processes, and
 # processes outside this system (another container, a Windows editor in WSL).
 wt_scan_procs() {
-  local p rc dirs=()
+  local p rc out line gone dirs=()
   PROC_OK=0; PROC_LINKS=(); PROC_UNREAD=""
   [ "$(uname -s 2>/dev/null)" = Linux ] && readlink /proc/self/cwd >/dev/null 2>&1 || return 0
   for p in /proc/[0-9]*; do
@@ -150,11 +153,21 @@ wt_scan_procs() {
     fi
   done
   [ "${#dirs[@]}" -gt 0 ] || return 0
-  mapfile -d '' PROC_LINKS < <(find "${dirs[@]}" -maxdepth 1 -type l -printf '%p\t%l\0' 2>/dev/null)
-  wait $!; rc=$?
-  # Any find failure (a process that exited mid-scan included) leaves PROC_OK=0,
-  # and so does a scan that did not see this shell's own working directory.
-  [ "$rc" -eq 0 ] && [[ $'\n'"$(printf '%s\n' "${PROC_LINKS[@]}")" == *$'\n'"/proc/$$/cwd"$'\t'* ]] || return 0
+  # An entry that vanished mid-scan (a process exited, an fd closed) is no
+  # longer open: find reports it as "No such file or directory" and exits 1.
+  # Any other error or exit status, or a scan that did not see this shell's
+  # own working directory, leaves PROC_OK=0.
+  rc=0; out=$(LC_ALL=C find "${dirs[@]}" -maxdepth 1 -type l -printf '%p\t%l\n' 2>&1) || rc=$?
+  gone=0
+  while IFS= read -r line; do
+    case "$line" in
+      /proc/*) PROC_LINKS+=("$line") ;;
+      "find: "*": No such file or directory") gone=1 ;;
+      *) return 0 ;;
+    esac
+  done <<<"$out"
+  [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ "$gone" -eq 1 ]; } || return 0
+  [[ $'\n'"$(printf '%s\n' "${PROC_LINKS[@]}")" == *$'\n'"/proc/$$/cwd"$'\t'* ]] || return 0
   PROC_OK=1
 }
 
@@ -184,7 +197,7 @@ wt_procs_in() {
 # commands the USER may run.
 wt_report() {
   local tasks task target head ref tracked untracked ignored failed rec xy skip why ok
-  local state miss hidden subs lsfail against aname
+  local state miss hidden subs lsfail against aname del note
   [ "$#" -eq 0 ] || { stop "usage: wt_report"; return 1; }
   wt_task x >/dev/null || return 1
   target=$(git -C "$REPO" rev-parse --verify "refs/heads/$TARGET_BRANCH^{commit}") \
@@ -284,21 +297,26 @@ wt_report() {
       del=0
       [ -n "$against" ] && git -C "$REPO" merge-base --is-ancestor "$head" "$against" && del=1
       echo "  commands for the user to run, if they choose (never the coordinator):"
-      # One command, as lines joined by &&: recheck the reported commit,
+      # Only commands go between the markers, and every value is quoted with
+      # %q. One command, as lines joined by &&: recheck the reported commit,
       # branch and admin identity, then remove, then delete the branch.
+      echo "  ----- copy from here -----"
       printf '    W=%q R=%q\n' "$WORKTREE" "$REPO"
       printf '    [ "$(git -C "$W" rev-parse HEAD)" = %q ] &&\n' "$head"
       printf '    [ "$(git -C "$W" symbolic-ref -q HEAD)" = %q ] &&\n' "refs/heads/$BRANCH"
       printf '    [ "$(git -C "$W" rev-parse --absolute-git-dir)" = %q ] &&\n' "$GITDIR"
       printf '    [ "$(cat %q)" = %q ] &&\n' "$GITDIR/gitdir" "$BACKLINK"
       printf '    git -C "$R" merge-base --is-ancestor %q %q &&\n' "$head" "refs/heads/$TARGET_BRANCH"
+      note=""
       if [ "$del" = 1 ]; then
         printf '    git -C "$R" -c status.showUntrackedFiles=all worktree remove "$W" &&\n'
         printf '    git -C "$R" branch -d %q\n' "$BRANCH"
       else
         printf '    git -C "$R" -c status.showUntrackedFiles=all worktree remove "$W"\n'
-        echo "    (no branch command: git branch -d checks $BRANCH against $aname, which does not contain it; keep the branch, or merge it there first)"
+        note="  note: no branch command: git branch -d checks $BRANCH against $aname, which does not contain it; keep the branch, or merge it there first"
       fi
+      echo "  ----- to here -----"
+      [ -z "$note" ] || echo "$note"
     else
       echo "  commands: none offered:${why#;}"
     fi

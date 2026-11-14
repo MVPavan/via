@@ -187,30 +187,34 @@ the repository's `worktrees/` and its `gitdir` file to point back at this
 path's `.git`.
 
 For a worktree that passes all of these, it prints commands for the user
-to run themselves, as one `&&` chain guarded by the report's snapshot: it
-rechecks the reported commit, the checked-out branch, the git directory and
-its `gitdir` backlink, and that the commit is merged into the target, then
-runs `git -C <repo> -c status.showUntrackedFiles=all worktree remove
-<path>` (no `--force`; the setting keeps git's untracked-file refusal, F8).
-The chain ends with `git branch -d` only when the branch is merged into
-what that command checks against (its upstream, else the repository's
-HEAD); otherwise a note says why, and `-D` is never suggested. It warns that
-removal deletes ignored files such as reports and build output, and that a
-change between the removal's recheck and the removal is not caught.
+to run themselves, as one `&&` chain between marker lines that hold only
+commands, every value quoted (`wt_setup` refuses paths with control
+characters, such as newlines). The chain is guarded by the report's
+snapshot: it rechecks the reported commit, the checked-out branch, the git
+directory and its `gitdir` backlink, and that the commit is merged into
+the target, then runs `git -C <repo> -c status.showUntrackedFiles=all
+worktree remove <path>` (no `--force`; the setting keeps git's
+untracked-file refusal, F8). The chain ends with `git branch -d` only when
+the branch is merged into what that command checks against (its upstream,
+else the repository's HEAD); otherwise a note says why, and `-D` is never
+suggested. It warns that removal deletes ignored files such as reports and
+build output, and that a change between the removal's recheck and the
+removal is not caught.
 
-The report makes no direct writes. Its `git status` and
-`git ls-files` run with `--no-optional-locks`, which keeps the index from being refreshed, and
-`core.fsmonitor=false`, which keeps any FSMonitor hook or daemon from
+The report makes no direct writes. Its `git status` and `git ls-files` run
+with `--no-optional-locks`, which keeps the index from being refreshed,
+and `core.fsmonitor=false`, which keeps any FSMonitor hook or daemon from
 starting (probe: a configured hook runs on plain `status`); none runs a
 hook. What it invokes may still have side effects: git may run configured
 clean or process filters (git-lfs, for example) to compare file content,
 and `via status` may start the VIA daemon. A failed `/proc` scan reports
-processes as unknown and withholds the commands. Processes that `/proc`
-does not show (another user's, non-dumpable ones, or ones outside this
-system, such as a Windows editor under WSL) are not seen. This user's
-processes whose entries cannot be read (such as `systemd --user`) are
-named in the report but do not withhold the commands; withholding on them
-would withhold on most systemd hosts.
+processes as unknown and withholds the commands; an entry that vanishes
+during the scan (a process exits, an fd closes) is not a failure.
+Processes that `/proc` does not show (another user's, non-dumpable ones,
+or ones outside this system, such as a Windows editor under WSL) are not
+seen. This user's processes whose entries cannot be read (such as `systemd
+--user`) are named in the report but do not withhold the commands;
+withholding on them would withhold on most systemd hosts.
 
 **Why.** Every automated design reviewed could lose refs or objects:
 - **Delete after checks** (inventory, approval digest, content

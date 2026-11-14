@@ -504,7 +504,9 @@ For each recorded task, `wt_report` shows:
 
 For a worktree that is merged, quiescent, with no process inside, no
 tracked changes or untracked files, no hidden entries or populated
-submodules, and unlocked, it prints the commands as one `&&` chain. It
+submodules, and unlocked, it prints the commands as one `&&` chain
+between `copy from here` and `to here` marker lines. Only commands, with
+every value quoted, are inside the markers; notes and reasons are outside. It
 first rechecks the reported commit, the checked-out branch, the git
 directory and its `gitdir` backlink, and the merge. Then it runs
 `git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`;
@@ -519,7 +521,8 @@ run with `--no-optional-locks` and `core.fsmonitor=false`. What it invokes
 may still have side effects: git may run configured clean or process
 filters (git-lfs, for example) to compare file content, and `via status`
 may start the VIA daemon. If the `/proc` scan fails, it reports processes
-as unknown and offers no commands.
+as unknown and offers no commands; an entry that vanishes during the scan
+is not a failure.
 
 Show the whole output to the user and stop. The commands are for the user
 to run, if they choose, after saving what they want to keep:
