@@ -2,16 +2,13 @@
 # Copy into the run directory once, then load it in every shell:
 #   RUN=<run directory>; . "$RUN/worktree.sh" || exit 1
 # Every function prints "STOP: ..." and returns non-zero on any doubt. Never
-# work around a STOP: show it to the user. Nothing here deletes a file except
-# its own temporary one, and nothing uses --force or -D: a retired worktree is
-# moved, never removed.
+# work around a STOP: show it to the user. Nothing here removes, moves or
+# prunes a worktree or deletes a branch: that is the user's own act.
 
 [ -n "${RUN:-}" ] && [ -d "$RUN" ] || { echo "STOP: RUN is not the run directory" >&2; return 1; }
 RUN_ID=$(basename -- "$RUN")
 
 stop() { echo "STOP: $*" >&2; return 1; }
-# The device a path lives on (GNU stat, else BSD stat).
-devof() { stat -c %d -- "$1" 2>/dev/null || stat -f %d -- "$1"; }
 
 # Once per run, serially, before any writer is prepared:
 #   wt_setup REPO WORKTREES BASE_REV TARGET_BRANCH
@@ -25,9 +22,6 @@ wt_setup() {
   common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir) \
     || { stop "no git directory for $repo"; return 1; }
   wts=$(cd -P -- "$2" && pwd -P) || { stop "no worktrees directory: $2"; return 1; }
-  mkdir -p -- "$RUN/retired" || { stop "cannot create $RUN/retired"; return 1; }
-  [ "$(devof "$wts")" = "$(devof "$RUN/retired")" ] \
-    || { stop "$wts and $RUN are on different filesystems; wt_retire moves worktrees into $RUN/retired"; return 1; }
   base_sha=$(git -C "$repo" rev-parse --verify "$3^{commit}") || { stop "no base commit: $3"; return 1; }
   git -C "$repo" rev-parse -q --verify "refs/heads/$4^{commit}" >/dev/null \
     || { stop "no target branch: refs/heads/$4"; return 1; }
@@ -84,66 +78,97 @@ wt_make() {
     || { stop "$BRANCH is not built from $BASE_SHA"; return 1; }
 }
 
-# Retires a merged writer's worktree by moving it, whole, into
-# $RUN/retired/<task>-<time>-XXXX/worktree; nothing is deleted. It needs:
-# - wt_check to pass, and the worktree's actual HEAD merged into the target;
-# - $RUN/$TASK.close.json showing the task's session closed, quiescent,
-#   with a leftovers field that is present and empty;
-# - `via status` showing that session closed in this worktree.
-# Then it copies the worktree's git metadata beside the move, prunes only
-# that worktree's registration, and deletes the branch with -d.
-# Returns 2 when git keeps the branch.
-wt_retire() {
-  local target head session ev st gitdir id box dry
-  wt_check "$@" || return 1
-  target=$(git -C "$REPO" rev-parse --verify "refs/heads/$TARGET_BRANCH^{commit}") \
-    || { stop "no target branch refs/heads/$TARGET_BRANCH"; return 1; }
-  head=$(git -C "$WORKTREE" rev-parse --verify "HEAD^{commit}") \
-    && git -C "$REPO" merge-base --is-ancestor "$head" "$target" \
-    || { stop "HEAD of $WORKTREE is not merged into refs/heads/$TARGET_BRANCH"; return 1; }
-  session=$(jq -er .session_id "$RUN/$TASK.spawn.json") || { stop "no spawn receipt for $TASK"; return 1; }
-  ev=$(cat -- "$RUN/$TASK.close.json") || { stop "no close evidence $RUN/$TASK.close.json"; return 1; }
+# The run's writer tasks: one per branch wt/$RUN_ID-<task> that wt_make created.
+wt_tasks() {
+  [ -r "$RUN/worktree.env" ] || { stop "run wt_setup first"; return 1; }
+  ( . "$RUN/worktree.env" || exit 1
+    git -C "$REPO" for-each-ref --format='%(refname)' "refs/heads/wt/$RUN_ID-*" \
+      | sed "s#^refs/heads/wt/$RUN_ID-##" ) || { stop "cannot list the run's branches"; return 1; }
+}
+
+# Internal, read-only: whether the task's close evidence shows its session
+# closed and quiescent, with leftovers present and empty, in this worktree.
+# Sets WHY when it does not.
+wt_closed_ok() {
+  local session ev st
+  session=$(jq -er .session_id "$RUN/$TASK.spawn.json" 2>/dev/null) || { WHY="no spawn receipt"; return 1; }
+  ev=$(cat -- "$RUN/$TASK.close.json" 2>/dev/null) || { WHY="no close evidence ($TASK.close.json)"; return 1; }
   jq -e --arg s "$session" 'type == "object" and has("leftovers")
       and .session_id == $s and .state == "closed" and .cleanup == "quiescent"
       and (.leftovers == null or (.leftovers | type == "object" and .total == 0
-           and .incomplete == false and (.processes | length) == 0))' <<<"$ev" >/dev/null \
-    || { stop "close evidence does not show $session closed, quiescent, leftovers present and empty"; return 1; }
-  st=$(via status "$session" --json) \
-    && jq -e --arg w "$WORKTREE" '.state == "closed" and .cwd == $w' <<<"$st" >/dev/null \
-    || { stop "via status does not show $session closed in $WORKTREE"; return 1; }
-  gitdir=$(git -C "$WORKTREE" rev-parse --absolute-git-dir) || { stop "no git directory for $WORKTREE"; return 1; }
-  id=$(basename -- "$gitdir")
-  box=$(mktemp -d "$RUN/retired/$TASK-$(date -u +%Y%m%dT%H%M%SZ)-XXXX") \
-    || { stop "cannot create a directory in $RUN/retired"; return 1; }
-  [ "$(devof "$WORKTREE")" = "$(devof "$box")" ] \
-    || { stop "$WORKTREE is on another filesystem than $box: not moved"; return 1; }
-  mv -- "$WORKTREE" "$box/worktree" && [ ! -e "$WORKTREE" ] && [ -d "$box/worktree" ] \
-    || { stop "move of $WORKTREE to $box/worktree failed: nothing pruned; show the user"; return 1; }
-  # Pruning drops this worktree's HEAD and its reflog. A HEAD that moved
-  # during the move is checked here, in the moved copy, before anything is dropped.
-  head=$(git -C "$box/worktree" rev-parse --verify "HEAD^{commit}") \
-    && [ "$(git -C "$box/worktree" symbolic-ref -q HEAD)" = "refs/heads/$BRANCH" ] \
-    && git -C "$REPO" merge-base --is-ancestor "$head" "$target" || {
-    git -C "$REPO" worktree repair "$box/worktree" >/dev/null 2>&1
-    stop "HEAD in $box/worktree changed and is not merged: moved, not pruned (re-linked there); show the user"
-    return 1
-  }
-  cp -pR -- "$gitdir" "$box/git-metadata" \
-    && { [ ! -e "$COMMON/logs/refs/heads/$BRANCH" ] || cp -p -- "$COMMON/logs/refs/heads/$BRANCH" "$box/branch.reflog"; } \
-    || { git -C "$REPO" worktree repair "$box/worktree" >/dev/null 2>&1
-         stop "cannot copy the git metadata into $box: not pruned (re-linked there)"; return 1; }
-  # `git worktree prune` acts on every missing worktree: prune only if this one is the only candidate.
-  dry=$(git -C "$REPO" worktree prune --dry-run -v 2>&1) \
-    && [ "$(printf '%s\n' "$dry" | grep -c .)" = 1 ] && printf '%s\n' "$dry" | grep -q "worktrees/$id:" \
-    || { git -C "$REPO" worktree repair "$box/worktree" >/dev/null 2>&1
-         stop "git worktree prune would also touch other worktrees: not pruned (re-linked there): $dry"; return 1; }
-  git -C "$REPO" worktree prune && [ ! -e "$gitdir" ] \
-    && ! git -C "$REPO" worktree list --porcelain | grep -Fqx "worktree $WORKTREE" \
-    || { stop "$WORKTREE is still registered after git worktree prune; show the user"; return 1; }
-  echo "Retired $WORKTREE to $box (worktree, git-metadata). Nothing was deleted."
-  git -C "$REPO" branch -d "$BRANCH" || {
-    echo "PARTIAL: $WORKTREE retired; branch $BRANCH kept. git branch -d judges merges against" \
-      "the upstream or $REPO's HEAD, not $TARGET_BRANCH. Tell the user; never use -D." >&2
-    return 2
-  }
+           and .incomplete == false and (.processes | length) == 0))' <<<"$ev" >/dev/null 2>&1 \
+    || { WHY="close evidence does not show $session closed, quiescent, leftovers present and empty"; return 1; }
+  st=$(via status "$session" --json 2>/dev/null) \
+    && jq -e --arg w "$WORKTREE" '.state == "closed" and .cwd == $w' <<<"$st" >/dev/null 2>&1 \
+    || { WHY="via status does not show $session closed in this worktree"; return 1; }
+}
+
+# Read-only report on every worktree the run created. It changes nothing
+# (git status runs with --no-optional-locks, so not even the index is
+# refreshed). For a worktree that is merged, quiescent, clean apart from
+# ignored files, and unlocked, it prints the commands the USER may run.
+wt_report() {
+  local tasks task target head ref gitdir top tracked untracked ignored failed rec xy skip why ok
+  [ "$#" -eq 0 ] || { stop "usage: wt_report"; return 1; }
+  wt_task x >/dev/null || return 1
+  target=$(git -C "$REPO" rev-parse --verify "refs/heads/$TARGET_BRANCH^{commit}") \
+    || { stop "no target branch refs/heads/$TARGET_BRANCH"; return 1; }
+  tasks=$(wt_tasks) || return 1
+  echo "Worktrees of run $RUN_ID (target refs/heads/$TARGET_BRANCH at $target):"
+  [ -n "$tasks" ] || echo "  none"
+  for task in $tasks; do
+    wt_task "$task" || continue
+    why=""; ok=1
+    echo; echo "$TASK"; echo "  path:   $WORKTREE"; echo "  branch: $BRANCH"
+    top=$(git -C "$WORKTREE" rev-parse --show-toplevel 2>/dev/null) && top=$(cd -P -- "$top" && pwd -P) \
+      && [ "$top" = "$WORKTREE" ] \
+      && [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$COMMON" ] \
+      && gitdir=$(git -C "$WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) && [ "$gitdir" != "$COMMON" ] || {
+      echo "  worktree: not found at this path (branch only)"
+      echo "  commands: none offered: no worktree of this repository at $WORKTREE"
+      continue
+    }
+    ref=$(git -C "$WORKTREE" symbolic-ref -q HEAD) || ref="(detached)"
+    head=$(git -C "$WORKTREE" rev-parse --verify -q "HEAD^{commit}") || head=""
+    if [ -n "$head" ] && git -C "$REPO" merge-base --is-ancestor "$head" "$target"; then
+      echo "  head:   $ref at $head, merged into $TARGET_BRANCH"
+    else
+      echo "  head:   $ref at ${head:-?}, NOT merged into $TARGET_BRANCH"; ok=0; why="$why; HEAD not merged"
+    fi
+    [ "$ref" = "refs/heads/$BRANCH" ] || { ok=0; why="$why; not on $BRANCH"; }
+    if wt_closed_ok; then echo "  close:  quiescent, no leftovers"
+    else echo "  close:  $WHY"; ok=0; why="$why; $WHY"; fi
+    tracked=0; untracked=0; ignored=0; failed=0; skip=0
+    while IFS= read -r -d '' rec; do
+      if [ "$skip" = 1 ]; then skip=0; continue; fi
+      xy=${rec:0:2}
+      case "$xy" in
+        '??') untracked=$((untracked + 1)) ;;
+        '!!') ignored=$((ignored + 1)) ;;
+        '%%') failed=1 ;;
+        R? | C? | ?R | ?C) tracked=$((tracked + 1)); skip=1 ;;
+        *) tracked=$((tracked + 1)) ;;
+      esac
+    done < <(git --no-optional-locks -C "$WORKTREE" -c status.showUntrackedFiles=all status \
+               --porcelain -z --untracked-files=all --ignored=traditional 2>/dev/null || printf '%%%%\0')
+    if [ "$failed" = 1 ]; then
+      echo "  files:  unknown (git status failed)"; ok=0; why="$why; git status failed"
+    else
+      echo "  files:  $tracked tracked changes, $untracked untracked, $ignored ignored"
+      [ "$tracked" -eq 0 ] && [ "$untracked" -eq 0 ] \
+        || { ok=0; why="$why; uncommitted or untracked files (remove would refuse)"; }
+    fi
+    if [ -e "$gitdir/locked" ]; then
+      echo "  locked: yes ($(head -c 200 -- "$gitdir/locked" 2>/dev/null))"; ok=0; why="$why; locked"
+    else echo "  locked: no"; fi
+    if [ "$ok" = 1 ]; then
+      echo "  commands for the user to run, if they choose (never the coordinator):"
+      printf '    git -C %q worktree remove %q\n' "$REPO" "$WORKTREE"
+      printf '    git -C %q branch -d %q\n' "$REPO" "$BRANCH"
+    else
+      echo "  commands: none offered:${why#;}"
+    fi
+  done
+  echo
+  echo "Warning: removing a worktree deletes its ignored files too (reports, build output); save what you want to keep first."
 }

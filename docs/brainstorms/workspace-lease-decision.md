@@ -122,8 +122,8 @@ Size estimate (unverified): three or four slices for §9.
 2. **Now: fix the caller recipe** in the coordinator skill (§6). This
    covers every observed need: it pins and reuses the base, fails closed,
    checks the worktree's identity, handles leftover branches and
-   `initializing` locks, and retires a merged worktree by moving it into the
-   run directory instead of deleting it (§6).
+   `initializing` locks, and leaves removal to the user, reporting each
+   worktree's state and the commands the user may run (§6).
 3. **Checkpoint: decide VIA provisioning when the MCP design (via-o7k) is
    accepted,** using the scenario and decision rule in §7. If the rule says
    build, the build is §9 (creation, association and retention; never
@@ -150,65 +150,48 @@ covers the observed needs.
 ## 6. The caller recipe
 
 Applied 2026-11-14 to `skills/via-coordinator/SKILL.md` (§5 "A writer's
-worktree", §9 "Retire a merged worktree"), with its helpers in
+worktree", §9 "Report the worktrees, then stop"), with its helpers in
 `skills/via-coordinator/worktree.sh`. Those are the maintained copy, revised
-after two critical reviews. The creation recipe below is the design-time
-evidence they were built from; its removal step is superseded by
-retirement. The skill adds:
+after four critical reviews. The creation recipe below is the design-time
+evidence they were built from. Its removal step no longer applies. The
+skill adds:
 
 - one serial setup that pins the base;
 - a non-creating identity check;
-- **retirement instead of removal.**
+- **no automated removal.**
 
-**Why retire.** Any check followed by a recursive delete leaves a window
-in which content can change: an ignored report is appended to, or HEAD
-moves to an unmerged commit. Inventories, approval digests and content
-fingerprints narrow that window but cannot close it (two reviews of the
-removal version). So the skill deletes nothing. `wt_retire` does six things:
+**Removal stays with the user.** The coordinator never removes, moves or
+prunes a worktree and never deletes a branch. A read-only `wt_report`
+shows, per worktree:
+- its path and branch;
+- whether its actual HEAD is merged into the target commit;
+- whether the session closed quiescent with no leftovers;
+- its tracked, untracked and ignored file counts;
+- whether it is locked.
 
-1. checks that the worktree is the task's, unlocked and on its branch;
-2. checks that its actual HEAD is merged into the target commit;
-3. checks the session's close evidence: closed, `quiescent`, and
-   `leftovers` present and empty, read once from one captured copy;
-4. moves the whole directory into `$RUN/retired/`, with a rename on the
-   same filesystem; `wt_setup` and `wt_retire` both refuse a different
-   filesystem;
-5. copies the worktree's git metadata and the branch reflog beside it, and
-   runs `git worktree prune`;
-6. runs `git branch -d`, never `-D`.
+For a worktree that is merged, quiescent, unlocked and clean apart from
+ignored files, it prints `git worktree remove` (no `--force`) and
+`git branch -d` for the user to run themselves. It warns that removal
+deletes ignored files such as reports and build output.
 
-The user deletes `$RUN/retired/` when satisfied. The retired copy keeps
-build output on disk (tens of GB for a Rust build). Cleaning it first is
-the user's call.
+**Why.** Every automated design reviewed could lose refs or objects:
+- **Delete after checks** (inventory, approval digest, content
+  fingerprint): a window between the last check and the delete remains, in
+  which a report is appended to or HEAD moves to an unmerged commit.
+- **Retire by move, then prune and `branch -d`:**
+  - Prune deletes the worktree's HEAD, its reflog and its index, and acts
+    on every missing worktree in the repository, whatever a dry run
+    showed.
+  - `branch -d` deletes the branch's reflog.
+  - Copies outside git keep commit ids, not objects. Reflog-only commits
+    and staged-only blobs can then go at the next automatic `gc`, because
+    gc's expiry counts the object's age, not the time since retirement.
+  - Plain `mv` may copy and delete instead of renaming; equal device ids
+    don't rule that out.
 
-**What prune loses, and the post-move check** (probe, git 2.43):
-- A detached commit in a moved worktree stays readable from the moved copy
-  until prune.
-- Prune deletes the worktree's admin directory, its HEAD and HEAD reflog
-  included. That commit then becomes unreachable (`git fsck --unreachable`)
-  and is collectable by `git gc` after `gc.pruneExpire` (default two
-  weeks).
-- So `wt_retire` re-reads HEAD from the moved copy. If HEAD is detached, on
-  another branch or unmerged, it stops before the prune. It re-links the
-  moved copy (`git worktree repair`, verified) and leaves the registration
-  in place.
-- `git worktree prune` acts on every missing, unlocked worktree in the
-  repository, not just this one. `wt_retire` therefore prunes only when a
-  dry run names this worktree alone.
-- `git branch -d` deletes the branch's reflog, so the reflog is copied
-  first.
-
-**Residual risk.**
-- A process that still writes inside the worktree after the move keeps
-  writing into the moved copy: same inode, nothing lost.
-- A HEAD change in the moved copy between the post-move check and the
-  prune (a closed session leaves no agent, so only another process the
-  user runs could cause it) loses that HEAD's ref. The commit object
-  survives until gc's expiry, and the copied `git-metadata/logs/HEAD` would
-  not include the change.
-- Commits that are reachable only from reflogs (for example ones the
-  writer reset away) lose their reflog protection in the repository. The
-  copies in `git-metadata/` and `branch.reflog` keep their ids.
+Guarding each window added machinery without closing it. The owner's rule
+is that nothing is destroyed without the user's own go-ahead, so the
+coordinator reports and the user decides.
 
 `$REPO`, `$WORKTREES` (an absolute, canonical directory, inside a
 `--ceiling-allow-dir` when the ceiling is `workspace_write`), `$BASE` and
@@ -261,8 +244,9 @@ make_worktree() {
 - The `post-checkout` hook and filters run as the coordinator (F4, F7). A
   hook failure leaves a finished worktree, which the checks above accept
   only if it is intact.
-- **Removal** (superseded by retirement, above): the r0 design listed an
-  inventory, `git worktree remove` without `--force` and `git branch -d`.
+- **Removal** (no longer applies, above): the r0 design had the coordinator
+  run an inventory, `git worktree remove` and `git branch -d`. Now the user
+  runs them, from `wt_report`'s output.
 - **For a Codex `workspace_write` writer, the coordinator commits** until
   Q4 shows the writer can (F12).
 
@@ -320,7 +304,7 @@ The subscription design records its own MCP checkpoint (via-3ew).
   coordinator runs.
 - **What counts:** wrong base; a half-made or `initializing`-locked
   worktree; a leftover branch that blocked a rerun; evidence lost at
-  retirement; a recipe step that let the run continue after a failure.
+  removal; a recipe step that let the run continue after a failure.
 - **Where recorded:** a Beads issue labelled `worktree-incident`, with the
   run and the step.
 - **Budget:** two incidents of a kind VIA provisioning would prevent,
