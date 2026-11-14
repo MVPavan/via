@@ -81,7 +81,9 @@ wt_make() {
 # The run's writer tasks: one per branch wt/$RUN_ID-<task> that wt_make created.
 wt_tasks() {
   [ -r "$RUN/worktree.env" ] || { stop "run wt_setup first"; return 1; }
-  ( . "$RUN/worktree.env" || exit 1
+  # A subshell, so pipefail exposes a for-each-ref failure without
+  # changing the caller's shell options.
+  ( set -o pipefail; . "$RUN/worktree.env" || exit 1
     git -C "$REPO" for-each-ref --format='%(refname)' "refs/heads/wt/$RUN_ID-*" \
       | sed "s#^refs/heads/wt/$RUN_ID-##" ) || { stop "cannot list the run's branches"; return 1; }
 }
@@ -103,10 +105,13 @@ wt_closed_ok() {
     || { WHY="via status does not show $session closed in this worktree"; return 1; }
 }
 
-# Read-only report on every worktree the run created. It changes nothing
-# (git status runs with --no-optional-locks, so not even the index is
-# refreshed). For a worktree that is merged, quiescent, clean apart from
-# ignored files, and unlocked, it prints the commands the USER may run.
+# Read-only report on every worktree the run created. It changes nothing:
+# git status runs with --no-optional-locks (the index is not refreshed)
+# and core.fsmonitor=false (no FSMonitor hook or daemon). The other git
+# calls here (rev-parse, symbolic-ref, merge-base, for-each-ref,
+# check-ref-format) run no hooks and no FSMonitor. For a worktree that is
+# merged, quiescent, clean apart from ignored files, and unlocked, it
+# prints the commands the USER may run.
 wt_report() {
   local tasks task target head ref gitdir top tracked untracked ignored failed rec xy skip why ok
   [ "$#" -eq 0 ] || { stop "usage: wt_report"; return 1; }
@@ -149,7 +154,7 @@ wt_report() {
         R? | C? | ?R | ?C) tracked=$((tracked + 1)); skip=1 ;;
         *) tracked=$((tracked + 1)) ;;
       esac
-    done < <(git --no-optional-locks -C "$WORKTREE" -c status.showUntrackedFiles=all status \
+    done < <(git --no-optional-locks -C "$WORKTREE" -c core.fsmonitor=false -c status.showUntrackedFiles=all status \
                --porcelain -z --untracked-files=all --ignored=traditional 2>/dev/null || printf '%%%%\0')
     if [ "$failed" = 1 ]; then
       echo "  files:  unknown (git status failed)"; ok=0; why="$why; git status failed"
@@ -163,7 +168,7 @@ wt_report() {
     else echo "  locked: no"; fi
     if [ "$ok" = 1 ]; then
       echo "  commands for the user to run, if they choose (never the coordinator):"
-      printf '    git -C %q worktree remove %q\n' "$REPO" "$WORKTREE"
+      printf '    git -C %q -c status.showUntrackedFiles=all worktree remove %q\n' "$REPO" "$WORKTREE"
       printf '    git -C %q branch -d %q\n' "$REPO" "$BRANCH"
     else
       echo "  commands: none offered:${why#;}"
@@ -171,4 +176,5 @@ wt_report() {
   done
   echo
   echo "Warning: removing a worktree deletes its ignored files too (reports, build output); save what you want to keep first."
+  echo "The commands reflect this report only: git worktree remove does not recheck that HEAD is merged. If a worktree's HEAD changes, rerun wt_report first."
 }

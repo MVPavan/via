@@ -488,14 +488,23 @@ For each worktree, `wt_report` shows:
 - whether it is locked.
 
 For a worktree that is merged, quiescent, unlocked and has no tracked
-changes or untracked files, it prints `git worktree remove` (never
-`--force`) and `git branch -d` commands. For any other worktree it says why
-none are offered.
+changes or untracked files, it prints two commands. The first is
+`git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`;
+the setting keeps git's refusal on untracked files, and there is never a
+`--force`. The second is `git branch -d`. For any other worktree it says
+why none are offered.
+
+The report reads git without side effects: its `git status` runs with
+`--no-optional-locks` and `core.fsmonitor=false`.
 
 Show the whole output to the user and stop. The commands are for the user
-to run, if they choose, after saving what they want to keep: removal
-deletes ignored files such as reports and build output. Never run them
-yourself.
+to run, if they choose, after saving what they want to keep:
+- Removal deletes ignored files such as reports and build output.
+- The commands reflect the moment of the report. `git worktree remove`
+  does not recheck that HEAD is merged, so if a worktree changes, rerun
+  `wt_report` first.
+
+Never run them yourself.
 
 ## Stop and ask the user
 

@@ -170,9 +170,18 @@ shows, per worktree:
 - whether it is locked.
 
 For a worktree that is merged, quiescent, unlocked and clean apart from
-ignored files, it prints `git worktree remove` (no `--force`) and
-`git branch -d` for the user to run themselves. It warns that removal
-deletes ignored files such as reports and build output.
+ignored files, it prints two commands for the user to run themselves:
+`git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`
+(no `--force`; the setting keeps git's untracked-file refusal, F8) and
+`git branch -d`. It warns that removal deletes ignored files such as
+reports and build output. It also warns that the commands reflect a
+snapshot: `git worktree remove` does not recheck that HEAD is merged.
+
+The report reads git without side effects. Its `git status` runs with
+`--no-optional-locks`, which keeps the index from being refreshed, and
+`core.fsmonitor=false`, which keeps any FSMonitor hook or daemon from
+starting (probe: a configured hook runs on plain `status`). Its other git
+calls run no hooks and no FSMonitor.
 
 **Why.** Every automated design reviewed could lose refs or objects:
 - **Delete after checks** (inventory, approval digest, content
