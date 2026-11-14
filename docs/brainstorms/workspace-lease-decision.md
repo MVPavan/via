@@ -208,8 +208,8 @@ starting (probe: a configured hook runs on plain `status`); none runs a
 hook. What it invokes may still have side effects: git may run configured
 clean or process filters (git-lfs, for example) to compare file content,
 and `via status` may start the VIA daemon. A failed `/proc` scan reports
-processes as unknown and withholds the commands; an entry that vanishes
-during the scan (a process exits, an fd closes) is not a failure.
+processes as unknown and withholds the commands; a process that exits
+during the scan, or an fd that closes, is not a failure.
 Processes that `/proc` does not show (another user's, non-dumpable ones,
 or ones outside this system, such as a Windows editor under WSL) are not
 seen. This user's processes whose entries cannot be read (such as `systemd

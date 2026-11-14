@@ -18,11 +18,17 @@ wt_setup() {
   local repo common wts base_sha tmp rc
   [ "$#" -eq 4 ] || { stop "usage: wt_setup REPO WORKTREES BASE_REV TARGET_BRANCH"; return 1; }
   [ ! -e "$RUN/worktree.env" ] || { stop "already set up: $RUN/worktree.env"; return 1; }
-  repo=$(git -C "$1" rev-parse --show-toplevel) || { stop "not a git checkout: $1"; return 1; }
-  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir) \
+  # $(...) strips trailing newlines, so a path ending in one could turn into
+  # a different path. Each capture ends in a sentinel x; git and pwd -P add
+  # exactly one newline, which is removed after it.
+  repo=$(git -C "$1" rev-parse --show-toplevel && printf x) || { stop "not a git checkout: $1"; return 1; }
+  repo=${repo%x}; repo=${repo%$'\n'}
+  common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir && printf x) \
     || { stop "no git directory for $repo"; return 1; }
-  wts=$(cd -P -- "$2" && pwd -P) || { stop "no worktrees directory: $2"; return 1; }
-  case "$repo$common$wts" in
+  common=${common%x}; common=${common%$'\n'}
+  wts=$(cd -P -- "$2" && pwd -P && printf x) || { stop "no worktrees directory: $2"; return 1; }
+  wts=${wts%x}; wts=${wts%$'\n'}
+  case "$1$2$repo$common$wts" in
     *[[:cntrl:]]*) stop "a repository or worktrees path contains a control character (a newline?)"; return 1 ;;
   esac
   base_sha=$(git -C "$repo" rev-parse --verify "$3^{commit}") || { stop "no base commit: $3"; return 1; }
@@ -143,31 +149,35 @@ wt_closed_ok() {
 # systemd --user). Not seen: other users' and non-dumpable processes, and
 # processes outside this system (another container, a Windows editor in WSL).
 wt_scan_procs() {
-  local p rc out line gone dirs=()
+  local p rc try st self=0 pids=()
   PROC_OK=0; PROC_LINKS=(); PROC_UNREAD=""
   [ "$(uname -s 2>/dev/null)" = Linux ] && readlink /proc/self/cwd >/dev/null 2>&1 || return 0
   for p in /proc/[0-9]*; do
     [ -O "$p" ] || continue
-    if readlink -- "$p/cwd" >/dev/null 2>&1; then dirs+=("$p/cwd" "$p/fd")
+    if readlink -- "$p/cwd" >/dev/null 2>&1; then pids+=("$p")
     elif [ -e "$p" ]; then PROC_UNREAD="$PROC_UNREAD $(cat -- "$p/comm" 2>/dev/null || echo '?')(${p#/proc/})"
     fi
   done
-  [ "${#dirs[@]}" -gt 0 ] || return 0
-  # An entry that vanished mid-scan (a process exited, an fd closed) is no
-  # longer open: find reports it as "No such file or directory" and exits 1.
-  # Any other error or exit status, or a scan that did not see this shell's
-  # own working directory, leaves PROC_OK=0.
-  rc=0; out=$(LC_ALL=C find "${dirs[@]}" -maxdepth 1 -type l -printf '%p\t%l\n' 2>&1) || rc=$?
-  gone=0
-  while IFS= read -r line; do
-    case "$line" in
-      /proc/*) PROC_LINKS+=("$line") ;;
-      "find: "*": No such file or directory") gone=1 ;;
-      *) return 0 ;;
-    esac
-  done <<<"$out"
-  [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && [ "$gone" -eq 1 ]; } || return 0
-  [[ $'\n'"$(printf '%s\n' "${PROC_LINKS[@]}")" == *$'\n'"/proc/$$/cwd"$'\t'* ]] || return 0
+  # Each live process must be read once without a find error, in up to three
+  # tries (an fd may close mid-read). An error is accepted only for a process
+  # that has exited or is a zombie, which has no working directory and no
+  # open files. Anything else, or a scan that did not see this shell's own
+  # working directory, leaves PROC_OK=0. Records are NUL-framed, so any file
+  # name parses exactly.
+  for p in "${pids[@]}"; do
+    for try in 1 2 3; do
+      rc=0
+      mapfile -d '' -O "${#PROC_LINKS[@]}" PROC_LINKS \
+        < <(LC_ALL=C find "$p/cwd" "$p/fd" -maxdepth 1 -type l -printf '%p\t%l\0' 2>/dev/null)
+      wait "$!" || rc=$?
+      [ "$rc" -eq 0 ] && break
+      st=$(cat -- "$p/stat" 2>/dev/null) || { rc=0; break; }
+      case "${st##*) }" in [ZX]*) rc=0; break ;; esac
+    done
+    [ "$rc" -eq 0 ] || return 0
+  done
+  for p in "${PROC_LINKS[@]}"; do [ "${p%%$'\t'*}" = "/proc/$$/cwd" ] && self=1; done
+  [ "$self" = 1 ] || return 0
   PROC_OK=1
 }
 

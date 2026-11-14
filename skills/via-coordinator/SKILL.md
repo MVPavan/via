@@ -521,7 +521,7 @@ run with `--no-optional-locks` and `core.fsmonitor=false`. What it invokes
 may still have side effects: git may run configured clean or process
 filters (git-lfs, for example) to compare file content, and `via status`
 may start the VIA daemon. If the `/proc` scan fails, it reports processes
-as unknown and offers no commands; an entry that vanishes during the scan
+as unknown and offers no commands; a process that exits during the scan
 is not a failure.
 
 Show the whole output to the user and stop. The commands are for the user
