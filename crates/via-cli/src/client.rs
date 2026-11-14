@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use crate::render::{self, Output};
 
-const MAX_LINE: u64 = 16 * 1024 * 1024;
+/// The longest daemon reply line a client reads.
+pub(crate) const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Paths {
     pub(crate) state: PathBuf,
@@ -225,14 +226,14 @@ struct Starting {
 }
 
 /// Auto-start state within one startup budget (design §6.1).
-struct Starter {
+pub(crate) struct Starter {
     deadline: Instant,
     starting: Option<Starting>,
     respawn_at: Instant,
 }
 
 impl Starter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let now = Instant::now();
         Self {
             deadline: now + STARTUP_BUDGET,
@@ -244,7 +245,7 @@ impl Starter {
     /// Spawns `via daemon` when none of ours is starting and the respawn
     /// delay passed; reaps an exited one: 75 schedules a respawn, any other
     /// exit fails with the captured stderr (exit 4).
-    fn advance(&mut self, paths: &Paths) -> anyhow::Result<()> {
+    pub(crate) fn advance(&mut self, paths: &Paths) -> anyhow::Result<()> {
         if let Some(starting) = self.starting.as_mut() {
             starting.capture();
             if let Some(status) = starting.child.try_wait()? {
@@ -268,8 +269,16 @@ impl Starter {
     }
 
     /// Fails once the startup budget is spent.
-    fn check(&self) -> anyhow::Result<()> {
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
         self.remaining().map(drop)
+    }
+
+    /// A daemon answered `hello`: the starting daemon's stderr pipe is
+    /// dropped, and its later writes fail silently; the daemon is reaped.
+    pub(crate) fn ready(&mut self) {
+        if let Some(starting) = self.starting.take() {
+            reap(starting.child);
+        }
     }
 
     /// What is left of the startup budget; fails once it is spent.
@@ -280,6 +289,62 @@ impl Starter {
         }
         Ok(left)
     }
+}
+
+/// A startup given up before `hello` (`via mcp` drops a call's pending
+/// connect at its deadline or cancellation) leaves its daemon running and
+/// reaped.
+impl Drop for Starter {
+    fn drop(&mut self) {
+        if let Some(starting) = self.starting.take() {
+            reap(starting.child);
+        }
+    }
+}
+
+/// Hands a daemon this process started to a thread that waits for its
+/// exit, so that a long-lived client (`via mcp`) keeps no zombie after the
+/// daemon exits idle. The daemon is never signalled: it is shared, and
+/// outlives the client that started it. A one-shot CLI exits first, and
+/// its daemon is reaped by init as before.
+fn reap(child: std::process::Child) {
+    reap_with(child, |wait| {
+        thread::Builder::new()
+            .name("via-reap".to_owned())
+            .spawn(wait)
+            .map(drop)
+    });
+}
+
+/// Daemons whose waiting thread could not start: each later [`reap`]
+/// polls them without blocking, and forgets the ones that exited.
+static UNREAPED: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
+
+/// [`reap`] with `spawn` starting the waiting thread. The child reaches
+/// the thread over a channel, so a thread that cannot start leaves it here,
+/// kept in [`UNREAPED`].
+fn reap_with(
+    child: std::process::Child,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let mut unreaped = UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // An error means the child can no longer be waited for: nothing to keep.
+    unreaped.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    let (hand, handed) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
+    let wait = Box::new(move || {
+        if let Ok(mut child) = handed.recv() {
+            // Safe to ignore: a failed wait has no one to report to, and
+            // retrying it cannot succeed.
+            let _ = child.wait();
+        }
+    });
+    let kept = match spawn(wait) {
+        Ok(()) => hand.send(child).err().map(|unsent| unsent.0),
+        Err(_) => Some(child),
+    };
+    unreaped.extend(kept);
 }
 
 impl Starting {
@@ -622,7 +687,8 @@ fn verified_peer(stream: UnixStream, uid: u32) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
-fn same_store(expected: &Path, reported: &str) -> anyhow::Result<bool> {
+/// Whether the daemon's reported Store is the one under `expected`'s directory.
+pub(crate) fn same_store(expected: &Path, reported: &str) -> anyhow::Result<bool> {
     let reported = Path::new(reported);
     if reported.file_name() != Some(std::ffi::OsStr::new("store.sqlite3")) {
         return Ok(false);
@@ -767,5 +833,33 @@ mod tests {
         let (local, _remote) = UnixStream::pair()?;
         assert!(verified_peer(local, uid.wrapping_add(1)).is_err());
         Ok(())
+    }
+
+    /// `pid`'s state letter, or `None` once it is gone (reaped).
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().next()?.chars().next()
+    }
+
+    /// Review crit-mcp-m1-r2: a daemon whose waiting thread cannot start
+    /// is kept, and the next reap collects it once it exited: no zombie.
+    #[test]
+    fn a_child_whose_reaper_thread_failed_is_reaped_at_the_next_reap() {
+        let first = std::process::Command::new("true").spawn().expect("spawn");
+        let pid = first.id();
+        super::reap_with(first, |_| Err(std::io::Error::other("no thread")));
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while state(pid) != Some('Z') {
+            assert!(
+                std::time::Instant::now() < bound,
+                "never exited: {:?}",
+                state(pid)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second = std::process::Command::new("true").spawn().expect("spawn");
+        super::reap(second);
+        assert_eq!(state(pid), None, "the first child is reaped");
     }
 }

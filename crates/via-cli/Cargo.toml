@@ -16,16 +16,18 @@ test-failpoints = ["via-core/test-failpoints"]
 
 [dependencies]
 via-core = { path = "../via-core" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "signal", "sync", "time"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
-rustix = { workspace = true, features = ["process", "fs"] }
+rustix = { workspace = true, features = ["process", "fs", "event"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 
 [dev-dependencies]
+# Paused time for `via mcp`'s deadline and framing tests.
+tokio = { workspace = true, features = ["test-util"] }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }

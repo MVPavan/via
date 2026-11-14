@@ -5,7 +5,10 @@ use std::{
     io::{self, Write},
     os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt},
     path::Path,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, bail};
@@ -279,6 +282,7 @@ async fn serve_bound(
         store_path: paths.state.join("store.sqlite3"),
         idle_stops,
         sockets: Arc::new(Semaphore::new(SOCKET_SLOTS)),
+        refused: Arc::new(AtomicU64::new(0)),
     };
     let mut main = Main {
         engine,
@@ -466,6 +470,19 @@ struct Client {
     /// The accept loop's socket slots (design §10.1), shared with final
     /// shutdown's diagnostic window.
     sockets: Arc<Semaphore>,
+    /// Connections closed for want of a slot since the daemon started
+    /// (`daemon/status.sockets.refused`, C1 §3.14).
+    refused: Arc<AtomicU64>,
+}
+
+impl Client {
+    /// `daemon/status.sockets` (C1 §3.14): the slot limit, the slots held
+    /// (the asking connection's included) and the refusals so far.
+    fn sockets(&self) -> serde_json::Value {
+        serde_json::json!({"limit": SOCKET_SLOTS,
+            "in_use": SOCKET_SLOTS.saturating_sub(self.sockets.available_permits()),
+            "refused": self.refused.load(Ordering::Relaxed)})
+    }
 }
 
 /// Design §10.1: connected clients served at once.

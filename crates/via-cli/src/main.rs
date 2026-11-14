@@ -2,6 +2,7 @@
 //! session policy decisions or opens the Store.
 
 mod client;
+mod mcp;
 mod ownership;
 mod render;
 mod server;
@@ -47,6 +48,13 @@ Examples:
   via wait s_7f3k9q2mzr4c/2 --timeout-ms 900000
 
 On timeout the turn keeps running; run wait again.";
+
+const MCP_EXAMPLES: &str = "\
+Examples:
+  via mcp --node r_9c2kq7m1zt4a --handle-file /path/to/root.handle
+
+Started by an MCP client from its configuration, never by hand: it speaks
+MCP on stdin and stdout until stdin ends. See docs/usage.md.";
 
 const MODELS_EXAMPLES: &str = "\
 Examples:
@@ -111,6 +119,9 @@ enum Command {
     /// Read a root's or session's completion notices, or acknowledge them
     #[command(after_help = MAILBOX_EXAMPLES)]
     Mailbox(MailboxArgs),
+    /// Serve VIA's read tools to an MCP client over stdin and stdout
+    #[command(after_help = MCP_EXAMPLES)]
+    Mcp(mcp::McpArgs),
     /// Relay the VIA JSON-RPC API between stdin/stdout and the daemon (for integrations)
     Serve {
         /// Use stdin and stdout
@@ -636,7 +647,7 @@ impl Command {
             Self::Daemon {
                 command: Some(DaemonCommand::Status { json } | DaemonCommand::Stop { json, .. }),
             } => *json,
-            Self::Serve { .. } | Self::Daemon { command: None } => true,
+            Self::Mcp(_) | Self::Serve { .. } | Self::Daemon { command: None } => true,
         }
     }
 }
@@ -877,6 +888,7 @@ async fn run(cli: Cli) -> anyhow::Result<i32> {
         } => ownership::root_open(args),
         Command::Mailbox(args) => ownership::mailbox(args),
         Command::Serve { .. } => client::serve_stdio().await,
+        Command::Mcp(args) => mcp::run(args).await,
     }
 }
 

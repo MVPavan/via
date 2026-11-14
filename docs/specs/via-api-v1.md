@@ -798,8 +798,8 @@ Claude's `ok`. A failed harness never fails the call. `harnesses` was added
 2026-10-12; the `models` entries are unchanged.
 `via daemon status` → `{daemon_version, pid, started_at, sessions: {idle,
 active, closing}, servers: [{harness, vendor_version, key, sessions}],
-socket_path, store_path, health, store_failure, harness_processes, limits,
-storage}`. `limits` holds the effective disk and WAL thresholds; `storage`
+sockets, socket_path, store_path, health, store_failure, harness_processes,
+limits, storage}`. `limits` holds the effective disk and WAL thresholds; `storage`
 holds `free_bytes`, `data_bytes`, `data_measured_at`, `below_free_floor`
 and `over_warn_size`.
 
@@ -817,6 +817,13 @@ plus a count. It carries no prompts, payloads or handles.
 running harness processes VIA started (runtime §8): `limit` is
 `daemon.json`'s `harness_processes.limit` (default 8). The member was
 named `connections` before 2026-10-05 (owner).
+`sockets` reports `{limit, in_use, refused}` for client connections
+(runtime §8): `limit` is the daemon's socket slots (32); `in_use` counts the
+connections holding one, the asking connection included; `refused` counts
+connections closed for want of a slot since the daemon started. It is a
+measurement, not an admission rule: a slot goes to whichever connection
+finds one free, with no queue and no fairness guarantee
+(`docs/specs/mcp.md` §7). Added 2026-11-14 with `via mcp` (bead via-o7k.1).
 
 `via daemon stop [--drain|--force]` refuses while any session is active
 or durably `closing`, unless one of these is given:
