@@ -177,6 +177,10 @@ pub(super) async fn request<D: C1>(
                     return Err(Failure::Stopped);
                 };
                 gone?;
+                // `gone` may end at D: no reconnect after it (§2.3).
+                if gate.closed() {
+                    return Err(Failure::Stopped);
+                }
                 restarted = true;
             }
         }

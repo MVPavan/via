@@ -1,6 +1,6 @@
-//! The read tools of spec `docs/specs/mcp.md` §3 (M1): their listing,
-//! the parsing of their arguments into typed calls, and each call's
-//! answer deadline D (§2.2).
+//! The tools of spec `docs/specs/mcp.md` §3: the reads (M1) and the
+//! mutations (M2): their listing, the parsing of their arguments into
+//! typed calls, and each call's answer deadline D (§2.2).
 //!
 //! Descriptions are interface documentation (owner question Q2): what a
 //! tool does and returns, never when or whether to delegate.
@@ -11,6 +11,26 @@ use serde_json::{Map, Value, json};
 
 /// The answer bound of a call that is not a blocking read (§2.2).
 pub(super) const PLAIN_BOUND: Duration = Duration::from_secs(30);
+
+/// The longest `key` (§3): C1's 64, less the two of `send`'s suffixes.
+const KEY_MAX: usize = 62;
+
+/// The largest `deadline_ms` and `force_after_ms` a tool takes.
+const GRACE_MAX_MS: u64 = 600_000;
+
+/// The largest prompt: C1's request bound (C1 §1).
+const PROMPT_MAX: usize = 1024 * 1024;
+
+/// The per-turn parameters, in the order a refusal names the first
+/// (§3.3).
+const PER_TURN: [&str; 6] = [
+    "effort",
+    "bound",
+    "output_schema",
+    "wall_ms",
+    "idle_ms",
+    "max_steps",
+];
 
 /// The largest `timeout_ms` and `wait_ms` a tool takes (§3.4, §3.6, §3.7).
 const WAIT_MAX_MS: u64 = 600_000;
@@ -112,6 +132,63 @@ pub(super) enum Tool {
         types: Option<Vec<String>>,
         wait_ms: u64,
     },
+    /// §3.2: `spawn` under the node. `spawn` holds the given parameters
+    /// in C1's form; the server adds the parent, the handles and the key.
+    Delegate {
+        key: String,
+        spawn: Map<String, Value>,
+    },
+    /// §3.3.
+    Send(SendCall),
+    /// §3.8: a plain cancel of a turn address, or with `tree` of a node
+    /// and then with `key`.
+    Cancel(CancelCall),
+    /// §3.8: a plain close, or with `tree` (and then `key`) a subtree's.
+    Close(CloseCall),
+}
+
+/// `send`'s arguments; `turn` holds the given per-turn parameters in C1's
+/// form (`queue` only).
+#[derive(Clone, Debug)]
+pub(super) struct SendCall {
+    pub(super) key: String,
+    pub(super) session: Target,
+    pub(super) prompt: String,
+    pub(super) mode: Mode,
+    pub(super) expect_turn: Option<u64>,
+    pub(super) turn: Map<String, Value>,
+}
+
+/// `cancel`'s arguments.
+#[derive(Clone, Debug)]
+pub(super) struct CancelCall {
+    pub(super) target: Target,
+    pub(super) tree: bool,
+    pub(super) key: Option<String>,
+    pub(super) force_after_ms: Option<u64>,
+    pub(super) wait: bool,
+}
+
+/// `close`'s arguments.
+#[derive(Clone, Debug)]
+pub(super) struct CloseCall {
+    pub(super) session: Target,
+    pub(super) tree: bool,
+    pub(super) key: Option<String>,
+    pub(super) mode: Option<String>,
+    pub(super) deadline_ms: Option<u64>,
+}
+
+/// How `send` delivers its prompt (§3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    /// A queued turn (`resume`).
+    Queue,
+    /// Input into the running turn (`steer`).
+    Steer,
+    /// The keyed steer, then on a refusal that delivered nothing the keyed
+    /// resume.
+    Auto,
 }
 
 impl Tool {
@@ -125,15 +202,34 @@ impl Tool {
             Self::Result { .. } => "result",
             Self::Mailbox { .. } => "mailbox",
             Self::Events { .. } => "events",
+            Self::Delegate { .. } => "delegate",
+            Self::Send(_) => "send",
+            Self::Cancel(_) => "cancel",
+            Self::Close(_) => "close",
         }
     }
 
     /// The answer bound from admission (§2.2): a blocking read's own
-    /// bound, an acknowledging `mailbox`'s `max(wait_ms, 30 s)` (§3.6),
-    /// else 30 s.
+    /// bound, an acknowledging `mailbox`'s `max(wait_ms, 30 s)` (§3.6);
+    /// `close`, and a `cancel` with `wait`, the request's own deadline or
+    /// grace (C1's default when absent) plus 30 s; else 30 s.
     pub(super) fn bound(&self) -> Duration {
         let millis = Duration::from_millis;
         match self {
+            Self::Close(close) => {
+                millis(
+                    close
+                        .deadline_ms
+                        .unwrap_or(via_core::DEFAULT_CLOSE_DEADLINE_MS),
+                ) + PLAIN_BOUND
+            }
+            Self::Cancel(cancel) if cancel.wait => {
+                millis(
+                    cancel
+                        .force_after_ms
+                        .unwrap_or(via_core::DEFAULT_FORCE_AFTER_MS),
+                ) + PLAIN_BOUND
+            }
             Self::Wait { timeout_ms, .. } => millis(*timeout_ms),
             Self::Mailbox {
                 wait_ms,
@@ -149,7 +245,10 @@ impl Tool {
             | Self::Status { .. }
             | Self::Children { .. }
             | Self::Result { .. }
-            | Self::Events { .. } => PLAIN_BOUND,
+            | Self::Events { .. }
+            | Self::Delegate { .. }
+            | Self::Send(_)
+            | Self::Cancel(_) => PLAIN_BOUND,
         }
     }
 }
@@ -245,6 +344,73 @@ impl<'a> Args<'a> {
             .ok_or_else(|| invalid(name, format!("{name} is required")))
     }
 
+    fn present(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    fn required_text(&self, name: &str, min: usize, max: usize) -> Result<String, Invalid> {
+        self.text(name, min, max)?
+            .ok_or_else(|| invalid(name, format!("{name} is required")))
+    }
+
+    /// `key` (§3): 1 to 62 printable ASCII characters.
+    fn key(&self) -> Result<Option<String>, Invalid> {
+        match self.0.get("key") {
+            None => Ok(None),
+            Some(Value::String(key))
+                if (1..=KEY_MAX).contains(&key.len())
+                    && key.bytes().all(|byte| (0x21..=0x7e).contains(&byte)) =>
+            {
+                Ok(Some(key.clone()))
+            }
+            Some(_) => Err(invalid(
+                "key",
+                format!("key must be 1 to {KEY_MAX} printable ASCII characters, no spaces"),
+            )),
+        }
+    }
+
+    fn required_key(&self) -> Result<String, Invalid> {
+        self.key()?.ok_or_else(|| invalid("key", "key is required"))
+    }
+
+    /// The per-turn parameters given (§3.3), in C1's form: `wall_ms` and
+    /// `idle_ms` as `deadlines`.
+    fn per_turn(&self) -> Result<Map<String, Value>, Invalid> {
+        let mut turn = Map::new();
+        if let Some(effort) = self.string("effort", 64)? {
+            turn.insert("effort".to_owned(), json!(effort));
+        }
+        if let Some(bound) = self.0.get("bound") {
+            turn.insert("bound".to_owned(), checked_bound(bound)?);
+        }
+        match self.0.get("output_schema") {
+            None => {}
+            Some(schema @ (Value::Object(_) | Value::Null)) => {
+                turn.insert("output_schema".to_owned(), schema.clone());
+            }
+            Some(_) => {
+                return Err(invalid(
+                    "output_schema",
+                    "output_schema must be a JSON Schema object or null",
+                ));
+            }
+        }
+        let mut deadlines = Map::new();
+        for name in ["wall_ms", "idle_ms"] {
+            if let Some(ms) = self.uint(name, 1, i64::MAX.unsigned_abs())? {
+                deadlines.insert(name.to_owned(), json!(ms));
+            }
+        }
+        if !deadlines.is_empty() {
+            turn.insert("deadlines".to_owned(), Value::Object(deadlines));
+        }
+        if let Some(steps) = self.uint("max_steps", 1, i64::MAX.unsigned_abs())? {
+            turn.insert("max_steps".to_owned(), json!(steps));
+        }
+        Ok(turn)
+    }
+
     fn strings(&self, name: &str) -> Result<Option<Vec<String>>, Invalid> {
         match self.0.get(name) {
             None => Ok(None),
@@ -281,8 +447,188 @@ pub(super) fn parse(name: &str, arguments: &Map<String, Value>) -> Option<Result
         "result" => result(arguments),
         "mailbox" => mailbox(arguments),
         "events" => events(arguments),
+        "delegate" => delegate(arguments),
+        "send" => send(arguments),
+        "cancel" => cancel(arguments),
+        "close" => close(arguments),
         _ => return None,
     })
+}
+
+/// `bound` in C1's form (C1 §4): `{mode, extra_write_dirs?, network?}`.
+fn checked_bound(bound: &Value) -> Result<Value, Invalid> {
+    let refused = || {
+        invalid(
+            "bound",
+            "bound must be {mode: read_only|workspace_write|full, extra_write_dirs?: [path], \
+             network?: boolean}",
+        )
+    };
+    let Value::Object(members) = bound else {
+        return Err(refused());
+    };
+    let shaped = members.iter().all(|(name, value)| match name.as_str() {
+        "mode" => value
+            .as_str()
+            .is_some_and(|mode| ["read_only", "workspace_write", "full"].contains(&mode)),
+        "extra_write_dirs" => value
+            .as_array()
+            .is_some_and(|dirs| dirs.iter().all(Value::is_string)),
+        "network" => value.is_boolean(),
+        _ => false,
+    });
+    if !shaped || !members.contains_key("mode") {
+        return Err(refused());
+    }
+    Ok(bound.clone())
+}
+
+fn delegate(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
+    // `delegation` is not listed until M4: an unknown argument like any other.
+    let args = Args::new(
+        arguments,
+        &[
+            "key",
+            "prompt",
+            "cwd",
+            "model",
+            "harness",
+            "instructions",
+            "bound",
+            "effort",
+            "output_schema",
+            "wall_ms",
+            "idle_ms",
+            "max_steps",
+            "label",
+        ],
+    )?;
+    let key = args.required_key()?;
+    let prompt = args.required_text("prompt", 1, PROMPT_MAX)?;
+    let cwd = args.required_text("cwd", 1, 4096)?;
+    if !cwd.starts_with('/') {
+        return Err(invalid("cwd", "cwd must be an absolute path"));
+    }
+    let model = args.required_text("model", 1, 256)?;
+    let mut spawn = Map::new();
+    spawn.insert("prompt".to_owned(), json!(prompt));
+    spawn.insert("cwd".to_owned(), json!(cwd));
+    spawn.insert("model".to_owned(), json!(model));
+    if let Some(harness) = args.string("harness", 64)? {
+        spawn.insert("harness".to_owned(), json!(harness));
+    }
+    if let Some(text) = args.string("instructions", PROMPT_MAX)? {
+        spawn.insert("instructions".to_owned(), json!({"text": text}));
+    }
+    if let Some(label) = args.text("label", 0, 120)? {
+        spawn.insert("label".to_owned(), json!(label));
+    }
+    spawn.extend(args.per_turn()?);
+    Ok(Tool::Delegate { key, spawn })
+}
+
+fn send(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
+    let mut allowed = vec!["key", "session", "prompt", "mode", "expect_turn"];
+    allowed.extend(PER_TURN);
+    let args = Args::new(arguments, &allowed)?;
+    let key = args.required_key()?;
+    let session = args.required_target("session")?;
+    if !matches!(session, Target::Session(_)) {
+        return Err(invalid("session", "session must be a session id (s_...)"));
+    }
+    let prompt = args.required_text("prompt", 1, PROMPT_MAX)?;
+    let mode = match args.string("mode", 16)?.as_deref() {
+        None | Some("queue") => Mode::Queue,
+        Some("steer") => Mode::Steer,
+        Some("auto") => Mode::Auto,
+        Some(_) => return Err(invalid("mode", "mode must be queue, steer or auto")),
+    };
+    // A steer takes text only (C1 §3.4): a per-turn parameter would be
+    // dropped, and a narrower bound must never be (invariant 10).
+    if mode != Mode::Queue
+        && let Some(name) = PER_TURN.iter().find(|name| args.present(name))
+    {
+        return Err(invalid(
+            name,
+            format!("{name} applies to a queued turn only: give mode queue, or leave it out"),
+        ));
+    }
+    if mode != Mode::Steer && args.present("expect_turn") {
+        return Err(invalid(
+            "expect_turn",
+            "expect_turn applies to mode steer only",
+        ));
+    }
+    Ok(Tool::Send(SendCall {
+        key,
+        session,
+        prompt,
+        mode,
+        expect_turn: args.uint("expect_turn", 1, u64::from(u32::MAX))?,
+        turn: args.per_turn()?,
+    }))
+}
+
+/// A plain operation takes no `key`; a tree operation needs one (§4.3).
+fn tree_key(args: &Args<'_>, tree: bool) -> Result<Option<String>, Invalid> {
+    let key = args.key()?;
+    match (tree, key) {
+        (true, None) => Err(invalid("key", "key is required with tree: true")),
+        (false, Some(_)) => Err(invalid(
+            "key",
+            "key applies with tree: true only; a plain cancel or close is repeated as it was",
+        )),
+        (_, key) => Ok(key),
+    }
+}
+
+fn cancel(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
+    let args = Args::new(
+        arguments,
+        &["target", "tree", "key", "force_after_ms", "wait"],
+    )?;
+    let target = args.required_target("target")?;
+    let tree = args.boolean("tree")?.unwrap_or(false);
+    if tree {
+        node_like(&target, "target")?;
+    } else if !matches!(target, Target::Turn(..)) {
+        // C1 resolves a bare session afresh on each call: a repeat could
+        // cancel a successor (§3.8).
+        return Err(invalid(
+            "target",
+            "a plain cancel takes a turn address (s_.../N); give tree: true to cancel a subtree",
+        ));
+    }
+    Ok(Tool::Cancel(CancelCall {
+        target,
+        tree,
+        key: tree_key(&args, tree)?,
+        force_after_ms: args.uint("force_after_ms", 0, GRACE_MAX_MS)?,
+        wait: args.boolean("wait")?.unwrap_or(false),
+    }))
+}
+
+fn close(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
+    let args = Args::new(
+        arguments,
+        &["session", "tree", "key", "mode", "deadline_ms"],
+    )?;
+    let session = args.required_target("session")?;
+    node_like(&session, "session")?;
+    let tree = args.boolean("tree")?.unwrap_or(false);
+    let mode = args.string("mode", 16)?;
+    if let Some(mode) = &mode
+        && !["graceful", "force"].contains(&mode.as_str())
+    {
+        return Err(invalid("mode", "mode must be graceful or force"));
+    }
+    Ok(Tool::Close(CloseCall {
+        session,
+        tree,
+        key: tree_key(&args, tree)?,
+        mode,
+        deadline_ms: args.uint("deadline_ms", 0, GRACE_MAX_MS)?,
+    }))
 }
 
 fn capabilities(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
@@ -389,6 +735,10 @@ fn events(arguments: &Map<String, Value>) -> Result<Tool, Invalid> {
 
 /// The `tools/list` result: every tool with its schema, description and
 /// annotations.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one declarative listing of every tool"
+)]
 pub(super) fn list() -> Value {
     let id = |what: &str| json!({"type": "string", "description": what});
     let ms = |what: &str| json!({"type": "integer", "minimum": 0, "maximum": WAIT_MAX_MS, "description": what});
@@ -475,5 +825,117 @@ pub(super) fn list() -> Value {
                        "description": "Only these event types, e.g. turn.ended."},
              "wait_ms": ms("Longest wait for a matching event in milliseconds (default 0).")}), &["target"]),
          "annotations": read_only},
+        {"name": "delegate",
+         "description": "Starts a new VIA session as a child of the node, running prompt as \
+    its first turn on the given model, and returns at once with its receipt: session, turn, \
+    state, parent, root, depth, route, effective settings, warnings and key. Nothing is taken \
+    from the node: cwd and model are required, and bound is sent only when given. Repeating the \
+    call with the same key and arguments returns the same receipt and starts nothing; the same \
+    key with other arguments is idempotency_conflict.",
+         "inputSchema": schema(json!({
+             "key": key("Names this request; reuse it to repeat it."),
+             "prompt": {"type": "string", "description": "The first turn's prompt."},
+             "cwd": {"type": "string", "description": "Absolute working directory of the session."},
+             "model": {"type": "string", "description": "The model, as capabilities lists it."},
+             "harness": {"type": "string", "description": "The harness; optional when the model names one."},
+             "instructions": {"type": "string", "description": "Session instructions text."},
+             "bound": bound(),
+             "effort": {"type": "string", "description": "Reasoning effort: low ... max, or a vendor value."},
+             "output_schema": schema_value(),
+             "wall_ms": positive("Wall-clock limit of the turn in milliseconds (default 3600000)."),
+             "idle_ms": positive("Limit on time without activity in milliseconds (default 600000)."),
+             "max_steps": positive("Most model steps of the turn."),
+             "label": {"type": "string", "maxLength": 120,
+                       "description": "A label children can filter by."}}),
+             &["key", "prompt", "cwd", "model"]),
+         "annotations": {"readOnlyHint": false, "destructiveHint": false,
+                         "idempotentHint": true, "openWorldHint": false}},
+        {"name": "send",
+         "description": "Sends prompt to a session below the node. mode queue (default) adds a \
+    turn after the queued ones and returns {delivered_as: queued, turn, state, queue_position, \
+    effective, warnings, key}. mode steer adds the prompt to the running turn and returns \
+    {delivered_as: steered, turn, delivery, key}. mode auto steers, and queues only when the \
+    steer delivered nothing (no running turn, or the route takes no steer); any other steer \
+    outcome is returned. effort, bound, output_schema, wall_ms, idle_ms and max_steps apply to \
+    queue only; omitted, they keep the previous turn's. Repeating the call with the same key and \
+    arguments returns the stored outcome.",
+         "inputSchema": schema(json!({
+             "key": key("Names this request; reuse it to repeat it."),
+             "session": id("A session id (s_...) below the node."),
+             "prompt": {"type": "string", "description": "The text to send."},
+             "mode": {"type": "string", "enum": ["queue", "steer", "auto"],
+                      "description": "queue (default), steer or auto."},
+             "expect_turn": {"type": "integer", "minimum": 1,
+                             "description": "steer only: the turn number meant; another running turn is turn_mismatch."},
+             "effort": {"type": "string", "description": "queue only: reasoning effort."},
+             "bound": bound(),
+             "output_schema": schema_value(),
+             "wall_ms": positive("queue only: wall-clock limit of the turn in milliseconds."),
+             "idle_ms": positive("queue only: limit on time without activity in milliseconds."),
+             "max_steps": positive("queue only: most model steps of the turn.")}),
+             &["key", "session", "prompt"]),
+         "annotations": {"readOnlyHint": false, "destructiveHint": false,
+                         "idempotentHint": true, "openWorldHint": false}},
+        {"name": "cancel",
+         "description": "Cancels one turn below the node, named by its turn address s_.../N; a \
+    turn already ended answers already_terminal. With tree: true it cancels every queued and \
+    running turn below a node (the node itself or a session below it) and then needs key. \
+    Returns VIA's cancel result: the turn's state and cancel outcome and cleanup, or the tree \
+    operation's targets and outcomes. With wait it returns once the turns ended.",
+         "inputSchema": schema(json!({
+             "target": id("A turn address (s_.../N); with tree, the node or a session below it."),
+             "tree": {"type": "boolean", "description": "Cancel the subtree's turns."},
+             "key": key("tree only: names this request; reuse it to repeat it."),
+             "force_after_ms": grace("Grace before a running turn is forced, in milliseconds (default 10000)."),
+             "wait": {"type": "boolean", "description": "Return once the cancelled turns ended."}}),
+             &["target"]),
+         "annotations": {"readOnlyHint": false, "destructiveHint": true,
+                         "idempotentHint": true, "openWorldHint": false}},
+        {"name": "close",
+         "description": "Closes a session below the node: its running turn is cancelled, its \
+    queued turns are dropped, and it takes no more turns. A session with open children is \
+    children_open; with tree: true its children are closed first, deepest first, and then key \
+    is required. Returns once closed, with VIA's close result: cancelled turns, cleanup, and the \
+    session's mailbox cursor. Repeating a close returns its stored result.",
+         "inputSchema": schema(json!({
+             "session": id("A session id (s_...) below the node."),
+             "tree": {"type": "boolean", "description": "Close the session's subtree with it."},
+             "key": key("tree only: names this request; reuse it to repeat it."),
+             "mode": {"type": "string", "enum": ["graceful", "force"],
+                      "description": "graceful (default) or force."},
+             "deadline_ms": grace("How long running work gets to stop, in milliseconds (default 10000).")}),
+             &["session"]),
+         "annotations": {"readOnlyHint": false, "destructiveHint": true,
+                         "idempotentHint": true, "openWorldHint": false}},
     ]})
+}
+
+/// A `key` member's schema (§3).
+fn key(what: &str) -> Value {
+    json!({"type": "string", "minLength": 1, "maxLength": KEY_MAX,
+        "pattern": "^[!-~]+$", "description": what})
+}
+
+/// `bound`'s schema: C1's form (C1 §4).
+fn bound() -> Value {
+    json!({"type": "object", "additionalProperties": false, "required": ["mode"],
+        "description": "The sandbox bound; a child's must lie within every ancestor's.",
+        "properties": {
+            "mode": {"type": "string", "enum": ["read_only", "workspace_write", "full"]},
+            "extra_write_dirs": {"type": "array", "items": {"type": "string"}},
+            "network": {"type": "boolean"}}})
+}
+
+/// `output_schema`'s schema: a JSON Schema object, or null to clear one.
+fn schema_value() -> Value {
+    json!({"type": ["object", "null"],
+        "description": "A JSON Schema the final answer must match; null clears the previous one."})
+}
+
+fn positive(what: &str) -> Value {
+    json!({"type": "integer", "minimum": 1, "description": what})
+}
+
+fn grace(what: &str) -> Value {
+    json!({"type": "integer", "minimum": 0, "maximum": GRACE_MAX_MS, "description": what})
 }

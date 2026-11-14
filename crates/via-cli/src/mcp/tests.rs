@@ -104,6 +104,8 @@ struct Fake {
     /// How many more `open`s find a version-mismatched daemon.
     mismatched: AtomicUsize,
     store_check: bool,
+    /// When `gone` resolves; at once when unset.
+    gone_at: std::sync::Mutex<Option<Instant>>,
 }
 
 const OWN_STORE: &str = "own";
@@ -139,7 +141,13 @@ impl C1 for Fake {
     }
 
     fn gone(&self, _by: Instant) -> impl Future<Output = Result<(), Failure>> + Send {
-        std::future::ready(Ok(()))
+        let at = *self.gone_at.lock().expect("gone_at");
+        async move {
+            if let Some(at) = at {
+                sleep_until(at).await;
+            }
+            Ok(())
+        }
     }
 
     fn exchange(
@@ -226,6 +234,7 @@ fn context_with(
         opens: Arc::clone(&opens),
         mismatched: AtomicUsize::new(mismatched),
         store_check,
+        gone_at: std::sync::Mutex::new(None),
     };
     let node = parse_target(node).expect("node");
     (
@@ -1006,6 +1015,28 @@ async fn mcp_restart_a_mismatched_daemon_is_stopped_and_replaced_once() {
     assert!(!twice.requested(), "no second stop");
 }
 
+/// Review crit-mcp-m1 r3 (c): a stopped mismatched daemon whose `gone`
+/// resolves exactly at D: the call is answered at D and opens no further
+/// connection.
+#[tokio::test(start_paused = true)]
+async fn mcp_restart_gone_at_d_opens_no_further_connection() {
+    let parts = context_with(ROOT, Authority::Handle(HANDLE.to_owned()), false, false, 1);
+    let admitted = Instant::now();
+    *parts.0.daemon.gone_at.lock().expect("gone_at") = Some(admitted + super::tools::PLAIN_BOUND);
+    let mut session = served(parts, limits(), 64 * 1024 * 1024, 1024 * 1024);
+    let stop = held_stop(&mut session).await;
+    stop.ok(json!({"stopping": true}));
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+    assert_eq!(error_kind(&reply), "daemon_unreachable", "{reply}");
+    assert_eq!(
+        session.opens.load(Ordering::SeqCst),
+        1,
+        "only the mismatched daemon's connection"
+    );
+    assert!(!session.requested());
+}
+
 /// N5 (round 3): an acknowledging `mailbox` whose ack connection's Store
 /// check is held through D is answered `daemon_unreachable`, not
 /// `outcome_unknown`: the ack was never sent, and after the check drains
@@ -1643,7 +1674,7 @@ async fn mcp_protocol_unknown_tools_and_malformed_calls_are_jsonrpc_errors() {
     let mut session = start(ROOT);
     session.init().await;
     for (id, params) in [
-        (1, json!({"name":"delegate","arguments":{}})),
+        (1, json!({"name":"spawn","arguments":{}})),
         (2, json!({"arguments":{}})),
         (3, json!({"name":"status","arguments":[]})),
         (4, json!("status")),
@@ -1693,7 +1724,7 @@ async fn mcp_protocol_schema_invalid_arguments_are_tool_errors_naming_the_field(
 }
 
 #[tokio::test(start_paused = true)]
-async fn mcp_tools_list_names_the_read_tools_with_neutral_descriptions() {
+async fn mcp_tools_list_names_every_tool_with_neutral_descriptions() {
     let mut session = start(ROOT);
     session.init().await;
     session
@@ -1711,8 +1742,21 @@ async fn mcp_tools_list_names_the_read_tools_with_neutral_descriptions() {
             "wait",
             "result",
             "mailbox",
-            "events"
+            "events",
+            "delegate",
+            "send",
+            "cancel",
+            "close"
         ]
+    );
+    let delegate = &tools[7]["inputSchema"];
+    assert_eq!(
+        delegate["required"],
+        json!(["key", "prompt", "cwd", "model"])
+    );
+    assert!(
+        delegate["properties"].get("delegation").is_none(),
+        "delegation is M4's"
     );
     for tool in tools {
         assert_eq!(tool["inputSchema"]["additionalProperties"], false);
@@ -3137,4 +3181,723 @@ async fn mcp_deadline_contention_through_d_ends_each_poller_at_d_with_no_socket(
         !methods.iter().any(|method| method == "wait"),
         "{methods:?}"
     );
+}
+
+// ------------------------------------------------------- mutations (M2)
+
+/// The working directory every `delegate` here names.
+const CWD: &str = "/work";
+
+fn delegate_args(key: &str) -> Value {
+    json!({"key": key, "prompt": "do it", "cwd": CWD, "model": "fake", "harness": "fake",
+        "wall_ms": 5000, "label": "worker"})
+}
+
+/// The `spawn` a root node sends for [`delegate_args`].
+fn spawn_params(key: &str) -> Value {
+    json!({"prompt": "do it", "cwd": CWD, "model": "fake", "harness": "fake",
+        "deadlines": {"wall_ms": 5000}, "label": "worker",
+        "handle": super::child::handle(HANDLE, ROOT, key), "parent": ROOT,
+        "parent_handle": HANDLE, "idempotency_key": key})
+}
+
+fn receipt(session: &str) -> Value {
+    json!({"session_id": session, "turn": format!("{session}/1"), "state": "queued",
+        "route": "fake", "adapter_version": "0", "vendor_version": null,
+        "version_status": "tested", "capabilities": {}, "parent": ROOT, "root": ROOT,
+        "depth": 1, "effective": {"model": "fake"}, "warnings": []})
+}
+
+/// The text of every stdout line and every stderr byte so far.
+async fn transcript(session: &mut Session, lines: &[Value]) -> String {
+    let mut text = lines.iter().fold(String::new(), |mut text, line| {
+        text.push_str(&line.to_string());
+        text.push('\n');
+        text
+    });
+    // The server has written its stderr lines by the time their replies came.
+    let mut stderr = Vec::new();
+    while let Ok(Ok(read)) = timeout(
+        Duration::from_millis(1),
+        tokio::io::AsyncReadExt::read_buf(&mut session.stderr, &mut stderr),
+    )
+    .await
+    {
+        if read == 0 {
+            break;
+        }
+    }
+    text.push_str(&String::from_utf8_lossy(&stderr));
+    text
+}
+
+/// Answers the scope read of `session`, a child of the root at depth 1.
+async fn scoped(session: &mut Session, id: &str) {
+    let request = session.request().await;
+    assert_eq!(request.method, "status");
+    assert_eq!(request.params, json!({"session": id, "limit": 1}));
+    request.ok(session_status(id, ROOT, 1));
+}
+
+/// Roadmap §M2: `delegate` without `key` is `invalid_params` naming it,
+/// and `delegation` (M4's) is an unknown argument; nothing is sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_delegate_without_key_is_invalid_params_and_sends_nothing() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let mut without = delegate_args("k");
+    without.as_object_mut().expect("object").remove("key");
+    let mut delegation = delegate_args("k");
+    delegation["delegation"] = json!(true);
+    for (id, arguments, field) in [
+        (1, without, "key"),
+        (2, delegation, "delegation"),
+        (
+            3,
+            json!({"key": "has space", "prompt": "p", "cwd": CWD, "model": "m"}),
+            "key",
+        ),
+        (
+            4,
+            json!({"key": "k", "prompt": "p", "cwd": "rel", "model": "m"}),
+            "cwd",
+        ),
+        (5, json!({"key": "k", "prompt": "p", "cwd": CWD}), "model"),
+        (
+            6,
+            json!({"key": "k", "prompt": "p", "cwd": CWD, "model": "m",
+                "bound": {"mode": "full", "other": 1}}),
+            "bound",
+        ),
+    ] {
+        session.call(id, "delegate", arguments).await;
+        let reply = session.line().await;
+        assert_eq!(error_kind(&reply), "invalid_params", "{reply}");
+        assert_eq!(structured(&reply)["error"]["data"]["field"], field);
+    }
+    assert!(!session.requested(), "nothing sent");
+}
+
+/// §3.2: `spawn` with `parent` = the node, `parent_handle` = the
+/// authority, `idempotency_key` = `key` and the derived child handle; a
+/// repeat sends the byte-identical `spawn`. Neither handle appears in any
+/// output.
+#[tokio::test(start_paused = true)]
+async fn mcp_delegate_spawns_under_the_node_with_the_derived_handle() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let mut lines = Vec::new();
+    let mut sent = Vec::new();
+    for id in [1, 2] {
+        session.call(id, "delegate", delegate_args("k1")).await;
+        if id == 1 {
+            session.node_facts().await;
+        }
+        let spawn = session.request().await;
+        assert_eq!(spawn.method, "spawn");
+        sent.push(serde_json::to_vec(&spawn.params).expect("encode"));
+        assert_eq!(spawn.params, spawn_params("k1"));
+        spawn.ok(receipt(A));
+        let reply = session.reply().await;
+        assert_eq!(
+            *structured(&reply),
+            json!({"session": A, "turn": format!("{A}/1"), "state": "queued", "parent": ROOT,
+                "root": ROOT, "depth": 1, "route": "fake", "effective": {"model": "fake"},
+                "warnings": [], "key": "k1"}),
+        );
+        lines.push(reply);
+    }
+    assert_eq!(sent[0], sent[1], "the repeat is byte-identical");
+    // A refusal's error line, then a scan of everything written.
+    session.call(3, "delegate", delegate_args("k2")).await;
+    session.request().await.refuse(
+        "idempotency_conflict",
+        json!({"kind2": "idempotency_conflict"}),
+    );
+    lines.push(session.reply().await);
+    let text = transcript(&mut session, &lines).await;
+    for secret in [
+        HANDLE.to_owned(),
+        super::child::handle(HANDLE, ROOT, "k1"),
+        super::child::handle(HANDLE, ROOT, "k2"),
+    ] {
+        assert!(!text.contains(&secret), "a handle was written");
+    }
+    assert!(
+        text.contains("delegate: spawn: idempotency_conflict"),
+        "{text}"
+    );
+}
+
+/// Roadmap §M2: the daemon's refusals pass through with their `data`.
+#[tokio::test(start_paused = true)]
+async fn mcp_delegate_refusals_pass_through_with_their_data() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let cases = [
+        (
+            "bound_exceeds_parent",
+            json!({"dimension": "unstated", "governing": ROOT}),
+        ),
+        ("tree_limit", json!({"limit": "max_depth"})),
+        (
+            "tree_deadline_passed",
+            json!({"deadline_at": "2026-01-01T00:00:00Z"}),
+        ),
+    ];
+    for (id, (kind, data)) in (1..).zip(cases) {
+        session.call(id, "delegate", delegate_args("k")).await;
+        if id == 1 {
+            session.node_facts().await;
+        }
+        session.request().await.refuse(kind, data.clone());
+        let reply = session.reply().await;
+        assert_eq!(error_kind(&reply), kind);
+        assert_eq!(structured(&reply)["error"]["data"], data);
+    }
+}
+
+/// A mutation held by the daemon, cancelled three times with a `status`
+/// queued behind it: no response, its connection drains, the queued call
+/// starts only after the reply, and the server never holds a second
+/// connection. Returns the opens before the held request.
+async fn cancelled_mutation_drains(session: &mut Session, held: Request) {
+    for _ in 0..3 {
+        session.cancel(1).await;
+    }
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9, "no answer to call 1");
+    assert!(!held.closed(), "the mutation drains");
+    assert!(!session.requested(), "the queued call waits for the drain");
+    held.ok(json!({}));
+    session.request().await.ok(root_status());
+    assert_eq!(session.reply().await["id"], 2);
+    assert_eq!(session.peak.load(Ordering::SeqCst), 1, "one connection");
+}
+
+/// Roadmap §M2: a `delegate` cancelled after the daemon took it drains,
+/// and its repeat sends the same `spawn`, which the daemon replays.
+#[tokio::test(start_paused = true)]
+async fn mcp_delegate_cancelled_after_sending_drains_and_its_repeat_sends_the_same_spawn() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, "delegate", delegate_args("k1")).await;
+    session.node_facts().await;
+    let spawn = session.request().await;
+    let first = spawn.params.clone();
+    cancelled_mutation_drains(&mut session, spawn).await;
+    session.call(3, "delegate", delegate_args("k1")).await;
+    let repeat = session.request().await;
+    assert_eq!(repeat.params, first);
+    repeat.ok(receipt(A));
+    assert_eq!(structured(&session.reply().await)["session"], A);
+}
+
+/// Roadmap §M2: cancellation during a blocked plain `close` and a blocked
+/// `steer` sends no response and keeps one connection until the reply.
+#[tokio::test(start_paused = true)]
+async fn mcp_drain_cancelled_close_and_steer_hold_one_connection() {
+    for (name, arguments, method) in [
+        (
+            "close",
+            json!({"session": A, "deadline_ms": 60_000}),
+            "close",
+        ),
+        (
+            "send",
+            json!({"key": "k", "session": A, "prompt": "more", "mode": "steer"}),
+            "steer",
+        ),
+    ] {
+        let mut session = start(ROOT);
+        session.init().await;
+        session.call(1, name, arguments).await;
+        session.node_facts().await;
+        scoped(&mut session, A).await;
+        let held = session.request().await;
+        assert_eq!(held.method, method);
+        cancelled_mutation_drains(&mut session, held).await;
+    }
+}
+
+/// The end of a server whose mutation is being drained.
+#[derive(Clone, Copy)]
+enum Shutdown {
+    Eof,
+    Framing,
+}
+
+/// §5.3 "D then shutdown": `name` sends `method`, which the daemon holds
+/// past D (`d` from admission): answered `outcome_unknown` with `data` at
+/// D, the request drains, and `end` makes the server exit at once (0
+/// after EOF; 1 ten seconds after a stalled line's first byte) while the
+/// request is still in flight.
+async fn held_past_d_then(
+    name: &str,
+    arguments: Value,
+    method: &str,
+    d: Duration,
+    data: Value,
+    end: Shutdown,
+) {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, name, arguments).await;
+    let admitted = Instant::now();
+    session.node_facts().await;
+    if method != "spawn" {
+        scoped(&mut session, A).await;
+    }
+    let held = session.request().await;
+    assert_eq!(held.method, method);
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), d);
+    assert_eq!(error_kind(&reply), "outcome_unknown", "{reply}");
+    assert_eq!(structured(&reply)["error"]["data"], data);
+    assert!(!held.closed(), "drained after D");
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9);
+    assert!(!session.requested(), "nothing while it drains");
+    let at = Instant::now();
+    match end {
+        Shutdown::Eof => {
+            drop(session.input.take());
+            assert_eq!(session.exit().await, 0);
+            assert_eq!(at.elapsed(), Duration::ZERO, "exits at once");
+        }
+        Shutdown::Framing => {
+            session.write(b"{\"jsonrpc\"").await;
+            let code = session.exit().await;
+            assert_eq!(code, 1);
+            assert_eq!(
+                at.elapsed(),
+                frame::COMPLETE_WITHIN,
+                "without waiting for the drain"
+            );
+        }
+    }
+    assert!(
+        held.closed(),
+        "the server is gone; the daemon still serves it"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_shutdown_a_close_held_past_d_is_outcome_unknown_then_eof_exits_at_once() {
+    held_past_d_then(
+        "close",
+        json!({"session": A, "deadline_ms": 2000}),
+        "close",
+        Duration::from_secs(32),
+        json!({"method": "close"}),
+        Shutdown::Eof,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_shutdown_a_close_held_past_d_then_a_stalled_frame_exits_1_at_once() {
+    held_past_d_then(
+        "close",
+        json!({"session": A}),
+        "close",
+        Duration::from_millis(via_core::DEFAULT_CLOSE_DEADLINE_MS) + super::tools::PLAIN_BOUND,
+        json!({"method": "close"}),
+        Shutdown::Framing,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_shutdown_a_delegate_held_past_d_is_outcome_unknown_then_eof_exits_at_once() {
+    held_past_d_then(
+        "delegate",
+        delegate_args("k1"),
+        "spawn",
+        super::tools::PLAIN_BOUND,
+        json!({"method": "spawn", "key": "k1"}),
+        Shutdown::Eof,
+    )
+    .await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn mcp_shutdown_a_delegate_held_past_d_then_a_stalled_frame_exits_1_at_once() {
+    held_past_d_then(
+        "delegate",
+        delegate_args("k1"),
+        "spawn",
+        super::tools::PLAIN_BOUND,
+        json!({"method": "spawn", "key": "k1"}),
+        Shutdown::Framing,
+    )
+    .await;
+}
+
+/// A connection lost after the `spawn` was written: `outcome_unknown`
+/// with the key; a connection that never took it: `daemon_unreachable`.
+#[tokio::test(start_paused = true)]
+async fn mcp_delegate_whose_connection_is_lost_after_sending_is_outcome_unknown() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, "delegate", delegate_args("k1")).await;
+    session.node_facts().await;
+    session
+        .request()
+        .await
+        .fail_at(Instant::now(), Failure::Lost);
+    let reply = session.reply().await;
+    assert_eq!(error_kind(&reply), "outcome_unknown");
+    assert_eq!(
+        structured(&reply)["error"]["data"],
+        json!({"method": "spawn", "key": "k1"})
+    );
+}
+
+/// §3.3 `queue`: `resume` with `op_key` = key + `/q` and the per-turn
+/// parameters in C1's form.
+#[tokio::test(start_paused = true)]
+async fn mcp_send_queue_resumes_with_the_queue_key_and_turn_parameters() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session
+        .call(
+            1,
+            "send",
+            json!({"key": "k", "session": A, "prompt": "next", "bound": {"mode": "read_only"},
+                "wall_ms": 10, "output_schema": null}),
+        )
+        .await;
+    session.node_facts().await;
+    scoped(&mut session, A).await;
+    let resume = session.request().await;
+    assert_eq!(resume.method, "resume");
+    assert_eq!(
+        resume.params,
+        json!({"session": A, "handle": HANDLE, "prompt": "next", "op_key": "k/q",
+            "bound": {"mode": "read_only"}, "deadlines": {"wall_ms": 10}, "output_schema": null})
+    );
+    resume.ok(
+        json!({"turn": format!("{A}/2"), "state": "queued", "queue_position": 1,
+        "effective": {"model": "fake"}, "warnings": []}),
+    );
+    assert_eq!(
+        *structured(&session.reply().await),
+        json!({"delivered_as": "queued", "turn": format!("{A}/2"), "state": "queued",
+            "queue_position": 1, "effective": {"model": "fake"}, "warnings": [], "key": "k"})
+    );
+}
+
+/// §3.3 `steer`: `steer` with `text`, `expect_turn` and `op_key` = key +
+/// `/s`; a refusal is returned as it is.
+#[tokio::test(start_paused = true)]
+async fn mcp_send_steer_steers_with_the_steer_key() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let steer = json!({"key": "k", "session": A, "prompt": "more", "mode": "steer",
+        "expect_turn": 1});
+    session.call(1, "send", steer.clone()).await;
+    session.node_facts().await;
+    scoped(&mut session, A).await;
+    let request = session.request().await;
+    assert_eq!(request.method, "steer");
+    assert_eq!(
+        request.params,
+        json!({"session": A, "handle": HANDLE, "text": "more", "op_key": "k/s",
+            "expect_turn": 1})
+    );
+    request.ok(json!({"turn": format!("{A}/1"), "delivery": "injected"}));
+    assert_eq!(
+        *structured(&session.reply().await),
+        json!({"delivered_as": "steered", "turn": format!("{A}/1"), "delivery": "injected",
+            "key": "k"})
+    );
+    session.call(2, "send", steer).await;
+    scoped(&mut session, A).await;
+    session.request().await.refuse("no_active_turn", json!({}));
+    assert_eq!(error_kind(&session.reply().await), "no_active_turn");
+    assert!(!session.requested(), "steer never queues");
+}
+
+/// §3.3 `auto`: a steer refusal that delivered nothing is followed by the
+/// keyed resume; any other outcome, an uncertain one included, is
+/// returned and nothing is queued.
+#[tokio::test(start_paused = true)]
+async fn mcp_send_auto_queues_only_after_a_steer_that_delivered_nothing() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let auto = json!({"key": "k", "session": A, "prompt": "more", "mode": "auto"});
+    let nothing = [
+        ("no_active_turn", json!({})),
+        ("unsupported_verb", json!({"verb": "steer"})),
+        (
+            "steer_failed",
+            json!({"reason": "not_steerable", "delivery": "none"}),
+        ),
+    ];
+    let mut id = 0;
+    for (kind, data) in nothing {
+        id += 1;
+        session.call(id, "send", auto.clone()).await;
+        if id == 1 {
+            session.node_facts().await;
+        }
+        scoped(&mut session, A).await;
+        let steer = session.request().await;
+        assert_eq!(steer.method, "steer");
+        assert_eq!(steer.params["op_key"], "k/s");
+        steer.refuse(kind, data);
+        let resume = session.request().await;
+        assert_eq!(resume.method, "resume");
+        assert_eq!(
+            resume.params,
+            json!({"session": A, "handle": HANDLE, "prompt": "more", "op_key": "k/q"})
+        );
+        resume.ok(
+            json!({"turn": format!("{A}/2"), "state": "queued", "queue_position": 0,
+            "effective": {}, "warnings": []}),
+        );
+        assert_eq!(
+            structured(&session.reply().await)["delivered_as"],
+            "queued",
+            "{kind}"
+        );
+    }
+    // An uncertain steer: returned, nothing queued.
+    id += 1;
+    session.call(id, "send", auto.clone()).await;
+    scoped(&mut session, A).await;
+    session.request().await.refuse(
+        "steer_failed",
+        json!({"reason": "not_delivered", "delivery": "uncertain"}),
+    );
+    let reply = session.reply().await;
+    assert_eq!(error_kind(&reply), "steer_failed");
+    assert_eq!(structured(&reply)["error"]["data"]["delivery"], "uncertain");
+    assert!(
+        !session.requested(),
+        "an uncertain steer is never followed by a resume"
+    );
+    // A delivered steer: steered.
+    id += 1;
+    session.call(id, "send", auto).await;
+    scoped(&mut session, A).await;
+    session
+        .request()
+        .await
+        .ok(json!({"turn": format!("{A}/1"), "delivery": "injected"}));
+    assert_eq!(
+        structured(&session.reply().await)["delivered_as"],
+        "steered"
+    );
+    assert!(!session.requested());
+}
+
+/// §3.3: per-turn parameters with `steer` or `auto`, and `expect_turn`
+/// with `queue` or `auto`, are `invalid_params` naming the first; nothing
+/// is sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_send_per_turn_parameters_with_steer_or_auto_are_refused_naming_the_first() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let base = |mode: &str, extra: Value| {
+        let mut arguments = json!({"key": "k", "session": A, "prompt": "p", "mode": mode});
+        for (name, value) in extra.as_object().expect("object") {
+            arguments[name] = value.clone();
+        }
+        arguments
+    };
+    for (id, arguments, field) in [
+        (
+            1,
+            base("steer", json!({"bound": {"mode": "read_only"}})),
+            "bound",
+        ),
+        (
+            2,
+            base("auto", json!({"bound": {"mode": "read_only"}})),
+            "bound",
+        ),
+        (
+            3,
+            base("auto", json!({"max_steps": 3, "effort": "low"})),
+            "effort",
+        ),
+        (4, base("auto", json!({"expect_turn": 1})), "expect_turn"),
+        (5, base("queue", json!({"expect_turn": 1})), "expect_turn"),
+        (6, base("sideways", json!({})), "mode"),
+        (
+            7,
+            json!({"key": "k", "session": ROOT, "prompt": "p"}),
+            "session",
+        ),
+    ] {
+        session.call(id, "send", arguments).await;
+        let reply = session.line().await;
+        assert_eq!(error_kind(&reply), "invalid_params", "{reply}");
+        assert_eq!(structured(&reply)["error"]["data"]["field"], field, "{id}");
+    }
+    assert!(!session.requested(), "nothing sent");
+}
+
+/// §3.8: a plain `cancel` takes a turn address and no key; a tree cancel
+/// needs one. Then the plain cancel sends the turn's number, so that a
+/// repeat finds the same turn.
+#[tokio::test(start_paused = true)]
+async fn mcp_cancel_plain_takes_a_turn_address_and_sends_its_number() {
+    let mut session = start(ROOT);
+    session.init().await;
+    for (id, arguments, field) in [
+        (1, json!({"target": A}), "target"),
+        (2, json!({"target": ROOT}), "target"),
+        (3, json!({"target": format!("{A}/1"), "key": "k"}), "key"),
+        (4, json!({"target": A, "tree": true}), "key"),
+        (
+            5,
+            json!({"target": format!("{A}/1"), "tree": true, "key": "k"}),
+            "target",
+        ),
+    ] {
+        session.call(id, "cancel", arguments).await;
+        let reply = session.line().await;
+        assert_eq!(error_kind(&reply), "invalid_params", "{reply}");
+        assert_eq!(structured(&reply)["error"]["data"]["field"], field, "{id}");
+    }
+    assert!(!session.requested(), "nothing sent");
+    let result = json!({"turn": format!("{A}/2"), "state": "cancelled", "already_terminal": true,
+        "cancel": null});
+    session
+        .call(
+            6,
+            "cancel",
+            json!({"target": format!("{A}/2"), "force_after_ms": 50}),
+        )
+        .await;
+    session.node_facts().await;
+    scoped(&mut session, A).await;
+    let cancel = session.request().await;
+    assert_eq!(cancel.method, "cancel");
+    assert_eq!(
+        cancel.params,
+        json!({"session": A, "turn": 2, "handle": HANDLE, "force_after_ms": 50})
+    );
+    cancel.ok(result.clone());
+    assert_eq!(*structured(&session.reply().await), result);
+}
+
+/// §6.3's self-target rule for a session node A: closing A, cancelling
+/// A's own turn and sending to A are `out_of_scope` with nothing sent; a
+/// tree cancel of A and a `delegate` under A are served. A root node's
+/// `close` of itself is refused too, and its tree cancel served.
+#[tokio::test(start_paused = true)]
+async fn mcp_scope_the_node_takes_only_delegate_and_a_tree_cancel() {
+    let mut session = start(A);
+    session.init().await;
+    let refused = [
+        ("close", json!({"session": A})),
+        ("close", json!({"session": A, "tree": true, "key": "k"})),
+        ("cancel", json!({"target": format!("{A}/1")})),
+        ("send", json!({"key": "k", "session": A, "prompt": "p"})),
+        ("close", json!({"session": ROOT})),
+        ("cancel", json!({"target": ROOT, "tree": true, "key": "k"})),
+    ];
+    for (id, (name, arguments)) in (1..).zip(refused) {
+        session.call(id, name, arguments).await;
+        if id == 1 {
+            let facts = session.request().await;
+            assert_eq!(facts.params, json!({"session": A, "limit": 1}));
+            facts.ok(session_status(A, ROOT, 1));
+        }
+        let reply = session.reply().await;
+        assert_eq!(error_kind(&reply), "out_of_scope", "{name} {reply}");
+        assert!(!session.requested(), "nothing sent for {name}");
+    }
+    session
+        .call(10, "cancel", json!({"target": A, "tree": true, "key": "t"}))
+        .await;
+    let cancel = session.request().await;
+    assert_eq!(
+        cancel.params,
+        json!({"session": A, "tree": true, "handle": HANDLE, "op_key": "t"})
+    );
+    cancel.ok(json!({"operation": 1, "state": "done"}));
+    assert_eq!(structured(&session.reply().await)["operation"], 1);
+    session.call(11, "delegate", delegate_args("k")).await;
+    let spawn = session.request().await;
+    assert_eq!(spawn.params["parent"], A);
+    assert_eq!(
+        spawn.params["handle"],
+        json!(super::child::handle(HANDLE, A, "k"))
+    );
+    spawn.ok(receipt(B));
+    assert_eq!(structured(&session.reply().await)["session"], B);
+    // A sibling's turn: read, then refused.
+    session
+        .call(12, "cancel", json!({"target": format!("{B}/1")}))
+        .await;
+    session.request().await.ok(session_status(B, ROOT, 1));
+    assert_eq!(error_kind(&session.reply().await), "out_of_scope");
+
+    let mut root = start(ROOT);
+    root.init().await;
+    root.call(1, "close", json!({"session": ROOT})).await;
+    root.node_facts().await;
+    assert_eq!(error_kind(&root.reply().await), "out_of_scope");
+    root.call(
+        2,
+        "cancel",
+        json!({"target": ROOT, "tree": true, "key": "t", "wait": true}),
+    )
+    .await;
+    let cancel = root.request().await;
+    assert_eq!(
+        cancel.params,
+        json!({"root": ROOT, "tree": true, "handle": HANDLE, "op_key": "t", "wait": true})
+    );
+}
+
+/// §3.8: a plain `close` needs no key and sends the mode and deadline; a
+/// tree close takes `key` as its `op_key`. D is the deadline plus 30 s.
+#[tokio::test(start_paused = true)]
+async fn mcp_close_plain_and_tree_send_their_params() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session
+        .call(
+            1,
+            "close",
+            json!({"session": A, "mode": "force", "deadline_ms": 2000}),
+        )
+        .await;
+    session.node_facts().await;
+    scoped(&mut session, A).await;
+    let close = session.request().await;
+    assert_eq!(
+        close.params,
+        json!({"session": A, "handle": HANDLE, "mode": "force", "deadline_ms": 2000})
+    );
+    close.refuse("children_open", json!({"open_children": 1}));
+    let reply = session.reply().await;
+    assert_eq!(error_kind(&reply), "children_open");
+    assert_eq!(structured(&reply)["error"]["data"]["open_children"], 1);
+    session
+        .call(2, "close", json!({"session": A, "tree": true, "key": "t"}))
+        .await;
+    scoped(&mut session, A).await;
+    let close = session.request().await;
+    assert_eq!(
+        close.params,
+        json!({"session": A, "handle": HANDLE, "tree": true, "op_key": "t"})
+    );
+    for (id, arguments, field) in [
+        (3, json!({"session": A, "key": "k"}), "key"),
+        (4, json!({"session": A, "tree": true}), "key"),
+        (5, json!({"session": format!("{A}/1")}), "session"),
+        (6, json!({"session": A, "mode": "gentle"}), "mode"),
+    ] {
+        session.call(id, "close", arguments).await;
+        let reply = session.line().await;
+        assert_eq!(error_kind(&reply), "invalid_params", "{reply}");
+        assert_eq!(structured(&reply)["error"]["data"]["field"], field);
+    }
 }

@@ -24,6 +24,8 @@ anyhow = { workspace = true }
 rustix = { workspace = true, features = ["process", "fs", "event"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+# HMAC-SHA-256 of `via mcp`'s derived child handle (spec mcp §3.2).
+sha2 = { workspace = true }
 
 [dev-dependencies]
 # Paused time for `via mcp`'s deadline and framing tests.
@@ -32,7 +34,6 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true, features = ["backup"] }
 rustix = { workspace = true, features = ["process", "thread", "net", "time", "pipe"] }
-sha2 = { workspace = true }
 
 [lints]
 workspace = true

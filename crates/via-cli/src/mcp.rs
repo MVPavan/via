@@ -8,6 +8,7 @@
 //! admission with each call's deadline, the bounded queue, cancellation
 //! and shutdown. [`exec`] runs one call; [`daemon`] is the C1 transport.
 
+mod child;
 mod daemon;
 mod exec;
 mod frame;

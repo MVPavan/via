@@ -824,9 +824,9 @@ number above `head` is refused (`invalid_params`).
 ## Agents over MCP (`via mcp`)
 
 `via mcp` lets an MCP client (Claude Code, Codex, or any client of the
-`initialize` era of MCP) read a tree you own through VIA. It is the
-**standalone** server: you configure it yourself, and it acts with the
-handle you give it. It serves read tools only in this release:
+`initialize` era of MCP) read and grow a tree you own through VIA. It is
+the **standalone** server: you configure it yourself, and it acts with the
+handle you give it. It serves these tools:
 
 | Tool | What it returns |
 |---|---|
@@ -837,11 +837,31 @@ handle you give it. It serves read tools only in this release:
 | `result` | A turn's envelope, its final text cut to `max_text_bytes` (default 32,768) |
 | `mailbox` | One page of the node's completion notices, waiting up to `wait_ms`; `ack_through` acknowledges first |
 | `events` | One page of a session's events, optionally filtered by `types` and waiting up to `wait_ms` |
+| `delegate` | Starts a child of the node (C1 `spawn`): `key`, `prompt`, `cwd` and `model` are required; nothing is taken from the node, and `bound` is sent only when given. Returns the receipt |
+| `send` | A prompt for a session below the node: `mode` `queue` (default) adds a turn, `steer` adds it to the running turn, `auto` steers and queues only when the steer delivered nothing. Per-turn settings (`effort`, `bound`, `output_schema`, `wall_ms`, `idle_ms`, `max_steps`) apply to `queue` only |
+| `cancel` | Cancels one turn, named `s_…/N` (a bare session is refused); with `tree: true` and a `key`, every queued and running turn below the node or a session below it |
+| `close` | Closes a session below the node (`children_open` while it has open children); with `tree: true` and a `key`, its subtree first |
 
 `--node` names the root (`r_…`) or tree session (`s_…`) the server acts
 for; every target must be that node or one of its descendants
 (`out_of_scope` otherwise). A session node may also read its root's
-status through `capabilities`. `--handle-file` names a file holding the
+status through `capabilities`. Mutations act on descendants only: the
+node itself takes a `delegate` (its child), a mailbox acknowledgement and
+a tree `cancel`, never a `send`, a plain `cancel` of its own turn or a
+`close`; close the node with the CLI.
+
+**Keys and repeats.** `delegate`, `send`, and a tree `cancel` or `close`
+take a `key` you choose (1 to 62 printable characters, no spaces).
+Repeating a call with the same key and arguments returns its first
+outcome and does nothing again, also after the reply was lost, the call
+was cancelled, or the server was restarted; the same key with other
+arguments is `idempotency_conflict`. A plain `cancel` (of `s_…/N`) and a
+plain `close` need no key: repeating them is safe as they are. A mutation
+whose reply did not come before its deadline is `outcome_unknown`
+(`data.method`, and `data.key` when it has one): repeat it to learn what
+happened. A `delegate` gives the child a handle derived from yours and the
+key, so a repeat is the same request; it is never shown, and anyone holding
+your handle can derive it, which gives them nothing your handle does not. `--handle-file` names a file holding the
 node's handle or an ancestor's (without it, `VIA_HANDLE`); the server
 reads it once at start and never prints it. Without a usable handle every
 call is refused `not_authorized`. The server starts the daemon as the CLI
@@ -876,13 +896,16 @@ time spent waiting behind other calls included: a `wait` or a waiting
 `mailbox` or `events` answers within its `timeout_ms` or `wait_ms`, every
 other call within 30 s. A `mailbox` that both acknowledges (`ack_through`)
 and waits answers within the larger of its `wait_ms` and 30 s, since the
-acknowledgement keeps its own 30 s. The default bound (30 s) fits every
+acknowledgement keeps its own 30 s. A `close` answers within its
+`deadline_ms` (default 10,000) plus 30 s, and a `cancel` with `wait`
+within its `force_after_ms` (default 10,000) plus 30 s. The default bound (30 s) fits every
 client's default. Set the client's own per-call limit above the largest
 bound you use: Claude Code's per-server `timeout` (else
 `MCP_TOOL_TIMEOUT`), in milliseconds; Codex's `tool_timeout_sec` is 60 by
 default, so raise it or keep bounds at most 50,000 ms. A call that a client
-gives up on is cancelled: a `wait` stops at once; a read the daemon is
-already answering finishes first, and the next call waits for it. Calls
+gives up on is cancelled: a `wait` stops at once; a read or a mutation the
+daemon is already answering finishes first (a mutation still takes
+effect), and the next call waits for it. Calls
 run one at a time, at most 8 waiting (`server_busy` past that); a waiting
 call whose bound passes before it starts is `expired`, never sent.
 

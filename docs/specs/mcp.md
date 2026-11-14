@@ -26,6 +26,19 @@ cancellation checked just before the line's first `write` (§5.3), had the auto-
 daemon reaped (§2.3), and checked request and cancellation params
 (§2.1).
 
+M2 (bead via-o7k.2) built the mutating tools: §3.2, §3.3, §3.8, the
+drain of a mutation of §5.3 and §6.3's self-target rule; C1 and the
+runtime contract gain nothing but runtime §8's note on queued arguments,
+and `docs/usage.md` the user text. As built: the HMAC key of §3.2 is the
+authority's text (`h_…`) as given; `bound` takes C1's object form `{mode,
+extra_write_dirs?, network?}` and `instructions` the text, sent as C1's
+`{text}`; `deadline_ms` and `force_after_ms` take at most 600,000; a `key`
+given with a plain `cancel` or `close` is `invalid_params` naming `key`
+rather than ignored; a `close` naming a root (the node or another) is
+`out_of_scope`; a plain `cancel` with `wait` has the deadline of §2.2's
+tree `cancel` with `wait`; and an `auto` whose reply is missing names the
+method in flight, `steer` or `resume`, in `outcome_unknown`.
+
 **Rule for every choice below: the smallest mechanism that lets an agent
 delegate through VIA without gaining authority or bounds.** "C1 §n" refers
 to `docs/specs/via-api-v1.md`, "ownership §n" to `docs/specs/ownership.md`.
@@ -117,8 +130,9 @@ a server restart rests on caller-supplied keys (§4.3).
   - other reads and `send`, `delegate`, plain `cancel`, tree `cancel`
     without `wait`, `mailbox` with `ack_through` and no `wait_ms`:
     admission + 30 s;
-  - `close`, and tree `cancel` with `wait`: admission + the request's own
-    `deadline_ms` or `force_after_ms` (C1 defaults when absent) + 30 s.
+  - `close`, and `cancel` with `wait` (plain or tree): admission + the
+    request's own `deadline_ms` or `force_after_ms` (C1 defaults when
+    absent) + 30 s.
   Queue residence, scope reads, connect, `hello`, retries and the reply all
   count against D. D bounds **the caller's answer** only; a drain that
   outlives it and shutdown are §5.3's.
@@ -298,8 +312,8 @@ under a restrictive governing bound is refused `bound_exceeds_parent`,
 instructions, model or handle (ownership §9).
 
 - **Child handle, standalone.** `h_` + base64url, unpadded, of
-  HMAC-SHA-256(authority, `"via-mcp-child\0" + node + "\0" + key`): C1
-  §2's form. The same authority and key give the same handle, so a
+  HMAC-SHA-256(authority, `"via-mcp-child\0" + node + "\0" + key`), keyed
+  by the authority's text: C1 §2's form. The same authority and key give the same handle, so a
   repeated `delegate` sends a byte-identical spawn and replays its receipt
   (C1 P4). The handle is never stored or returned. Like any child handle it
   authorizes the child **and its descendants** (C1 §2); anyone holding the

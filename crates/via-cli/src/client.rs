@@ -57,7 +57,8 @@ fn random_32() -> anyhow::Result<[u8; 32]> {
     Ok(bytes)
 }
 
-fn encode_handle(bytes: &[u8; 32]) -> String {
+/// C1 §2's handle form of 256 bits: `h_` and 43 base64url digits.
+pub(crate) fn encode_handle(bytes: &[u8; 32]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut result = String::from("h_");
     for chunk in bytes.chunks(3) {
@@ -344,7 +345,22 @@ fn reap_with(
         Ok(()) => hand.send(child).err().map(|unsent| unsent.0),
         Err(_) => Some(child),
     };
+    keep_bounded(&mut unreaped, kept);
+}
+
+/// The most daemons [`UNREAPED`] keeps: each `via mcp` start of a daemon
+/// whose waiting thread could not start adds one.
+const UNREAPED_MAX: usize = 64;
+
+/// Adds `kept` to `unreaped`, forgetting the oldest past [`UNREAPED_MAX`]:
+/// a forgotten daemon is never signalled, and once it exits it stays a
+/// zombie until this process exits, as a one-shot CLI's would.
+fn keep_bounded(unreaped: &mut Vec<std::process::Child>, kept: Option<std::process::Child>) {
     unreaped.extend(kept);
+    if unreaped.len() > UNREAPED_MAX {
+        let excess = unreaped.len() - UNREAPED_MAX;
+        unreaped.drain(..excess);
+    }
 }
 
 impl Starting {
@@ -861,5 +877,32 @@ mod tests {
         let second = std::process::Command::new("true").spawn().expect("spawn");
         super::reap(second);
         assert_eq!(state(pid), None, "the first child is reaped");
+    }
+
+    /// Review crit-mcp-m1 r3 (a): the daemons kept unreaped have a hard
+    /// cap; past it the oldest are forgotten. Each child is a `cat` held by
+    /// its stdin pipe, so it lives until dropped.
+    #[test]
+    fn the_unreaped_daemons_kept_are_capped() {
+        let mut unreaped = Vec::new();
+        let mut first = None;
+        for _ in 0..super::UNREAPED_MAX + 3 {
+            let child = std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            first.get_or_insert(child.id());
+            super::keep_bounded(&mut unreaped, Some(child));
+            assert!(unreaped.len() <= super::UNREAPED_MAX, "{}", unreaped.len());
+        }
+        assert_eq!(unreaped.len(), super::UNREAPED_MAX);
+        assert!(
+            unreaped.iter().all(|child| Some(child.id()) != first),
+            "the oldest is forgotten"
+        );
+        for mut child in unreaped {
+            drop(child.stdin.take());
+            child.wait().expect("wait");
+        }
     }
 }

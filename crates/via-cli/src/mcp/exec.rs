@@ -12,17 +12,18 @@ use std::{
     time::Duration,
 };
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::{
     sync::watch,
     time::{Instant, sleep_until},
 };
 
 use super::{
+    child,
     daemon::{self, C1, Failure, Gate, Reply, cancellation},
     output::Out,
     protocol,
-    tools::{Target, Tool},
+    tools::{CancelCall, CloseCall, Mode, SendCall, Target, Tool},
 };
 
 /// Longest bound of one C1 blocking read (§5.1).
@@ -175,6 +176,40 @@ fn out_of_scope(target: &Target, node: &Target) -> Value {
         "the target is outside this server's node and its descendants",
         json!({"target": target.address(), "node": node.address()}),
     )
+}
+
+/// `outcome_unknown` (§4.2): `method` was sent and its reply did not come;
+/// `key` names the request to repeat (absent for plain `cancel` and
+/// `close`, repeated as they were).
+fn outcome_unknown(method: &str, key: Option<&str>) -> Value {
+    let mut data = json!({"method": method});
+    if let Some(key) = key {
+        data["key"] = json!(key);
+    }
+    tool_error(
+        "outcome_unknown",
+        "the request was sent and its reply did not come; repeat the call to learn its outcome",
+        data,
+    )
+}
+
+/// Whether a steer refusal delivered nothing, so that `auto` may queue
+/// (§3.3).
+fn delivered_nothing(error: &Value) -> bool {
+    let data = &error["data"];
+    match data["kind"].as_str() {
+        Some("no_active_turn" | "unsupported_verb") => true,
+        Some("steer_failed") => data["delivery"] == "none",
+        Some(_) | None => false,
+    }
+}
+
+/// What `send` delivers, to whom, and under which key (§3.3).
+struct Delivery {
+    key: String,
+    session: String,
+    prompt: String,
+    handle: String,
 }
 
 /// How a call ends early.
@@ -461,6 +496,55 @@ impl<D: C1> Execution<'_, D> {
         }
     }
 
+    /// A mutation (§5.3): unwatched, so once sent it is drained to its
+    /// reply on cancellation or at D. At D it is `outcome_unknown` once
+    /// sent, `daemon_unreachable` before; a connection lost after sending
+    /// is `outcome_unknown` too.
+    async fn mutate(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<Reply, Stop> {
+        let unknown = outcome_unknown(method, key);
+        let unsent = unreachable(Failure::NoReply, &json!({}));
+        match self
+            .send(method, params, false, unknown.clone(), Some(unsent))
+            .await?
+        {
+            Sent::Reply(reply) => Ok(reply),
+            Sent::Failed(Failure::Lost) => Err(Stop::Error(unknown)),
+            Sent::Failed(failure) => Err(Stop::Error(unreachable(failure, &json!({})))),
+        }
+    }
+
+    /// The handle the server presents (§6.1).
+    fn handle(&self) -> Result<String, Stop> {
+        match &self.ctx.authority {
+            Authority::Handle(handle) => Ok(handle.clone()),
+            Authority::Unusable(reason) => Err(Stop::Error(not_authorized(reason))),
+        }
+    }
+
+    /// §6.3 for a mutation: a strict descendant of the node; the node
+    /// itself only where `node_allowed` (a tree `cancel`).
+    async fn mutation_scope(
+        &mut self,
+        facts: &Facts,
+        target: &Target,
+        node_allowed: bool,
+    ) -> Result<(), Stop> {
+        let node = &self.ctx.node;
+        let own = match node {
+            Target::Root(root) => *target == Target::Root(root.clone()),
+            Target::Session(own) | Target::Turn(own, _) => target.session() == Some(own.as_str()),
+        };
+        if (own && !node_allowed) || (!own && matches!(target, Target::Root(_))) {
+            return Err(Stop::Error(out_of_scope(target, node)));
+        }
+        self.scope(facts, target).await
+    }
+
     /// The authority and the guard's marker rule, then the node's tree
     /// position (§1), read once.
     async fn authorize(&mut self) -> Result<Facts, Stop> {
@@ -695,7 +779,167 @@ impl<D: C1> Execution<'_, D> {
                 wait_ms,
                 ack_through,
             } => self.mailbox(after, limit, wait_ms, ack_through).await,
+            Tool::Delegate { key, spawn } => self.delegate(key, spawn).await,
+            Tool::Send(send) => self.send_tool(&facts, send).await,
+            Tool::Cancel(cancel) => self.cancel(&facts, cancel).await,
+            Tool::Close(close) => self.close(&facts, close).await,
         }
+    }
+
+    /// `send` (§3.3) to a strict descendant.
+    async fn send_tool(&mut self, facts: &Facts, send: SendCall) -> Result<Value, Stop> {
+        self.mutation_scope(facts, &send.session, false).await?;
+        let delivery = Delivery {
+            key: send.key,
+            session: send.session.address(),
+            prompt: send.prompt,
+            handle: self.handle()?,
+        };
+        self.deliver(&delivery, send.mode, send.expect_turn, send.turn)
+            .await
+    }
+
+    /// `cancel` (§3.8): a tree cancel may name the node; a plain one never
+    /// the node's own turn.
+    async fn cancel(&mut self, facts: &Facts, cancel: CancelCall) -> Result<Value, Stop> {
+        self.mutation_scope(facts, &cancel.target, cancel.tree)
+            .await?;
+        let mut params = match &cancel.target {
+            Target::Turn(session, turn) => json!({"session": session, "turn": turn}),
+            Target::Root(root) => json!({"root": root, "tree": true}),
+            Target::Session(session) => json!({"session": session, "tree": true}),
+        };
+        params["force_after_ms"] = json!(cancel.force_after_ms);
+        params["wait"] = json!(cancel.wait.then_some(true));
+        self.keyed("cancel", params, cancel.key).await
+    }
+
+    /// `close` (§3.8) of a strict descendant.
+    async fn close(&mut self, facts: &Facts, close: CloseCall) -> Result<Value, Stop> {
+        self.mutation_scope(facts, &close.session, false).await?;
+        let params = json!({"session": close.session.address(), "mode": close.mode,
+            "deadline_ms": close.deadline_ms, "tree": close.tree.then_some(true)});
+        self.keyed("close", params, close.key).await
+    }
+
+    /// A `cancel`'s or `close`'s request with the handle, and `key` as its
+    /// `op_key` when given (a tree operation); absent members (`null`)
+    /// left out.
+    async fn keyed(
+        &mut self,
+        method: &'static str,
+        mut params: Value,
+        key: Option<String>,
+    ) -> Result<Value, Stop> {
+        params["handle"] = json!(self.handle()?);
+        if let Some(key) = &key {
+            params["op_key"] = json!(key);
+        }
+        if let Some(params) = params.as_object_mut() {
+            params.retain(|_, value| !value.is_null());
+        }
+        self.answered(method, params, key.as_deref()).await
+    }
+
+    /// `send` (§3.3) in its mode.
+    async fn deliver(
+        &mut self,
+        delivery: &Delivery,
+        mode: Mode,
+        expect_turn: Option<u64>,
+        turn: Map<String, Value>,
+    ) -> Result<Value, Stop> {
+        match mode {
+            Mode::Queue => self.queue(delivery, turn).await,
+            Mode::Steer => match self.steer(delivery, expect_turn).await? {
+                Ok(steered) => Ok(steered),
+                Err(error) => Err(Stop::Error(c1_error(&error))),
+            },
+            // The keyed steer first; the keyed resume only after a refusal
+            // that delivered nothing. A repeat replays the stored steer
+            // outcome, then the stored receipt.
+            Mode::Auto => match self.steer(delivery, None).await? {
+                Ok(steered) => Ok(steered),
+                Err(error) if delivered_nothing(&error) => self.queue(delivery, turn).await,
+                Err(error) => Err(Stop::Error(c1_error(&error))),
+            },
+        }
+    }
+
+    /// A mutation whose result is C1's, as it is.
+    async fn answered(
+        &mut self,
+        method: &'static str,
+        params: Value,
+        key: Option<&str>,
+    ) -> Result<Value, Stop> {
+        self.mutate(method, params, key)
+            .await?
+            .map_err(|error| Stop::Error(c1_error(&error)))
+    }
+
+    /// `delegate` (§3.2): `spawn` under the node with the derived child
+    /// handle, which appears in no output, log or error.
+    async fn delegate(&mut self, key: String, spawn: Map<String, Value>) -> Result<Value, Stop> {
+        let authority = self.handle()?;
+        let node = self.ctx.node.address();
+        let mut params = spawn;
+        params.insert(
+            "handle".to_owned(),
+            json!(child::handle(&authority, &node, &key)),
+        );
+        params.insert("parent".to_owned(), json!(node));
+        params.insert("parent_handle".to_owned(), json!(authority));
+        params.insert("idempotency_key".to_owned(), json!(key));
+        let receipt = self
+            .answered("spawn", Value::Object(params), Some(&key))
+            .await?;
+        Ok(json!({
+            "session": receipt["session_id"], "turn": receipt["turn"], "state": receipt["state"],
+            "parent": receipt["parent"], "root": receipt["root"], "depth": receipt["depth"],
+            "route": receipt["route"], "effective": receipt["effective"],
+            "warnings": receipt["warnings"], "key": key,
+        }))
+    }
+
+    /// `send`'s `queue` (§3.3): the keyed `resume`, `op_key` = key + `/q`.
+    async fn queue(
+        &mut self,
+        delivery: &Delivery,
+        turn: Map<String, Value>,
+    ) -> Result<Value, Stop> {
+        let mut params = turn;
+        params.insert("session".to_owned(), json!(delivery.session));
+        params.insert("handle".to_owned(), json!(delivery.handle));
+        params.insert("prompt".to_owned(), json!(delivery.prompt));
+        params.insert("op_key".to_owned(), json!(format!("{}/q", delivery.key)));
+        let receipt = self
+            .answered("resume", Value::Object(params), Some(&delivery.key))
+            .await?;
+        Ok(json!({
+            "delivered_as": "queued", "turn": receipt["turn"], "state": receipt["state"],
+            "queue_position": receipt["queue_position"], "effective": receipt["effective"],
+            "warnings": receipt["warnings"], "key": delivery.key,
+        }))
+    }
+
+    /// `send`'s keyed `steer` (§3.3), `op_key` = key + `/s`: the result, or
+    /// C1's refusal for the caller to judge.
+    async fn steer(
+        &mut self,
+        delivery: &Delivery,
+        expect_turn: Option<u64>,
+    ) -> Result<Result<Value, Value>, Stop> {
+        let mut params = json!({"session": delivery.session, "handle": delivery.handle,
+            "text": delivery.prompt, "op_key": format!("{}/s", delivery.key)});
+        if let Some(turn) = expect_turn {
+            params["expect_turn"] = json!(turn);
+        }
+        let reply = self.mutate("steer", params, Some(&delivery.key)).await?;
+        Ok(reply.map(|steered| {
+            json!({"delivered_as": "steered", "turn": steered["turn"],
+                "delivery": steered["delivery"], "key": delivery.key})
+        }))
     }
 
     async fn capabilities(
