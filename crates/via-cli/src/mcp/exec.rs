@@ -3,7 +3,14 @@
 //! call's deadline and the drain of a request the daemon does not watch,
 //! the blocking-read loop with progress, and the result.
 
-use std::{pin::pin, sync::Mutex, time::Duration};
+use std::{
+    pin::pin,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -379,12 +386,16 @@ impl<D: C1> Execution<'_, D> {
     /// the reply is first seen at D. Either way the request is awaited to
     /// its end: at once, unless an exchange the daemon does not watch is in
     /// flight, which drains to its reply (§5.3); then the call ends.
+    /// `unsent`, when given, is the answer at D instead of `at_deadline`
+    /// while `method` itself was not yet sent (a mutation that is known
+    /// not to have been asked for).
     async fn send(
         &mut self,
         method: &'static str,
         params: Value,
         watched: bool,
         at_deadline: Value,
+        unsent: Option<Value>,
     ) -> Result<Sent, Stop> {
         // The server loop sets cancellation in this task, between polls, so
         // it cannot change from here until the request was first polled.
@@ -392,15 +403,23 @@ impl<D: C1> Execution<'_, D> {
             return Err(Stop::Ended);
         }
         let deadline = self.call.deadline;
+        let submitted = AtomicBool::new(false);
+        let at_d = |submitted: &AtomicBool| {
+            if submitted.load(Ordering::Acquire) {
+                &at_deadline
+            } else {
+                unsent.as_ref().unwrap_or(&at_deadline)
+            }
+        };
         if Instant::now() >= deadline {
-            return Err(self.at_deadline(&at_deadline));
+            return Err(self.at_deadline(at_d(&submitted)));
         }
         self.method = method;
         let gate = Gate {
             deadline,
             cancelled: self.reply.cancelled.clone(),
         };
-        let request = daemon::request(&self.ctx.daemon, method, params, watched, gate);
+        let request = daemon::request(&self.ctx.daemon, method, params, watched, gate, &submitted);
         let mut request = pin!(request);
         let mut cancelled = self.reply.cancelled.clone();
         // The request is polled before D's timer, so it has started before
@@ -416,13 +435,13 @@ impl<D: C1> Execution<'_, D> {
                 // A reply first seen at D loses to D (§5.1); a failure keeps
                 // its own reason (`no_socket` at D).
                 Ok(_) | Err(Failure::Stopped) if Instant::now() >= deadline => {
-                    Err(self.at_deadline(&at_deadline))
+                    Err(self.at_deadline(at_d(&submitted)))
                 }
                 Ok(reply) => Ok(Sent::Reply(reply)),
                 Err(failure) => Ok(Sent::Failed(failure)),
             },
             () = sleep_until(deadline) => {
-                let stop = self.at_deadline(&at_deadline);
+                let stop = self.at_deadline(at_d(&submitted));
                 drop(request.await);
                 Err(stop)
             }
@@ -432,7 +451,7 @@ impl<D: C1> Execution<'_, D> {
     /// A read that is not a blocking step: its result, or the tool error.
     async fn read(&mut self, method: &'static str, params: Value) -> Result<Value, Stop> {
         let at_deadline = unreachable(Failure::NoReply, &json!({}));
-        match self.send(method, params, false, at_deadline).await? {
+        match self.send(method, params, false, at_deadline, None).await? {
             Sent::Reply(Ok(result)) => Ok(result),
             Sent::Reply(Err(error)) => Err(Stop::Error(c1_error(&error))),
             Sent::Failed(failure) => Err(Stop::Error(unreachable(failure, &json!({})))),
@@ -574,7 +593,7 @@ impl<D: C1> Execution<'_, D> {
                 .map_or_else(|| unreachable(Failure::NoReply, extra), ok);
             let watched = step.watched(bound_ms);
             match self
-                .send(method, step.params(bound_ms), watched, at_deadline)
+                .send(method, step.params(bound_ms), watched, at_deadline, None)
                 .await?
             {
                 Sent::Reply(reply) => match step.judge(reply) {
@@ -770,8 +789,10 @@ impl<D: C1> Execution<'_, D> {
                 "the acknowledgement was sent and no reply came; repeating it is safe",
                 json!({"method": "mailbox/ack"}),
             );
+            // At D before the ack was sent: nothing was asked (§4.2).
+            let unsent = unreachable(Failure::NoReply, &json!({}));
             match self
-                .send("mailbox/ack", params, false, unknown.clone())
+                .send("mailbox/ack", params, false, unknown.clone(), Some(unsent))
                 .await?
             {
                 Sent::Reply(Ok(acked)) => extra = json!({"acked_through": acked["acked_through"]}),

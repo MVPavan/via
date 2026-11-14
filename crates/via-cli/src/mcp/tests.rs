@@ -24,7 +24,7 @@ use tokio::{
 
 use super::{
     End,
-    daemon::{Attempt, C1, Failure, Gate, Reply, until_hello},
+    daemon::{Attempt, C1, Failure, Gate, Opened, Reply, until_hello},
     exec::{Authority, Context},
     frame::{self, Frame},
     guard,
@@ -99,6 +99,10 @@ struct Fake {
     requests: mpsc::Sender<Request>,
     live: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    /// Every `open`.
+    opens: Arc<AtomicUsize>,
+    /// How many more `open`s find a version-mismatched daemon.
+    mismatched: AtomicUsize,
     store_check: bool,
 }
 
@@ -116,13 +120,26 @@ impl Drop for Live {
 impl C1 for Fake {
     type Connection = Live;
 
-    fn open(
-        &self,
-        _gate: &Gate,
-    ) -> impl Future<Output = Result<Result<Live, Value>, Failure>> + Send {
+    fn open(&self, _by: Instant) -> impl Future<Output = Result<Opened<Live>, Failure>> + Send {
+        self.opens.fetch_add(1, Ordering::SeqCst);
         let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
-        std::future::ready(Ok(Ok(Live(Arc::clone(&self.live)))))
+        let live = Live(Arc::clone(&self.live));
+        let mismatched = self
+            .mismatched
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok();
+        std::future::ready(Ok(if mismatched {
+            Opened::Mismatched(live, c1_error("version_mismatch", json!({})))
+        } else {
+            Opened::Ready(live)
+        }))
+    }
+
+    fn gone(&self, _by: Instant) -> impl Future<Output = Result<(), Failure>> + Send {
+        std::future::ready(Ok(()))
     }
 
     fn exchange(
@@ -171,26 +188,43 @@ struct Session {
     daemon: mpsc::Receiver<Request>,
     server: JoinHandle<i32>,
     peak: Arc<AtomicUsize>,
+    /// Every connection the server opened.
+    opens: Arc<AtomicUsize>,
     started: Instant,
 }
 
 /// The scripted daemon's two ends and the context over it.
-fn context(
+/// The scripted daemon's context, its request end, and its connection
+/// counters: the peak open at once, and every `open`.
+type Parts = (
+    Arc<Context<Fake>>,
+    mpsc::Receiver<Request>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+);
+
+fn context(node: &str, authority: Authority, marked: bool, store_check: bool) -> Parts {
+    context_with(node, authority, marked, store_check, 0)
+}
+
+/// [`context`] whose first `mismatched` opens find a version-mismatched
+/// daemon on this Store.
+fn context_with(
     node: &str,
     authority: Authority,
     marked: bool,
     store_check: bool,
-) -> (
-    Arc<Context<Fake>>,
-    mpsc::Receiver<Request>,
-    Arc<AtomicUsize>,
-) {
+    mismatched: usize,
+) -> Parts {
     let (requests, daemon) = mpsc::channel(64);
     let peak = Arc::new(AtomicUsize::new(0));
+    let opens = Arc::new(AtomicUsize::new(0));
     let fake = Fake {
         requests,
         live: Arc::new(AtomicUsize::new(0)),
         peak: Arc::clone(&peak),
+        opens: Arc::clone(&opens),
+        mismatched: AtomicUsize::new(mismatched),
         store_check,
     };
     let node = parse_target(node).expect("node");
@@ -198,6 +232,7 @@ fn context(
         Arc::new(Context::new(fake, node, authority, marked)),
         daemon,
         peak,
+        opens,
     )
 }
 
@@ -230,6 +265,19 @@ fn start_io(
     )
 }
 
+/// A session whose scripted daemon's first `mismatched` opens find a
+/// version-mismatched daemon on this Store.
+fn start_mismatched(mismatched: usize) -> Session {
+    let parts = context_with(
+        ROOT,
+        Authority::Handle(HANDLE.to_owned()),
+        false,
+        false,
+        mismatched,
+    );
+    served(parts, limits(), 64 * 1024 * 1024, 1024 * 1024)
+}
+
 /// A session whose scripted daemon is Store-checked on each connection.
 fn start_checked(node: &str) -> Session {
     let parts = context(node, Authority::Handle(HANDLE.to_owned()), false, true);
@@ -237,11 +285,7 @@ fn start_checked(node: &str) -> Session {
 }
 
 fn served(
-    (context, daemon, peak): (
-        Arc<Context<Fake>>,
-        mpsc::Receiver<Request>,
-        Arc<AtomicUsize>,
-    ),
+    (context, daemon, peak, opens): Parts,
     limits: frame::Limits,
     stdout: usize,
     stderr: usize,
@@ -257,6 +301,7 @@ fn served(
         daemon,
         server,
         peak,
+        opens,
         started: Instant::now(),
     }
 }
@@ -279,7 +324,7 @@ struct Injected {
 }
 
 fn start_injected(node: &str) -> Injected {
-    let (context, daemon, _) = context(node, Authority::Handle(HANDLE.to_owned()), false, false);
+    let (context, daemon, _, _) = context(node, Authority::Handle(HANDLE.to_owned()), false, false);
     let (frames, frames_rx) = mpsc::channel(100_000);
     let (out, writers) = Out::new();
     let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
@@ -868,6 +913,107 @@ async fn mcp_output_a_reply_ready_together_with_d_loses_to_d() {
     assert_eq!(admitted.elapsed(), Duration::from_secs(30));
     assert_eq!(error_kind(&reply), "daemon_unreachable");
     assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_reply");
+}
+
+// ------------------------------------------- the restart's daemon/stop
+
+/// Call 1, `status`, on a server whose first connection finds a
+/// mismatched daemon: its `daemon/stop`, held by the test.
+async fn held_stop(session: &mut Session) -> Request {
+    session.init().await;
+    session.call(1, "status", json!({})).await;
+    let stop = session.request().await;
+    assert_eq!(stop.method, "daemon/stop");
+    assert_eq!(stop.params, json!({"drain": false, "force": false}));
+    stop
+}
+
+/// After call 1's stop, held, was cancelled or passed D: call 2 queued and
+/// a ping barrier; the stop still drains with nothing else sent; once it
+/// replies, call 1 makes no new connection, and call 2 runs on the
+/// replacement daemon.
+async fn stop_drains_then_call_2(session: &mut Session, stop: Request) {
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9, "no answer to call 1");
+    assert!(!stop.closed(), "the stop drains");
+    assert!(!session.requested(), "nothing more while it drains");
+    stop.ok(json!({"stopping": true}));
+    session.node_facts().await;
+    session.request().await.ok(root_status());
+    assert_eq!(session.reply().await["id"], 2);
+    assert_eq!(
+        session.opens.load(Ordering::SeqCst),
+        3,
+        "call 1's one, never reconnected; call 2's node and status reads"
+    );
+    assert_eq!(session.peak.load(Ordering::SeqCst), 1, "one connection");
+}
+
+/// N6 (round 3): a call cancelled while the restart's `daemon/stop` is in
+/// flight: the stop, a mutation the daemon does not watch, drains on its
+/// connection, and the call does not reconnect.
+#[tokio::test(start_paused = true)]
+async fn mcp_restart_a_cancelled_call_drains_its_daemon_stop_and_does_not_reconnect() {
+    let mut session = start_mismatched(1);
+    let stop = held_stop(&mut session).await;
+    session.cancel(1).await;
+    stop_drains_then_call_2(&mut session, stop).await;
+}
+
+/// N6 (round 3): a `daemon/stop` held past D: the call is answered at D,
+/// the stop drains, and after it the call does not reconnect.
+#[tokio::test(start_paused = true)]
+async fn mcp_restart_a_daemon_stop_held_past_d_drains_and_does_not_reconnect() {
+    let mut session = start_mismatched(1);
+    let admitted = Instant::now();
+    let stop = held_stop(&mut session).await;
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "daemon_unreachable");
+    stop_drains_then_call_2(&mut session, stop).await;
+}
+
+/// The CLI's restart rule, now in the driver: a mismatched daemon on this
+/// Store is stopped and replaced once; a second mismatch is passed on.
+#[tokio::test(start_paused = true)]
+async fn mcp_restart_a_mismatched_daemon_is_stopped_and_replaced_once() {
+    let mut session = start_mismatched(1);
+    let stop = held_stop(&mut session).await;
+    stop.ok(json!({"stopping": true}));
+    session.node_facts().await;
+    session.request().await.ok(root_status());
+    let reply = session.reply().await;
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    // The mismatched one, its replacement (the node read), the status read.
+    assert_eq!(session.opens.load(Ordering::SeqCst), 3);
+    let mut twice = start_mismatched(2);
+    let stop = held_stop(&mut twice).await;
+    stop.ok(json!({"stopping": true}));
+    let reply = twice.reply().await;
+    assert_eq!(error_kind(&reply), "version_mismatch");
+    assert!(!twice.requested(), "no second stop");
+}
+
+/// N5 (round 3): an acknowledging `mailbox` whose ack connection's Store
+/// check is held through D is answered `daemon_unreachable`, not
+/// `outcome_unknown`: the ack was never sent, and after the check drains
+/// it never is.
+#[tokio::test(start_paused = true)]
+async fn mcp_store_check_of_an_ack_held_through_d_is_not_outcome_unknown() {
+    let mut session = start_checked(ROOT);
+    session.init().await;
+    session.call(1, "mailbox", json!({"ack_through":3})).await;
+    let admitted = Instant::now();
+    store_check(&mut session).await.ok(own_store());
+    session.node_facts().await;
+    let held = store_check(&mut session).await;
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "daemon_unreachable", "{reply}");
+    assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_reply");
+    drains_then_call_2(&mut session, held).await;
 }
 
 // ------------------------------------------------------ stdout's writer
@@ -2353,8 +2499,15 @@ async fn mcp_guard_runs_after_a_mismatched_hello_before_any_restart_traffic() {
         Ok(std::process::id()),
         Err(io::ErrorKind::NotFound),
     )]);
-    let result =
-        super::daemon::request(&daemon.socket(table), "status", json!({}), false, gate()).await;
+    let result = super::daemon::request(
+        &daemon.socket(table),
+        "status",
+        json!({}),
+        false,
+        gate(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
     assert_eq!(result.err(), Some(Failure::UnderVia));
     assert_eq!(
         daemon.methods(),
@@ -2374,7 +2527,15 @@ async fn mcp_daemon_a_daemon_on_another_store_gets_no_request() {
         _ => json!({"result":{"store_path":elsewhere}}),
     });
     let socket = daemon.socket(Table(vec![]));
-    let result = super::daemon::request(&socket, "status", json!({}), false, gate()).await;
+    let result = super::daemon::request(
+        &socket,
+        "status",
+        json!({}),
+        false,
+        gate(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
     assert_eq!(result.err(), Some(Failure::OtherStore));
     assert_eq!(daemon.methods(), ["hello", "daemon/status"]);
     // A daemon on this server's Store is served.
@@ -2384,7 +2545,15 @@ async fn mcp_daemon_a_daemon_on_another_store_gets_no_request() {
         _ => json!({"result":{"ok":true}}),
     });
     let socket = same.socket(Table(vec![]));
-    let result = super::daemon::request(&socket, "status", json!({}), false, gate()).await;
+    let result = super::daemon::request(
+        &socket,
+        "status",
+        json!({}),
+        false,
+        gate(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .await;
     assert_eq!(result, Ok(Ok(json!({"ok":true}))));
     assert_eq!(same.methods(), ["hello", "daemon/status", "status"]);
 }
@@ -2448,6 +2617,7 @@ fn served_by(daemon: &ScriptedSocket) -> Session {
         daemon: idle,
         server,
         peak: Arc::new(AtomicUsize::new(0)),
+        opens: Arc::new(AtomicUsize::new(0)),
         started: Instant::now(),
     }
 }

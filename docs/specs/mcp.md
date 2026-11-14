@@ -18,7 +18,8 @@ request line, which is never less than its arguments. Its first review
 (rv-mcp-m1) added §2.1's output rule, §2.3's Store check and
 `daemon_unreachable` reason `other_store`, and §5.3's ordering rules;
 round 2 made the Store check an exchange of its own with the gate before
-every exchange (§2.3), and fixed §2.1's and §5.3's stdout rules (exact
+every exchange (§2.3); round 3 drained the restart's `daemon/stop` too and
+answers an unsent mutation at D `daemon_unreachable` (§3.6, §5.3), and fixed §2.1's and §5.3's stdout rules (exact
 bounds, writer failure, cancellation up to the first accepted byte).
 
 **Rule for every choice below: the smallest mechanism that lets an agent
@@ -147,10 +148,12 @@ a server restart rests on caller-supplied keys (§4.3).
   connection. The Store check is an exchange of its own: a read the
   daemon does not watch, so once sent it is drained to its reply on
   cancellation or at D like any unwatched read (§5.3), whatever the
-  requested method is. Before each exchange of a call (a mismatched
-  daemon's `daemon/stop`, the Store check, the requested method) the
+  requested method is. So is a mismatched daemon's `daemon/stop`: a
+  mutation the daemon does not watch, drained to its reply once sent.
+  Before each exchange of a call (`daemon/stop`, the Store check, the
+  requested method), and before reconnecting after a restart's stop, the
   server checks the call's cancellation and D: after either, nothing more
-  is sent.
+  is sent and no connection is opened.
 - **Refused connections.** A connection closed before the `hello` reply
   (no free socket slot, or a stopping daemon) is retried with backoff
   (100 ms doubling to 2 s) while D allows, then answered
@@ -359,9 +362,11 @@ the acknowledgement consumes it: the page loop ends at P = admission +
 `wait_ms`. The answer deadline is D = max(P, admission + 30 s), so the
 ack keeps a mutation's 30 s under a short `wait_ms`. If the ack's reply
 arrives at or after P, one page read with `wait_ms: 0` follows, within D.
-An ack refusal ends the call with that error and no page read; an ack with
-no reply before D is `outcome_unknown` (`method: "mailbox/ack"`; repeating
-it is safe, the cursor only moves forward).
+An ack refusal ends the call with that error and no page read; an ack
+sent with no reply before D is `outcome_unknown` (`method: "mailbox/ack"`;
+repeating it is safe, the cursor only moves forward). At D before the ack
+was sent (its connection still in `hello`, a restart or the Store check,
+§2.3) nothing was asked, and the call is `daemon_unreachable`.
 
 ### 3.7 `events`
 
@@ -533,7 +538,8 @@ with `tree`.
 
 **D and a drain are separate.** D bounds the caller's answer (§2.2): when
 it passes during a running call, the call is answered at once
-(`outcome_unknown` for a mutation, §5.1's table for a read) and its
+(`outcome_unknown` for a mutation that was sent, `daemon_unreachable` for
+one not yet sent, §5.1's table for a read) and its
 request is handled as for a cancellation. A reply first seen at D loses to
 D; a transport failure seen at D keeps its own reason (`no_socket`). No
 exchange is started at or after D: a Store check that replies at D is

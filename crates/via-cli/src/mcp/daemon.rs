@@ -4,7 +4,11 @@
 //! within the call's deadline. [`request`] runs one request's exchanges and
 //! checks the call's [`Gate`] between them (§5.3).
 
-use std::{io, time::Duration};
+use std::{
+    io,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use serde_json::{Value, json};
 use tokio::{
@@ -79,6 +83,17 @@ pub(super) async fn cancellation(cancelled: &mut watch::Receiver<bool>) {
     }
 }
 
+/// What `open` gave.
+pub(super) enum Opened<C> {
+    /// `hello` answered: the connection, for the Store check and request.
+    Ready(C),
+    /// A C1 error from `hello`, passed on.
+    Refused(Value),
+    /// A version-mismatched daemon on this Store (the CLI's restart rule,
+    /// runtime design §6.2): its connection, and `hello`'s error.
+    Mismatched(C, Value),
+}
+
 /// The seam between a call and the daemon: connections and the exchanges
 /// on them. An exchange has no timer of the transport's: a caller that
 /// keeps awaiting it drains the reply, and one that drops it closes the
@@ -86,14 +101,12 @@ pub(super) async fn cancellation(cancelled: &mut watch::Receiver<bool>) {
 pub(super) trait C1: Send + Sync + 'static {
     type Connection: Send;
 
-    /// Connect, `hello`, the guard and, as the CLI, auto-start and the
-    /// version-mismatch restart; within `gate`'s D. A C1 error from
-    /// `hello` is passed on. Safe to drop: nothing but `hello` (and the
-    /// restart's `daemon/stop`, sent only while `gate` is open) is asked.
+    /// Connect, `hello` and the guard, auto-starting as the CLI; within
+    /// `by`. Safe to drop: nothing but `hello` is asked.
     fn open(
         &self,
-        gate: &Gate,
-    ) -> impl Future<Output = Result<Result<Self::Connection, Value>, Failure>> + Send;
+        by: Instant,
+    ) -> impl Future<Output = Result<Opened<Self::Connection>, Failure>> + Send;
 
     /// One request on `connection` and its reply.
     fn exchange(
@@ -103,6 +116,11 @@ pub(super) trait C1: Send + Sync + 'static {
         params: Value,
     ) -> impl Future<Output = Result<Reply, Failure>> + Send;
 
+    /// After a mismatched daemon agreed to stop: resolves once it is gone,
+    /// so that the next `open` starts this binary's; within `by`. Safe to
+    /// drop.
+    fn gone(&self, by: Instant) -> impl Future<Output = Result<(), Failure>> + Send;
+
     /// Whether each connection's daemon is checked to use this server's
     /// Store (`daemon/status` after `hello`, §2.3).
     fn checks_store(&self) -> bool;
@@ -111,26 +129,57 @@ pub(super) trait C1: Send + Sync + 'static {
     fn same_store(&self, status: &Value) -> bool;
 }
 
-/// One C1 request on a connection of its own (§2.3, §5.3), its
-/// exchanges in order: `open`; the Store check, a read the daemon does not
-/// watch; then `method`. Before the Store check and before `method`, a
-/// closed `gate` ends the request ([`Failure::Stopped`]) with nothing more
-/// sent. While `open` runs, or a `watched` method's exchange, a gate that
-/// closes closes the connection at once; any other exchange, once sent, is
-/// drained to its reply whatever happens to the call.
+/// One C1 request (§2.3, §5.3), its exchanges in order: `open`; once, for a
+/// mismatched daemon on this Store, `daemon/stop` and a fresh `open`; the
+/// Store check; then `method`. Before every exchange, and before the fresh
+/// `open`, a closed `gate` ends the request ([`Failure::Stopped`]) with
+/// nothing more sent. While `open` or `gone` runs, or a `watched` method's
+/// exchange, a gate that closes closes the connection at once; any other
+/// exchange (`daemon/stop`, the Store check, an unwatched method), once
+/// sent, is drained to its reply whatever happens to the call.
+/// `submitted` is set as `method` is sent: before that, the daemon has been
+/// asked nothing the call requested.
 pub(super) async fn request<D: C1>(
     daemon: &D,
     method: &'static str,
     params: Value,
     watched: bool,
     gate: Gate,
+    submitted: &AtomicBool,
 ) -> Result<Reply, Failure> {
-    let Some(opened) = gate.unless_stopped(daemon.open(&gate)).await else {
-        return Err(Failure::Stopped);
-    };
-    let mut connection = match opened? {
-        Ok(connection) => connection,
-        Err(error) => return Ok(Err(error)),
+    let mut restarted = false;
+    let mut connection = loop {
+        let Some(opened) = gate.unless_stopped(daemon.open(gate.deadline)).await else {
+            return Err(Failure::Stopped);
+        };
+        match opened? {
+            Opened::Ready(connection) => break connection,
+            Opened::Refused(error) => return Ok(Err(error)),
+            Opened::Mismatched(_, error) if restarted => return Ok(Err(error)),
+            Opened::Mismatched(mut connection, error) => {
+                if gate.closed() {
+                    return Err(Failure::Stopped);
+                }
+                // Stop the idle mismatched daemon, then start this
+                // binary's once. Unwatched: drained to its reply (§5.3).
+                let stop = json!({"drain": false, "force": false});
+                match daemon.exchange(&mut connection, "daemon/stop", stop).await {
+                    Ok(Ok(reply)) if reply["stopping"] == true => {}
+                    Ok(Ok(_)) => return Ok(Err(error)),
+                    Ok(Err(refusal)) => return Ok(Err(refusal)),
+                    Err(_) => return Err(Failure::NoReply),
+                }
+                drop(connection);
+                if gate.closed() {
+                    return Err(Failure::Stopped);
+                }
+                let Some(gone) = gate.unless_stopped(daemon.gone(gate.deadline)).await else {
+                    return Err(Failure::Stopped);
+                };
+                gone?;
+                restarted = true;
+            }
+        }
     };
     if daemon.checks_store() {
         if gate.closed() {
@@ -150,6 +199,7 @@ pub(super) async fn request<D: C1>(
     if gate.closed() {
         return Err(Failure::Stopped);
     }
+    submitted.store(true, Ordering::Release);
     let exchange = daemon.exchange(&mut connection, method, params);
     if watched {
         gate.unless_stopped(exchange)
@@ -257,71 +307,40 @@ impl Socket {
         }
     }
 
-    /// A connection whose `hello` succeeded, or the error to pass on.
-    /// After every `hello`, before anything else is sent, the guard (§2.4)
-    /// runs with the daemon's pid (`hello`'s `daemon_pid`, else the socket
-    /// peer's). Auto-starts as the CLI; a version-mismatched daemon on this
-    /// Store is stopped while idle, unless `gate` closed, and replaced once.
-    async fn connect(&self, gate: &Gate) -> Result<Result<Connection, Value>, Failure> {
-        let by = gate.deadline;
+    /// What one `open` gave. After every `hello`, before anything else is
+    /// sent, the guard (§2.4) runs with the daemon's pid (`hello`'s
+    /// `daemon_pid`, else the socket peer's). Auto-starts as the CLI.
+    async fn connect(&self, by: Instant) -> Result<Opened<Connection>, Failure> {
         if self.paths.runtime.exists() && crate::server::validate_dir(&self.paths.runtime).is_err()
         {
             return Err(Failure::NoDaemon);
         }
         let mut starter = Starter::new();
-        let mut restarted = false;
-        loop {
-            let (mut stream, hello, peer) = until_hello(
-                by,
-                || self.attempt(by),
-                || starter.check().is_ok() && starter.advance(&self.paths).is_ok(),
-            )
-            .await?;
-            starter.ready();
-            let daemon_pid = hello["result"]["daemon_pid"]
-                .as_u64()
-                .and_then(|pid| u32::try_from(pid).ok())
-                .or(peer);
-            if self.guard.refuses(daemon_pid) {
-                return Err(Failure::UnderVia);
-            }
-            let Some(error) = hello.get("error") else {
-                return Ok(Ok(Connection { stream, next: 2 }));
-            };
-            let store = error["data"]["store_path"].as_str().unwrap_or_default();
-            if restarted
-                || error["data"]["kind"] != "version_mismatch"
-                || !client::same_store(&self.paths.state.join("store.sqlite3"), store)
-                    .unwrap_or(false)
-            {
-                return Ok(Err(error.clone()));
-            }
-            // The CLI's rule (runtime design §6.2): stop the idle
-            // mismatched daemon, then start this binary's once.
-            if gate.closed() {
-                return Err(Failure::Stopped);
-            }
-            let stop = json!({"drain": false, "force": false});
-            let stopped = timeout_at(by, exchange(&mut stream, 2, "daemon/stop", &stop)).await;
-            match stopped {
-                Ok(Ok(reply)) if reply["result"]["stopping"] == true => {}
-                Ok(Ok(reply)) => {
-                    return Ok(Err(reply
-                        .get("error")
-                        .cloned()
-                        .unwrap_or_else(|| error.clone())));
-                }
-                Ok(Err(_)) | Err(_) => return Err(Failure::NoReply),
-            }
-            drop(stream);
-            let socket = self.paths.runtime.join("via.sock");
-            while socket.exists() {
-                if Instant::now() >= by {
-                    return Err(Failure::NoReply);
-                }
-                sleep_until((Instant::now() + STARTING_POLL).min(by)).await;
-            }
-            restarted = true;
+        let (stream, hello, peer) = until_hello(
+            by,
+            || self.attempt(by),
+            || starter.check().is_ok() && starter.advance(&self.paths).is_ok(),
+        )
+        .await?;
+        starter.ready();
+        let daemon_pid = hello["result"]["daemon_pid"]
+            .as_u64()
+            .and_then(|pid| u32::try_from(pid).ok())
+            .or(peer);
+        if self.guard.refuses(daemon_pid) {
+            return Err(Failure::UnderVia);
+        }
+        let connection = Connection { stream, next: 2 };
+        let Some(error) = hello.get("error") else {
+            return Ok(Opened::Ready(connection));
+        };
+        let store = error["data"]["store_path"].as_str().unwrap_or_default();
+        if error["data"]["kind"] == "version_mismatch"
+            && client::same_store(&self.paths.state.join("store.sqlite3"), store).unwrap_or(false)
+        {
+            Ok(Opened::Mismatched(connection, error.clone()))
+        } else {
+            Ok(Opened::Refused(error.clone()))
         }
     }
 }
@@ -335,8 +354,8 @@ pub(super) struct Connection {
 impl C1 for Socket {
     type Connection = Connection;
 
-    async fn open(&self, gate: &Gate) -> Result<Result<Connection, Value>, Failure> {
-        self.connect(gate).await
+    async fn open(&self, by: Instant) -> Result<Opened<Connection>, Failure> {
+        self.connect(by).await
     }
 
     async fn exchange(
@@ -354,6 +373,18 @@ impl C1 for Socket {
             Some(error) => Err(error.clone()),
             None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
         })
+    }
+
+    /// The stopped daemon's socket is removed as it exits.
+    async fn gone(&self, by: Instant) -> Result<(), Failure> {
+        let socket = self.paths.runtime.join("via.sock");
+        while socket.exists() {
+            if Instant::now() >= by {
+                return Err(Failure::NoReply);
+            }
+            sleep_until((Instant::now() + STARTING_POLL).min(by)).await;
+        }
+        Ok(())
     }
 
     fn checks_store(&self) -> bool {
