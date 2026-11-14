@@ -1,15 +1,14 @@
 # VIA MCP server: standalone first, injection on the caller's opt-in
 
-Status: proposed 2026-11-13 (bead via-o7k, design pass), revision 2 after
-the second review (part A's remaining findings; part B stays gated behind
-B-AUTH). Awaiting review and the owner's decisions
-in §8. Design: `docs/specs/mcp.md`; build plan:
+Status: accepted 2026-11-14 (bead via-o7k, design pass; four review rounds
+approved part A, M1–M3, for implementation, with part B gated behind
+B-AUTH). Owner decisions: Q1 (b), part A, then B-AUTH, then Claude, then
+Codex after its probes; Q2–Q6 as recommended in §8. Design: `docs/specs/mcp.md`; build plan:
 `docs/workstreams/mcp/roadmap.md`. It answers next-phase plan §7.2 item 7
 (`via mcp` over stdio: tools over C1, injection into VIA-spawned agents, a
 scoped per-session credential checked at execution, a reachability
 decision for shared servers) and takes over the 32-socket question from the
-subscription design (`docs/brainstorms/subscription-decision.md` on
-`wt/sub-design`, S2).
+subscription design (`docs/brainstorms/subscription-decision.md`, S2).
 
 ## 1. Question
 

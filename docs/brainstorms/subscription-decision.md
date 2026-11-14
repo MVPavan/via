@@ -1,7 +1,11 @@
 # Cross-session event feed: deferred to the MCP design checkpoint
 
-Status: proposed 2026-11-13 (bead via-3ew, design pass), revised after
-reviews r1 and r2. Awaiting the owner's decision in §8. It answers next-phase plan
+Status: accepted 2026-11-14 (bead via-3ew, design pass, revised after
+reviews r1 and r2). Owner decisions: S1 (d), defer to the checkpoint;
+S2–S5 as recommended in §8. The MCP design's part A (the standalone server)
+has no agent parents, so scenarios A and B are answered at part B's B-AUTH
+review (`docs/workstreams/mcp/roadmap.md`); scenario C's socket budget is
+answered by the MCP decision's socket section. It answers next-phase plan
 §7.2 item 6 ("Subscription: one global cursor feed, `events --all --after
 N`, streamed"), which was written before the ownership mailbox existed. No
 code, spec or roadmap follows unless the checkpoint in §6 or a trigger in §7
@@ -201,7 +205,7 @@ owner, and its retention and volume are unbounded.
 
 ## 6. Checkpoint: MCP design acceptance
 
-The MCP design (`wt/mcp-design`) should answer each scenario before it is
+The MCP design (`docs/brainstorms/mcp-decision.md`) should answer each scenario before it is
 accepted; each answer either closes the need here or fires §7.
 
 **A. Agent parents in a deep tree.** A coordinator opens a root at depth 2;

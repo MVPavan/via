@@ -237,6 +237,17 @@ gate first. M4's second gate. Part A (M1–M3) does not wait for it.
 None of these is designed here; M4's tests below follow whatever B-AUTH
 approves.
 
+**Deferred decisions that are answered here** (owner, 2026-11-14), because
+part B introduces agent parents:
+
+- the cross-session feed: scenarios A (agent parents in a deep tree) and B
+  (push or progress over MCP) in `docs/brainstorms/subscription-decision.md`
+  §6, each closing the need there or firing its §7 triggers;
+- provisioned worktrees: the checkpoint scenario and decision rule in
+  `docs/brainstorms/workspace-lease-decision.md` (a Codex
+  `workspace_write` parent delegating writers), with its Q4 live check run
+  first.
+
 ## M4. Core: delegation credential and gate
 
 Scope (§6.2): `spawn.delegation` with its refusals, frozen in the session's
