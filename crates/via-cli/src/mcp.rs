@@ -93,8 +93,8 @@ pub(crate) async fn run(args: McpArgs) -> anyhow::Result<i32> {
         guard: guard::Guard::live(),
     };
     let context = Context::new(socket, node, authority, guard::marked());
-    // The descriptor itself, not tokio's buffered stdout: §5.3's boundary
-    // is the first byte the OS accepted (`output`).
+    // The descriptor itself, not tokio's buffered stdout, which takes a
+    // line before the writer could check its call (§5.3, `output`).
     let stdout = io::stdout().as_fd().try_clone_to_owned()?;
     Ok(serve(
         Arc::new(context),

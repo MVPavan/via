@@ -1350,20 +1350,20 @@ fn mcp_e2e_auto_started_daemons_that_exit_idle_are_reaped() -> TestResult {
         server.init()?;
         let pid = server.child.id();
         for id in 1..=3 {
+            // Answered: the server started a daemon (the sandbox has no
+            // other). It may already have exited and been reaped.
             server.call(id, "status", &json!({}))?;
-            let started = children_of(pid)?;
-            check(started.iter().any(|(_, state)| *state != 'Z'), || {
-                format!("cycle {id}: no daemon was started: {started:?}")
-            })?;
             let bound = Instant::now() + Duration::from_secs(20);
             loop {
                 let children = children_of(pid)?;
                 if children.is_empty() {
                     break;
                 }
+                // A zombie never leaves; a live daemon exits idle well
+                // within the bound.
                 if Instant::now() >= bound {
                     return Err(failure(format!(
-                        "cycle {id}: children left after the daemon's idle exit: {children:?}"
+                        "cycle {id}: children left (Z: an unreaped daemon): {children:?}"
                     ))
                     .into());
                 }

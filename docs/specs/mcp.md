@@ -21,8 +21,8 @@ round 2 made the Store check an exchange of its own with the gate before
 every exchange (§2.3); round 3 drained the restart's `daemon/stop` too and
 answers an unsent mutation at D `daemon_unreachable` (§3.6, §5.3), and fixed §2.1's and §5.3's stdout rules (exact
 bounds, writer failure, cancellation up to the first accepted byte).
-Its critical review (crit-mcp-m1) made that byte the first one the OS
-accepted, with stdout written directly (§5.3), had the auto-started
+Its critical review (crit-mcp-m1) wrote stdout directly, with the
+cancellation checked just before the line's first `write` (§5.3), had the auto-started
 daemon reaped (§2.3), and checked request and cancellation params
 (§2.1).
 
@@ -522,19 +522,15 @@ take 20 s (`intake.rs` `DISCOVERY_BOUND`).
 
 **Cancellation.** On `notifications/cancelled` for an admitted call the
 server sends no response for it (MCP cancellation): no line of the call
-is queued after it, and a line already queued is dropped unless the OS
-has already accepted part of it, also when the call has ended meanwhile
-and while the writer waits for stdout to take the line's first byte. The
-server writes its stdout descriptor directly, from a thread, with no
-buffer of its own: for a call's line the writer waits until stdout
-reports room (`poll`), checks the call's cancellation, and only then
-makes the `write` that gives the OS the line's first byte. That check is
-the boundary honoured: a cancellation the server applied before it drops
-the line. (Another writer to the same pipe, such as a stderr redirected
-into it, could take the room between the check and the `write`; the
-line then waits inside that `write` and is written.) A line the OS
-accepted in part is finished, since a partial line would break the
-framing of every later one. The same holds for the server's own answer
+is queued after it, and a line already queued is dropped if the
+cancellation comes before the writer's last check of it, also when the
+call has ended meanwhile. The server writes its stdout descriptor
+directly, from a thread, with no buffer of its own; for a call's line
+the writer waits until stdout reports room (`poll`), then checks the
+call's cancellation, then makes the line's first `write`. That check is
+the boundary: a cancellation applied after it does not stop the line.
+Once the first `write` began, the line is finished, since a partial line
+would break the framing of every later one. The same holds for the server's own answer
 to a call (`expired`, `server_busy`, `invalid_params` or a refused
 envelope): a cancellation of its id drops it while stdout holds it. A
 cancelled call sends no further C1 exchange (§2.3); one whose reply is

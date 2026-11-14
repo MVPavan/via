@@ -307,13 +307,44 @@ impl Drop for Starter {
 /// daemon exits idle. The daemon is never signalled: it is shared, and
 /// outlives the client that started it. A one-shot CLI exits first, and
 /// its daemon is reaped by init as before.
-fn reap(mut child: std::process::Child) {
-    // Without a thread, the child stays unreaped until this process exits.
-    drop(
-        std::thread::Builder::new()
+fn reap(child: std::process::Child) {
+    reap_with(child, |wait| {
+        thread::Builder::new()
             .name("via-reap".to_owned())
-            .spawn(move || drop(child.wait())),
-    );
+            .spawn(wait)
+            .map(drop)
+    });
+}
+
+/// Daemons whose waiting thread could not start: each later [`reap`]
+/// polls them without blocking, and forgets the ones that exited.
+static UNREAPED: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
+
+/// [`reap`] with `spawn` starting the waiting thread. The child reaches
+/// the thread over a channel, so a thread that cannot start leaves it here,
+/// kept in [`UNREAPED`].
+fn reap_with(
+    child: std::process::Child,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+) {
+    let mut unreaped = UNREAPED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // An error means the child can no longer be waited for: nothing to keep.
+    unreaped.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+    let (hand, handed) = std::sync::mpsc::sync_channel::<std::process::Child>(1);
+    let wait = Box::new(move || {
+        if let Ok(mut child) = handed.recv() {
+            // Safe to ignore: a failed wait has no one to report to, and
+            // retrying it cannot succeed.
+            let _ = child.wait();
+        }
+    });
+    let kept = match spawn(wait) {
+        Ok(()) => hand.send(child).err().map(|unsent| unsent.0),
+        Err(_) => Some(child),
+    };
+    unreaped.extend(kept);
 }
 
 impl Starting {
@@ -802,5 +833,33 @@ mod tests {
         let (local, _remote) = UnixStream::pair()?;
         assert!(verified_peer(local, uid.wrapping_add(1)).is_err());
         Ok(())
+    }
+
+    /// `pid`'s state letter, or `None` once it is gone (reaped).
+    fn state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().next()?.chars().next()
+    }
+
+    /// Review crit-mcp-m1-r2: a daemon whose waiting thread cannot start
+    /// is kept, and the next reap collects it once it exited: no zombie.
+    #[test]
+    fn a_child_whose_reaper_thread_failed_is_reaped_at_the_next_reap() {
+        let first = std::process::Command::new("true").spawn().expect("spawn");
+        let pid = first.id();
+        super::reap_with(first, |_| Err(std::io::Error::other("no thread")));
+        let bound = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while state(pid) != Some('Z') {
+            assert!(
+                std::time::Instant::now() < bound,
+                "never exited: {:?}",
+                state(pid)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let second = std::process::Command::new("true").spawn().expect("spawn");
+        super::reap(second);
+        assert_eq!(state(pid), None, "the first child is reaped");
     }
 }

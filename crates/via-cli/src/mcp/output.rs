@@ -12,14 +12,14 @@
 //! lines; past that a line is dropped and counted, and the count is
 //! written before the next line that fits; a stderr that fails is ignored.
 //!
-//! A call's line is dropped unwritten if the call is cancelled before
-//! the OS accepts any of its bytes, also while the writer waits for stdout
-//! to take the first. The process's own stdout ([`Stdout::Os`]) is written
-//! from a thread of its own with no buffer in between: for a call's line
-//! the writer waits until stdout reports room (`poll`), checks the call,
-//! and only then makes the `write` that hands the OS its first byte. Once
-//! the OS accepted part of a line, the line is finished whatever happens
-//! to the call: a partial line would break the framing of every later one.
+//! A call's line is dropped unwritten if the call is cancelled before the
+//! writer's last check of it. The process's own stdout ([`Stdout::Os`]) is
+//! written from a thread of its own with no buffer in between: for a
+//! call's line the writer waits until stdout reports room (`poll`), checks
+//! the call, then makes the line's first `write`. A cancellation after
+//! that check does not stop the line: once its first `write` began, the
+//! line is finished, since a partial line would break the framing of
+//! every later one.
 
 use std::{
     fs::File,
@@ -146,7 +146,7 @@ impl Out {
     }
 
     /// Queues a line of a call; dropped unwritten if the call is cancelled
-    /// before stdout accepts any of it.
+    /// before the writer's last check of it (see the module).
     pub(super) fn send_for(&self, line: &Value, cancelled: &watch::Receiver<bool>) {
         self.queue(line, Some(cancelled.clone()));
     }

@@ -112,9 +112,12 @@ fn chain(spec: &str) -> Result<i32, Box<dyn std::error::Error>> {
 /// when reparented) and records the chain's exit. An orphaning chain is
 /// waited for first, and the command's reparenting confirmed, before any
 /// line is written. The whole run has one bound, [`CLIENT_BOUND`], from
-/// before the chain starts; on any failure the chain's own processes and
-/// the command are killed (never what the command started, such as a
-/// daemon) and the chain is reaped.
+/// before the chain starts. A reply missing at the bound, or a command
+/// whose stdout has not ended by then, is a failure. On any failure the
+/// chain's first level is killed and reaped, through its `Child` and only
+/// while unreaped, so no pid that may have been reused is ever signalled;
+/// deeper levels and an orphaned command are left to the test's outer
+/// cleanup.
 pub(crate) fn run(sync_dir: &Path, client: &Client) -> Result<(), Box<dyn std::error::Error>> {
     let deadline = Instant::now() + CLIENT_BOUND;
     super::validate_name(&client.name)?;
@@ -137,51 +140,14 @@ pub(crate) fn run(sync_dir: &Path, client: &Client) -> Result<(), Box<dyn std::e
         command.env_remove(MARKER);
     }
     let mut child = command.spawn()?;
-    let mut owned = Owned {
-        top: child.id(),
-        // The fake levels, then the command.
-        below: chain.wrappers + 1,
-        server: None,
-    };
-    let result = drive(sync_dir, client, &chain, &mut child, &mut owned, deadline);
-    if result.is_err() {
-        owned.kill();
-        // Killed above: the wait ends.
+    let result = drive(sync_dir, client, &chain, &mut child, deadline);
+    if result.is_err() && matches!(child.try_wait(), Ok(None)) {
+        // Unreaped, so the pid is still this child's. Safe to ignore: one
+        // that exited meanwhile needs nothing more.
+        let _ = child.kill();
         let _ = child.wait();
     }
     result
-}
-
-/// The processes a run started: the chain from `top`, `below` levels down
-/// to the command, and an orphaned command once its pid is known.
-struct Owned {
-    top: u32,
-    below: u32,
-    server: Option<u32>,
-}
-
-impl Owned {
-    /// SIGKILL to each, the pids gathered first, so that no kill reparents
-    /// a later one out of reach.
-    fn kill(&self) {
-        let mut pids = vec![self.top];
-        for _ in 0..self.below {
-            let Some(next) = pids.last().and_then(|pid| first_child(*pid)) else {
-                break;
-            };
-            pids.push(next);
-        }
-        pids.extend(self.server);
-        for pid in pids {
-            if let Some(pid) = i32::try_from(pid)
-                .ok()
-                .and_then(rustix::process::Pid::from_raw)
-            {
-                // Safe to ignore: one already gone needs nothing.
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-            }
-        }
-    }
 }
 
 /// [`run`] once the chain started.
@@ -190,7 +156,6 @@ fn drive(
     client: &Client,
     chain: &Chain,
     child: &mut process::Child,
-    owned: &mut Owned,
     deadline: Instant,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut stdin = child.stdin.take().ok_or("no stdin")?;
@@ -203,7 +168,6 @@ fn drive(
         status = Some(exit_by(child, deadline)?);
         let pid_file = sync_dir.join(format!("{}.pid", client.name));
         let server: u32 = fs::read_to_string(&pid_file)?.trim().parse()?;
-        owned.server = Some(server);
         if parent(server)? == chain_pid {
             return Err("the orphaned command was not reparented".into());
         }
@@ -231,22 +195,30 @@ fn drive(
         Err(_) => return Err("the command did not take its input in time".into()),
     };
     let mut replies = String::new();
-    for _ in 0..client.replies {
+    let mut got = 0;
+    while got < client.replies {
         let left = deadline.saturating_duration_since(Instant::now());
         let Ok(line) = lines_rx.recv_timeout(left) else {
             break;
         };
         replies.push_str(&line);
         replies.push('\n');
+        got += 1;
     }
     fs::write(sync_dir.join(format!("{}.replies", client.name)), replies)?;
+    if got < client.replies {
+        return Err(format!("{got} of {} replies in time", client.replies).into());
+    }
     drop(stdin);
     let status = match status {
         Some(status) => status,
         None => exit_by(child, deadline)?,
     };
     // The server's stdout ends when it exits, wherever it was reparented.
-    while !reader.is_finished() && Instant::now() < deadline {
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return Err("the command's stdout did not end in time".into());
+        }
         thread::sleep(Duration::from_millis(5));
     }
     fs::write(
@@ -270,14 +242,6 @@ fn exit_by(
         }
         thread::sleep(Duration::from_millis(5));
     }
-}
-
-/// A child of `pid`, from `/proc` (each chain level has one).
-fn first_child(pid: u32) -> Option<u32> {
-    fs::read_dir("/proc").ok()?.find_map(|entry| {
-        let child: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-        (parent(child).ok()? == pid).then_some(child)
-    })
 }
 
 /// `pid`'s parent (`/proc/<pid>/stat` field 4, after the name's last `)`).
