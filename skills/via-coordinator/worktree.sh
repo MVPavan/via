@@ -49,7 +49,8 @@ wt_task() {
 
 # Internal: $WORKTREE is exactly the top of a linked worktree of REPO, its
 # git directory is under $COMMON/worktrees/, and that directory's gitdir
-# file points back at $WORKTREE/.git. Sets GITDIR.
+# file points back at $WORKTREE/.git. Sets GITDIR, and BACKLINK to that
+# file's content.
 wt_ident() {
   local top back
   top=$(git -C "$WORKTREE" rev-parse --show-toplevel 2>/dev/null) \
@@ -57,8 +58,8 @@ wt_ident() {
     && [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" = "$COMMON" ] \
     && GITDIR=$(git -C "$WORKTREE" rev-parse --absolute-git-dir 2>/dev/null) \
     && [ "${GITDIR%/*}" = "$COMMON/worktrees" ] \
-    && back=$(cat -- "$GITDIR/gitdir" 2>/dev/null) && [ "${back##*/}" = .git ] \
-    && back=$(cd -P -- "$GITDIR" && cd -P -- "${back%/*}" && pwd -P) && [ "$back" = "$WORKTREE" ]
+    && BACKLINK=$(cat -- "$GITDIR/gitdir" 2>/dev/null) && [ "${BACKLINK##*/}" = .git ] \
+    && back=$(cd -P -- "$GITDIR" && cd -P -- "${BACKLINK%/*}" && pwd -P) && [ "$back" = "$WORKTREE" ]
 }
 
 # Non-creating check: wt_ident holds, the worktree is not locked, and it
@@ -139,16 +140,21 @@ wt_closed_ok() {
 # systemd --user). Not seen: other users' and non-dumpable processes, and
 # processes outside this system (another container, a Windows editor in WSL).
 wt_scan_procs() {
-  local p dirs=()
+  local p rc dirs=()
   PROC_OK=0; PROC_LINKS=(); PROC_UNREAD=""
   [ "$(uname -s 2>/dev/null)" = Linux ] && readlink /proc/self/cwd >/dev/null 2>&1 || return 0
-  for p in /proc/[0-9]*; do [ -O "$p" ] && dirs+=("$p/cwd" "$p/fd"); done
+  for p in /proc/[0-9]*; do
+    [ -O "$p" ] || continue
+    if readlink -- "$p/cwd" >/dev/null 2>&1; then dirs+=("$p/cwd" "$p/fd")
+    elif [ -e "$p" ]; then PROC_UNREAD="$PROC_UNREAD $(cat -- "$p/comm" 2>/dev/null || echo '?')(${p#/proc/})"
+    fi
+  done
   [ "${#dirs[@]}" -gt 0 ] || return 0
   mapfile -d '' PROC_LINKS < <(find "${dirs[@]}" -maxdepth 1 -type l -printf '%p\t%l\0' 2>/dev/null)
-  for p in /proc/[0-9]*; do
-    [ -O "$p" ] && ! readlink -- "$p/cwd" >/dev/null 2>&1 && [ -e "$p" ] \
-      && PROC_UNREAD="$PROC_UNREAD $(cat -- "$p/comm" 2>/dev/null)(${p#/proc/})"
-  done
+  wait $!; rc=$?
+  # Any find failure (a process that exited mid-scan included) leaves PROC_OK=0,
+  # and so does a scan that did not see this shell's own working directory.
+  [ "$rc" -eq 0 ] && [[ $'\n'"$(printf '%s\n' "${PROC_LINKS[@]}")" == *$'\n'"/proc/$$/cwd"$'\t'* ]] || return 0
   PROC_OK=1
 }
 
@@ -162,17 +168,17 @@ wt_procs_in() {
       "$WORKTREE" | "$WORKTREE"/*)
         pid=${e#/proc/}; pid=${pid%%/*}
         case "$seen" in *" $pid "*) continue ;; esac
-        seen="$seen$pid "; PROCS="$PROCS $(cat -- "/proc/$pid/comm" 2>/dev/null)($pid)" ;;
+        seen="$seen$pid "; PROCS="$PROCS $(cat -- "/proc/$pid/comm" 2>/dev/null || echo '?')($pid)" ;;
     esac
   done
 }
 
-# Read-only report on every worktree the run recorded. It changes no git
-# state and no files: git status and ls-files run with --no-optional-locks
-# (the index is not refreshed) and core.fsmonitor=false (no FSMonitor hook
-# or daemon), and no git call here runs a hook. Git may still run configured
-# clean or process filters (git-lfs, for example) to compare file content,
-# and via status may start the VIA daemon. For a worktree that is merged,
+# Read-only report on every worktree the run recorded. It makes no direct
+# writes: git status and ls-files run with --no-optional-locks (the index is
+# not refreshed) and core.fsmonitor=false (no FSMonitor hook or daemon), and
+# no git call here runs a hook. What it invokes may still have side effects:
+# git may run configured clean or process filters (git-lfs, for example) to
+# compare file content, and via status may start the VIA daemon. For a worktree that is merged,
 # quiescent, with no process inside, clean apart from ignored files, with
 # no hidden-change flags or populated submodules, and unlocked, it prints
 # commands the USER may run.
@@ -265,9 +271,6 @@ wt_report() {
       echo "  locked: yes ($(head -c 200 -- "$GITDIR/locked" 2>/dev/null))"; ok=0; why="$why; locked"
     else echo "  locked: no"; fi
     if [ "$ok" = 1 ]; then
-      echo "  commands for the user to run, if they choose (never the coordinator):"
-      printf '    [ "$(git -C %q rev-parse HEAD)" = %q ] && git -C %q merge-base --is-ancestor %q %q && git -C %q -c status.showUntrackedFiles=all worktree remove %q\n' \
-        "$WORKTREE" "$head" "$REPO" "$head" "refs/heads/$TARGET_BRANCH" "$REPO" "$WORKTREE"
       # git branch -d checks the branch against its upstream if that ref
       # exists, else the HEAD of $REPO.
       against=$(git -C "$REPO" for-each-ref --format='%(upstream)' "refs/heads/$BRANCH" 2>/dev/null)
@@ -278,9 +281,22 @@ wt_report() {
         against=$(git -C "$REPO" rev-parse -q --verify "HEAD^{commit}" 2>/dev/null) || against=""
         aname="HEAD of $REPO ($(git -C "$REPO" symbolic-ref -q --short HEAD 2>/dev/null || echo detached))"
       fi
-      if [ -n "$against" ] && git -C "$REPO" merge-base --is-ancestor "$head" "$against"; then
-        printf '    git -C %q branch -d %q\n' "$REPO" "$BRANCH"
+      del=0
+      [ -n "$against" ] && git -C "$REPO" merge-base --is-ancestor "$head" "$against" && del=1
+      echo "  commands for the user to run, if they choose (never the coordinator):"
+      # One command, as lines joined by &&: recheck the reported commit,
+      # branch and admin identity, then remove, then delete the branch.
+      printf '    W=%q R=%q\n' "$WORKTREE" "$REPO"
+      printf '    [ "$(git -C "$W" rev-parse HEAD)" = %q ] &&\n' "$head"
+      printf '    [ "$(git -C "$W" symbolic-ref -q HEAD)" = %q ] &&\n' "refs/heads/$BRANCH"
+      printf '    [ "$(git -C "$W" rev-parse --absolute-git-dir)" = %q ] &&\n' "$GITDIR"
+      printf '    [ "$(cat %q)" = %q ] &&\n' "$GITDIR/gitdir" "$BACKLINK"
+      printf '    git -C "$R" merge-base --is-ancestor %q %q &&\n' "$head" "refs/heads/$TARGET_BRANCH"
+      if [ "$del" = 1 ]; then
+        printf '    git -C "$R" -c status.showUntrackedFiles=all worktree remove "$W" &&\n'
+        printf '    git -C "$R" branch -d %q\n' "$BRANCH"
       else
+        printf '    git -C "$R" -c status.showUntrackedFiles=all worktree remove "$W"\n'
         echo "    (no branch command: git branch -d checks $BRANCH against $aname, which does not contain it; keep the branch, or merge it there first)"
       fi
     else
@@ -289,5 +305,5 @@ wt_report() {
   done
   echo
   echo "Warning: removing a worktree deletes its ignored files too (reports, build output); save what you want to keep first."
-  echo "The commands reflect this report only. The remove command rechecks that HEAD is unchanged and merged, but a change between that check and the removal is not caught."
+  echo "The commands reflect this report only. They recheck the reported commit, branch, git directory and merge before removing, but a change between that check and the removal is not caught."
 }

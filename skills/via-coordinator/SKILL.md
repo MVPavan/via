@@ -504,25 +504,28 @@ For each recorded task, `wt_report` shows:
 
 For a worktree that is merged, quiescent, with no process inside, no
 tracked changes or untracked files, no hidden entries or populated
-submodules, and unlocked, it prints the commands. The removal first
-rechecks that HEAD is still the reported commit and merged, then runs
+submodules, and unlocked, it prints the commands as one `&&` chain. It
+first rechecks the reported commit, the checked-out branch, the git
+directory and its `gitdir` backlink, and the merge. Then it runs
 `git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`;
 the setting keeps git's refusal on untracked files, and there is never a
-`--force`. It prints `git branch -d` only when the branch is merged into
+`--force`. It ends with `git branch -d` only when the branch is merged into
 what that command checks against (its upstream, else the repository's
-HEAD), and otherwise a note; never `-D`. For any other worktree it says
+HEAD), and otherwise prints a note; never `-D`. For any other worktree it says
 why no commands are offered.
 
-The report changes no git state and no files: its `git status` and
-`git ls-files` run with `--no-optional-locks` and `core.fsmonitor=false`. Git may still run
-configured clean or process filters (git-lfs, for example) to compare file
-content, and `via status` may start the VIA daemon.
+The report makes no direct writes: its `git status` and `git ls-files`
+run with `--no-optional-locks` and `core.fsmonitor=false`. What it invokes
+may still have side effects: git may run configured clean or process
+filters (git-lfs, for example) to compare file content, and `via status`
+may start the VIA daemon. If the `/proc` scan fails, it reports processes
+as unknown and offers no commands.
 
 Show the whole output to the user and stop. The commands are for the user
 to run, if they choose, after saving what they want to keep:
 - Removal deletes ignored files such as reports and build output.
 - The commands reflect the moment of the report. A change between the
-  removal's own recheck and the removal is not caught; if a worktree
+  chain's own recheck and the removal is not caught; if a worktree
   changes, rerun `wt_report` first.
 
 Never run them yourself.
