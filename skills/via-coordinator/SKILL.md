@@ -29,7 +29,8 @@ Delegate bounded, independent tasks: a bug with a clear acceptance check, a
 read-only review, a research slice. Keep small or tightly coupled work
 yourself. Every worker that writes files gets its own git worktree and
 branch, even when two tasks touch the same files; you merge their diffs
-afterwards. Read-only workers can share one checkout.
+afterwards. Make it with the recipe in section 5, and remove it only as
+section 9 says. Read-only workers can share one checkout.
 
 ## 2. Preflight
 
@@ -142,11 +143,73 @@ Write each brief as a file with:
 
 ## 5. Spawn children under the root
 
-Inputs: `TASK` (a short name), `MODEL`, `WORKTREE` and `BRIEF`. Each child
+### A writer's worktree
+
+Use this recipe exactly. Git can fail part-way and leave something behind:
+a branch with no worktree, or a half-made worktree locked as
+`initializing`. Write the helpers once per run:
+
+```bash
+cat > "$RUN/worktree.sh" <<'EOF'
+# Needs REPO, WORKTREES (absolute, symlinks resolved), BASE, RUN, RUN_ID and TASK.
+stop() { echo "STOP: $*" >&2; return 1; }
+task_paths() { WORKTREE="$WORKTREES/$TASK"; BRANCH="wt/$RUN_ID-$TASK"; }
+# BASE is resolved once per run and kept in $RUN/base.sha, so every writer and rerun uses one commit.
+pin_base() {
+  if [ ! -s "$RUN/base.sha" ]; then
+    git -C "$REPO" rev-parse --verify "$BASE^{commit}" > "$RUN/base.sha.tmp" \
+      && mv "$RUN/base.sha.tmp" "$RUN/base.sha" || { stop "no base $BASE"; return 1; }
+  fi
+  BASE_SHA=$(cat "$RUN/base.sha")
+  COMMON=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir) \
+    || { stop "not a git repository: $REPO"; return 1; }
+}
+make_worktree() {
+  local gitdir
+  pin_base || return 1
+  task_paths
+  if [ ! -e "$WORKTREE" ]; then
+    if git -C "$REPO" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
+      stop "branch $BRANCH exists without its worktree: ask before reusing it"; return 1
+    fi
+    git -C "$REPO" worktree add -b "$BRANCH" "$WORKTREE" "$BASE_SHA" \
+      || { stop "worktree add failed: inspect $WORKTREE and $BRANCH"; return 1; }
+  fi
+  # This repository's linked worktree, unlocked, on BRANCH, built from BASE_SHA.
+  gitdir=$(git -C "$WORKTREE" rev-parse --absolute-git-dir) \
+    && [ "$gitdir" != "$COMMON" ] \
+    && [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON" ] \
+    && [ ! -e "$gitdir/locked" ] \
+    && [ "$(git -C "$WORKTREE" symbolic-ref -q --short HEAD)" = "$BRANCH" ] \
+    && git -C "$REPO" merge-base --is-ancestor "$BASE_SHA" "$BRANCH" \
+    || { stop "$WORKTREE is not this task's finished worktree"; return 1; }
+}
+EOF
+```
+
+Per writer, in each shell:
+
+```bash
+. "$RUN/worktree.sh"; TASK=fix-login
+make_worktree || exit 1          # spawn nothing unless it returned 0
+```
+
+- It is safe to rerun. On `STOP`, do not delete or force anything: show
+  the message to the user. A half-made worktree is still the user's.
+- The worktree starts at `BASE_SHA`. Commit anything the writer needs
+  before the run; it does not see uncommitted edits in `$REPO`.
+- A Codex `workspace_write` writer may be unable to commit, because a
+  worktree's git data lives in `$REPO/.git`, outside its write roots. Have
+  it leave its changes uncommitted, and commit them yourself.
+
+### Spawn
+
+Inputs: `TASK` (a short name), `MODEL`, `WORKTREE` (from `make_worktree`
+for a writer, any checkout for a read-only worker) and `BRIEF`. Each child
 has its own handle file, created once:
 
 ```bash
-TASK=fix-login WORKTREE=/path/to/worktree BRIEF=/path/to/brief.md
+TASK=fix-login BRIEF=/path/to/brief.md
 KEY="$RUN_ID-$TASK"            # spawn key: at most 64 characters, so TASK at most 50
 [ -e "$RUN/$TASK.handle" ] || new_handle > "$RUN/$TASK.handle"
 
@@ -419,9 +482,38 @@ via close "$ROOT" --handle-file "$RUN/root.handle" --op-key "$RUN_ID-close" \
 
 Before you reuse or remove a workspace, a finished turn does not prove that
 every process the agent started has stopped: check the envelope's
-`cancel.cleanup` and `leftovers`, and the close's `cleanup`. Then remove
-merged worktrees and their build output, and delete `$RUN` when the run is
-over.
+`cancel.cleanup` and `leftovers`, and the close's `cleanup`. Delete `$RUN`
+only after the last worktree is handled.
+
+### Remove a merged worktree
+
+Removal deletes every ignored file in the worktree (build output, and also
+reports kept in ignored directories). Remove a writer's worktree only when
+all three hold:
+- its branch is merged into `$TARGET`;
+- its session's close shows `cleanup: quiescent`, with no `leftovers`;
+- the user has approved, after seeing the inventory.
+
+```bash
+. "$RUN/worktree.sh"; TASK=fix-login; task_paths
+git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET" || { stop "$BRANCH is not merged"; exit 1; }
+# Every untracked (??) and ignored (!!) file, including inside ignored directories.
+git -C "$WORKTREE" -c status.showUntrackedFiles=all status --porcelain \
+  --untracked-files=all --ignored=traditional > "$RUN/$TASK.inventory"
+cut -c4- "$RUN/$TASK.inventory" | cut -d/ -f1 | sort | uniq -c   # summary for the user
+```
+
+Copy out any report or evidence listed. After the user approves:
+
+```bash
+. "$RUN/worktree.sh"; TASK=fix-login; task_paths
+git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET" \
+  && git -C "$REPO" -c status.showUntrackedFiles=all worktree remove "$WORKTREE" \
+  && git -C "$REPO" branch -d "$BRANCH"
+```
+
+Never add `--force` or `-D`. A refusal means unsaved changes or unmerged
+commits: stop and ask.
 
 ## Stop and ask the user
 

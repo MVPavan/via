@@ -1,11 +1,10 @@
 # Worktrees: caller recipe now, VIA provisioning decided at the MCP checkpoint
 
-Status: **proposed, pending the owner** (bead via-4yf, design pass; revisions
-r1 and r2 after critical reviews). It defers plan §7.2 item 8 (the "workspace
-lease") to an explicit checkpoint. That departs from the approved
-next-phase plan, so it needs the owner (§8 Q1). No spec or roadmap is
-written, because nothing is recommended for building yet. §9 scopes the
-smaller build that the checkpoint would decide on.
+Status: **accepted 2026-11-14** (bead via-4yf, design pass; revisions r1
+and r2 after critical reviews; owner decisions in §8). Plan §7.2 item 8
+(the "workspace lease") is deferred to the MCP checkpoint (§7). No spec or
+roadmap is written, because nothing is being built. §9 scopes the smaller
+build that the checkpoint would decide on.
 
 ## 1. Question
 
@@ -148,7 +147,13 @@ exist yet and its bound model is being designed in via-o7k.
 **C. The caller recipe** (§6). Chosen now. It costs nothing in Core and
 covers the observed needs.
 
-## 6. The caller recipe (text for the skill, on acceptance of Q2)
+## 6. The caller recipe
+
+Applied 2026-11-14 to `skills/via-coordinator/SKILL.md` (§5 "A writer's
+worktree", §9 "Remove a merged worktree"). That text is the maintained
+copy. The version below is the design-time evidence it was built from.
+The skill adds two things: the pin kept in `$RUN/base.sha`, and the
+removal block re-checking that the branch is merged.
 
 `$REPO`, `$WORKTREES` (an absolute, canonical directory, inside a
 `--ceiling-allow-dir` when the ceiling is `workspace_write`), `$BASE` and
@@ -285,7 +290,18 @@ and write access to the repository, for example a hosted façade): the
 first such caller filed as a Beads feature, with its provisioning
 capability stated, reopens Q3.
 
-## 8. Open questions for the owner
+## 8. Owner decisions and the questions as asked
+
+Decided by the owner on 2026-11-14:
+- **Q1:** defer item 8 to the MCP checkpoint.
+- **Q2:** apply the recipe to the coordinator skill now (done).
+- **Q5:** the name is **provisioned worktree**.
+- **Q3, Q4 and Q6:** stay as recommended. The build waits for the
+  checkpoint. The Q4 live check runs before the checkpoint, inside the §7
+  scenario bound. If the build goes ahead, authority is a root-level grant.
+
+The questions as asked:
+
 
 **Q1. Defer item 8 to the MCP checkpoint (§7)?** This departs from the
 approved plan. **Recommendation: yes.** The observed needs are met by the
