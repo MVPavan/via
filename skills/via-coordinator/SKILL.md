@@ -29,7 +29,7 @@ Delegate bounded, independent tasks: a bug with a clear acceptance check, a
 read-only review, a research slice. Keep small or tightly coupled work
 yourself. Every worker that writes files gets its own git worktree and
 branch, even when two tasks touch the same files; you merge their diffs
-afterwards. Make it with the recipe in section 5, and remove it only as
+afterwards. Make it with the recipe in section 5, and retire it only as
 section 9 says. Read-only workers can share one checkout.
 
 ## 2. Preflight
@@ -459,46 +459,48 @@ via close "$ROOT" --handle-file "$RUN/root.handle" --op-key "$RUN_ID-close" \
 
 Before you reuse or remove a workspace, a finished turn does not prove that
 every process the agent started has stopped: check the envelope's
-`cancel.cleanup` and `leftovers`, and the close's `cleanup`. Delete `$RUN`
-only after the last worktree is handled.
+`cancel.cleanup` and `leftovers`, and the close's `cleanup`. Do not
+delete `$RUN`. It holds the run's handles and `retired/`; tell the user,
+who deletes it when satisfied.
 
-### Remove a merged worktree
+### Retire a merged worktree
 
-Removal deletes every ignored file in the worktree: build output, and
-also reports kept in ignored directories. Remove a writer's worktree only
-with the three helpers below, in this order:
+Never delete a writer's worktree. Once its branch is merged and its
+session is closed, retire it: `wt_retire` moves the whole directory into
+`$RUN/retired/`, so ignored reports and build output survive.
 
 ```bash
 . "$RUN/worktree.sh" || exit 1
 TASK=fix-login; S=$(jq -er .session_id "$RUN/$TASK.spawn.json") || exit 1
 via close "$S" --handle-file "$RUN/root.handle" --json > "$RUN/$TASK.close.tmp" \
   && mv "$RUN/$TASK.close.tmp" "$RUN/$TASK.close.json" || exit 1   # a closed session returns its stored result
-wt_inventory "$TASK" || exit 1
+wt_retire "$TASK"; echo "wt_retire: $?"
 ```
 
-`wt_inventory` stops unless all of these hold:
+`wt_retire` stops, and moves nothing, unless all of these hold:
 - the worktree is the task's, unlocked and on its branch;
 - its actual HEAD is merged into the target branch;
-- `$TASK.close.json` shows the task's session closed and `quiescent` with
-  no leftovers;
+- `$TASK.close.json` shows the session closed and `quiescent`, with a
+  `leftovers` field that is present and empty;
 - `via status` shows that session closed in this worktree.
 
-It then saves every modified, untracked and ignored file to
-`$RUN/$TASK.inventory` and prints a summary. Show the summary to the
-user, copy out any report or evidence, and ask. Only after the user
-approves:
+It then moves the worktree, with a rename on the same filesystem, into
+`$RUN/retired/<task>-<time>-XXXX/worktree`, and copies its git metadata
+beside it. It unregisters the worktree with `git worktree prune`, and only
+when this worktree is the only one prune would touch. Last, it runs
+`git branch -d`.
 
-```bash
-. "$RUN/worktree.sh" || exit 1
-wt_approve fix-login && wt_remove fix-login
-```
-
-`wt_remove` repeats every check and the inventory. If anything changed, it
-stops: run `wt_inventory` again and ask again. It never uses `--force` or
-`-D`. Exit 2 (`PARTIAL`) means the worktree was removed but
-`git branch -d` kept the branch, because git judges the merge against the
-branch's upstream or the repository's HEAD, not the target. Tell the user,
-and leave the branch.
+- Exit 2 (`PARTIAL`): retired, but git kept the branch. Git judged the
+  merge against the branch's upstream or the repository's HEAD, not the
+  target. Leave the branch and tell the user; never use `-D`.
+- A `STOP` after the move (the HEAD changed, or prune would touch other
+  worktrees) leaves it moved, re-linked and still registered. Show the
+  user.
+- Tell the user that `$RUN/retired/` holds everything the worktrees held,
+  build output included (often tens of GB for a Rust build), and that
+  they delete it when satisfied. You never delete it. Cleaning build
+  output before retiring (for example `cargo clean`) is the user's call:
+  ask.
 
 ## Stop and ask the user
 
