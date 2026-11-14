@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::Value;
 
+mod mcp_client;
 mod opencode;
 mod replay;
 
@@ -104,6 +105,8 @@ enum Step {
         name: String,
     },
     DumpEnvironment,
+    /// Runs a scripted MCP client against a command (`mcp_client.rs`).
+    McpClient(Box<mcp_client::Client>),
     Hang,
     IgnoreTerm,
     Exit {
@@ -181,6 +184,7 @@ enum InputEvent {
 fn main() {
     opencode::run_if_selected();
     replay::run_if_selected();
+    mcp_client::run_if_selected();
     if env::args().nth(1).as_deref() == Some("--grandchild") {
         if let Err(error) = grandchild_main() {
             let _ = writeln!(io::stderr().lock(), "fake grandchild: {error}");
@@ -281,6 +285,7 @@ fn agent_main() -> Result<(), Box<dyn std::error::Error>> {
                 grandchildren.push(spawn_grandchild(&sync_dir, &name)?);
             }
             Step::DumpEnvironment => dump_environment(&sync_dir)?,
+            Step::McpClient(client) => mcp_client::run(&sync_dir, *client)?,
             Step::Hang => loop {
                 thread::park();
             },

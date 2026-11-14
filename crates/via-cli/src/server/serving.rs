@@ -321,6 +321,9 @@ pub(super) fn admit(
     match stream.peer_cred() {
         Ok(peer) if peer.uid() == rustix::process::geteuid().as_raw() => {
             let Ok(slot) = Arc::clone(&client.sockets).try_acquire_owned() else {
+                client
+                    .refused
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return;
             };
             let client = client.clone();

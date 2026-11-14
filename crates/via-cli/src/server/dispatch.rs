@@ -446,6 +446,7 @@ async fn dispatch(method: &str, params: &str, client: &Client) -> Result<Box<Raw
                 "harness_processes":{"limit":processes.limit,"in_use":processes.in_use,
                     "held_unproven":processes.held_unproven},
                 "servers":engine.servers(),
+                "sockets":client.sockets(),
                 // Task 4 design §5.3, §5.5 (A37).
                 "limits":engine.limits().to_value(),
                 "storage":engine.storage().await}),

@@ -9,6 +9,13 @@ applies the first review (`54c1d6ec`). Decision and owner questions:
 `docs/specs/adapter-contract.md` and the vendor packets; until then this file
 is the source.
 
+M1 (bead via-o7k.1) built §1–§5, §6.1, §6.3 and §7 for the read tools:
+`daemon/status.sockets` is now in C1 §3.14, the server's bounds in runtime
+§8, and the user text in `docs/usage.md`. As built, a line that is not
+JSON at all is answered `-32700` (JSON-RPC's parse error) rather than
+`-32600`, and §2.2's 4 MiB queue bound counts each queued call's whole
+request line, which is never less than its arguments.
+
 **Rule for every choice below: the smallest mechanism that lets an agent
 delegate through VIA without gaining authority or bounds.** "C1 §n" refers
 to `docs/specs/via-api-v1.md`, "ownership §n" to `docs/specs/ownership.md`.

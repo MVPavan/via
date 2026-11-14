@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use crate::render::{self, Output};
 
-const MAX_LINE: u64 = 16 * 1024 * 1024;
+/// The longest daemon reply line a client reads.
+pub(crate) const MAX_LINE: u64 = 16 * 1024 * 1024;
 
 pub(crate) struct Paths {
     pub(crate) state: PathBuf,
@@ -225,14 +226,14 @@ struct Starting {
 }
 
 /// Auto-start state within one startup budget (design §6.1).
-struct Starter {
+pub(crate) struct Starter {
     deadline: Instant,
     starting: Option<Starting>,
     respawn_at: Instant,
 }
 
 impl Starter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let now = Instant::now();
         Self {
             deadline: now + STARTUP_BUDGET,
@@ -244,7 +245,7 @@ impl Starter {
     /// Spawns `via daemon` when none of ours is starting and the respawn
     /// delay passed; reaps an exited one: 75 schedules a respawn, any other
     /// exit fails with the captured stderr (exit 4).
-    fn advance(&mut self, paths: &Paths) -> anyhow::Result<()> {
+    pub(crate) fn advance(&mut self, paths: &Paths) -> anyhow::Result<()> {
         if let Some(starting) = self.starting.as_mut() {
             starting.capture();
             if let Some(status) = starting.child.try_wait()? {
@@ -268,8 +269,14 @@ impl Starter {
     }
 
     /// Fails once the startup budget is spent.
-    fn check(&self) -> anyhow::Result<()> {
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
         self.remaining().map(drop)
+    }
+
+    /// A daemon answered `hello`: the starting daemon's stderr pipe is
+    /// dropped, and its later writes fail silently.
+    pub(crate) fn ready(&mut self) {
+        self.starting = None;
     }
 
     /// What is left of the startup budget; fails once it is spent.
@@ -622,7 +629,8 @@ fn verified_peer(stream: UnixStream, uid: u32) -> anyhow::Result<UnixStream> {
     Ok(stream)
 }
 
-fn same_store(expected: &Path, reported: &str) -> anyhow::Result<bool> {
+/// Whether the daemon's reported Store is the one under `expected`'s directory.
+pub(crate) fn same_store(expected: &Path, reported: &str) -> anyhow::Result<bool> {
     let reported = Path::new(reported);
     if reported.file_name() != Some(std::ffi::OsStr::new("store.sqlite3")) {
         return Ok(false);

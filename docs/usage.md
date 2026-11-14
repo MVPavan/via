@@ -14,6 +14,7 @@ is the public API, [C1](specs/via-api-v1.md); this guide describes how the
 - [Bounds](#bounds)
 - [Background and foreground turns](#background-and-foreground-turns)
 - [Verbs](#verbs)
+- [Agents over MCP (`via mcp`)](#agents-over-mcp-via-mcp)
 - [The result envelope](#the-result-envelope)
 - [Exit codes and errors](#exit-codes-and-errors)
 - [Warnings](#warnings)
@@ -188,9 +189,15 @@ via daemon stop --force  # force-close every session with unfinished work
 {"daemon_version":"0.1.0","pid":4242,"started_at":"2026-10-10T16:37:58.589Z",
  "sessions":{"idle":0,"active":0,"closing":0},"servers":[],"health":"healthy","store_failure":null,
  "harness_processes":{"limit":8,"in_use":0,"held_unproven":0},
+ "sockets":{"limit":32,"in_use":1,"refused":0},
  "socket_path":"…/via/via.sock","store_path":"…/.via/state/store.sqlite3",
  "limits":{…},"storage":{"free_bytes":…,"below_free_floor":false,"over_warn_size":false,…}}
 ```
+
+`sockets` counts client connections: the daemon holds 32 at once
+(`in_use` includes the one asking), and `refused` counts those turned away
+for want of a slot since it started. A refusal in normal use means too
+many clients waited at once; please report it.
 
 `daemon stop` replies `{"stopping":true}` when the stop is accepted; that is
 not proof the daemon has exited. `--drain` and `--force` together are
@@ -813,6 +820,74 @@ via mailbox ack r_9c2kq7m1zt4a --through 7 --handle-file root.handle
 Marks every notice up to `--through` as handled, so a bare `mailbox` no
 longer returns it. Repeating it, or a lower number, changes nothing. A
 number above `head` is refused (`invalid_params`).
+
+## Agents over MCP (`via mcp`)
+
+`via mcp` lets an MCP client (Claude Code, Codex, or any client of the
+`initialize` era of MCP) read a tree you own through VIA. It is the
+**standalone** server: you configure it yourself, and it acts with the
+handle you give it. It serves read tools only in this release:
+
+| Tool | What it returns |
+|---|---|
+| `capabilities` | The node and its tree (root, depth, limits, deadline, ceiling, open and active children), the daemon's harness-process use, and the model catalog (`harness` limits it to one harness) |
+| `status` | A session's or root's status (C1 `status`) |
+| `children` | One page of a node's children (C1 `list`), filtered by `state` or `label` |
+| `wait` | Waits for a turn (`s_…/N`), a bare session's latest turn, or a whole tree (`tree: true`) to end, up to `timeout_ms` (default 30,000, max 600,000) |
+| `result` | A turn's envelope, final text cut to `max_text_bytes` if given |
+| `mailbox` | One page of the node's completion notices, waiting up to `wait_ms`; `ack_through` acknowledges first |
+| `events` | One page of a session's events, optionally filtered by `types` and waiting up to `wait_ms` |
+
+`--node` names the root (`r_…`) or tree session (`s_…`) the server acts
+for; every target must be that node or one of its descendants
+(`out_of_scope` otherwise). A session node may also read its root's
+status through `capabilities`. `--handle-file` names a file holding the
+node's handle or an ancestor's (without it, `VIA_HANDLE`); the server
+reads it once at start and never prints it. Without a usable handle every
+call is refused `not_authorized`. The server starts the daemon as the CLI
+does, connects once per call and keeps no connection between calls.
+
+**Claude Code.** In the project's `.mcp.json` (or with `claude mcp add`):
+
+```json
+{"mcpServers":{"via":{
+  "command":"via",
+  "args":["mcp","--node","r_9c2kq7m1zt4a","--handle-file","/path/to/root.handle"],
+  "timeout":660000}}}
+```
+
+**Codex.** In `config.toml`:
+
+```toml
+[mcp_servers.via]
+command = "via"
+args = ["mcp", "--node", "r_9c2kq7m1zt4a", "--handle-file", "/path/to/root.handle"]
+tool_timeout_sec = 660
+```
+
+**Time limits.** A `wait` or a waiting `mailbox` or `events` runs as long as
+its `timeout_ms` or `wait_ms`, plus up to a second; the default bound (30 s)
+fits every client's default. Set the client's own per-call limit above the
+largest bound you use: Claude Code's per-server `timeout` (else
+`MCP_TOOL_TIMEOUT`), in milliseconds; Codex's `tool_timeout_sec` is 60 by
+default, so raise it or keep bounds at most 50,000 ms. A call that a client
+gives up on is cancelled: a `wait` stops at once; a read the daemon is
+already answering finishes first, and the next call waits for it. Calls
+run one at a time, at most 8 waiting (`server_busy` past that); a waiting
+call whose bound passes before it starts is `expired`, never sent.
+
+**Inside VIA's own agents.** Claude and Codex load your MCP configuration in
+the sessions VIA starts, so a `via mcp` you configured would also start
+there, holding your handle. The server refuses (`not_authorized`, reason
+`under_via_agent`) when VIA's process marker is in its environment, or when
+its parent chain reaches the daemon or a VIA process. This is a heuristic,
+not a security boundary. It misses a server whose agent drops the marker
+from its environment **and** whose parent chain does not lead back to VIA
+(an intermediate process exited, or `/proc` hides other processes), a VIA
+binary replaced on disk under another daemon, and deliberate evasion; it
+is Linux only. For certainty, switch inherited MCP servers off for Claude
+children in `daemon.json` (`harnesses.claude.inherit.mcp_servers: off`).
+Codex has no such switch.
 
 ## The result envelope
 

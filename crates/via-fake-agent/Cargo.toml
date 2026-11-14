@@ -13,8 +13,9 @@ path = "src/main.rs"
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
-# The replay's `stdin.pipe_bytes` (F_SETPIPE_SZ).
-rustix = { workspace = true, features = ["pipe"] }
+# The replay's `stdin.pipe_bytes` (F_SETPIPE_SZ); `process` for the MCP
+# client chain's `PR_SET_DUMPABLE`.
+rustix = { workspace = true, features = ["pipe", "process"] }
 tokio = { workspace = true, features = ["rt", "signal"] }
 
 [dev-dependencies]
