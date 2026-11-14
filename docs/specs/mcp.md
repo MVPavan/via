@@ -50,8 +50,8 @@ a server restart rests on caller-supplied keys (§4.3).
   up to its newline, still within those 10 s, and answered with JSON-RPC
   `-32600` (`id: null`); serving continues. A line that is not complete by
   then (stalled, or oversized with no newline in time) cannot be
-  resynchronized: the server writes one `-32600` (`id: null`), ends its
-  calls as at stdin EOF (§5.3) and exits 1.
+  resynchronized: the server writes one `-32600` (`id: null`) and shuts
+  down as at stdin EOF (§5.3), exit 1.
 - **Protocol era:** the `initialize` handshake. Supported versions:
   `2025-11-25` and `2025-06-18`. The reply carries the client's requested
   version when supported, else `2025-11-25`. A `server/discover` request
@@ -68,28 +68,31 @@ a server restart rests on caller-supplied keys (§4.3).
   notification, and a malformed or unmatched cancellation, is ignored.
 - **Server info:** `{name: "via", version: <binary version>}`. No
   `instructions` text (owner question Q2).
-- **End:** stdin EOF ends the server once in-flight work is settled
-  (§5.3); exit 0.
+- **End:** stdin EOF shuts the server down at once (§5.3); exit 0.
 
 ### 2.2 Admission and the call deadline
 
 - **Admission.** A `tools/call` is admitted when its line is parsed. Each
   admitted call gets **one monotonic deadline D**, fixed at admission:
   - blocking reads (`wait`; `mailbox` and `events` with `wait_ms` > 0):
-    admission + the tool's bound (`timeout_ms` or `wait_ms`);
+    admission + the tool's bound (`timeout_ms` or `wait_ms`), except a
+    `mailbox` that also acknowledges (§3.6);
   - other reads and `send`, `delegate`, plain `cancel`, tree `cancel`
-    without `wait`, `mailbox` with `ack_through`: admission + 30 s;
+    without `wait`, `mailbox` with `ack_through` and no `wait_ms`:
+    admission + 30 s;
   - `close`, and tree `cancel` with `wait`: admission + the request's own
     `deadline_ms` or `force_after_ms` (C1 defaults when absent) + 30 s.
   Queue residence, scope reads, connect, `hello`, retries and the reply all
-  count against D.
+  count against D. D bounds **the caller's answer** only; a drain that
+  outlives it and shutdown are §5.3's.
 - **Queue.** Calls run one at a time (§2.3), in admission order. At most 8
   calls wait behind the running one, holding at most 4 MiB of arguments in
   total. A call past either bound is answered at once with the tool error
   `server_busy` and never queued. A queued call whose D passes before it
-  starts is answered `expired` (it was never sent; for a blocking read, the
-  timed-out result of §3.4 instead). Cancellations are read and applied
-  while calls queue or run (§5.3).
+  starts (behind a running call or a drain) is answered `expired` at D,
+  for every tool, blocking reads included: nothing was sent and nothing
+  was read. Cancellations are read and applied while calls queue or run
+  (§5.3).
 
 ### 2.3 Daemon connection
 
@@ -99,9 +102,9 @@ a server restart rests on caller-supplied keys (§4.3).
   is held while idle; a blocking read is a series of bounded requests
   (§5.1).
 - **One at a time.** At most one C1 request is in flight per server
-  process, including a mutation still being drained after its call was
+  process, including a request still being drained after its call was
   cancelled or timed out (§5.3). So one server holds at most one daemon
-  socket.
+  socket while it runs (§5.3 for shutdown).
 - **Socket path.** Standalone: the CLI's resolution (`VIA_RUNTIME_DIR`,
   runtime §6.1). Injected: the absolute path in the credential file (§6.2).
 - **Starting the daemon.** Standalone: as the CLI does (auto-start, and the
@@ -128,8 +131,8 @@ common cases. It is not a security boundary: any same-user process can read
 the handle file, run the CLI, or start `via mcp` in a way that evades the
 guard (C1 §2's trust model).
 
-A standalone server refuses every call with `not_authorized` when any of
-these holds, checked at every `hello`:
+A standalone server refuses every call with `not_authorized` when either
+of these holds, checked at every `hello`:
 
 1. **Marker.** Its own environment contains `VIA_PROCESS_MARKER`, which
    Host sets in every vendor environment and which children inherit where
@@ -139,25 +142,42 @@ these holds, checked at every `hello`:
    exception, which concerns other processes' environments.
    `data.reason: "under_via_agent"`.
 2. **Ancestry.** Walking its parent chain (`/proc/<pid>/stat` field 4,
-   never environments or command lines) reaches the connected daemon's
+   never environments or command lines) meets the connected daemon's
    `daemon_pid` (from `hello`), or a process whose executable is the same
    file as its own (`stat` of `/proc/<pid>/exe` and `/proc/self/exe`:
    device and inode), which covers VIA's anchor process under any daemon
    and runtime directory of this build. `data.reason: "under_via_agent"`.
-3. **Indeterminate ancestry.** The walk cannot finish: a `/proc` entry is
-   unreadable for a reason other than the process having exited, or the
-   chain exceeds 4,096 steps. A process that exits during the walk restarts
-   it once. `data.reason: "ancestry_unknown"`.
 
-The walk ends at pid 1 (or 0). Injected servers skip the guard.
+**The walk** reads each ancestor's `stat` (readable without a ptrace
+access check) and, for the executable rule, its `exe` link, which needs
+one (proc_pid_exe(5)). Per ancestor:
+
+- `exe` unreadable (`EACCES`, `EPERM`: another user's process such as
+  `sshd` or `sudo`, or the user's own non-dumpable processes such as
+  `systemd --user` and ssh agents): **not a match; the walk goes on** to
+  its parent. VIA's own daemon and anchor run as the user and stay
+  dumpable (VIA never changes that: the code makes no `prctl` call), so their
+  `exe` is readable to the same user; continuing, rather than stopping at
+  the first such ancestor, also finds a VIA anchor above an `sudo` or a
+  non-dumpable wrapper.
+- `stat` unreadable or gone (the process exited, or `/proc` is mounted
+  with `hidepid`): **the walk ends**.
+- The walk also ends at pid 1 (or 0) and after 4,096 steps.
+
+**A walk that ends without a match is never a refusal.** The guard is a
+heuristic (above): where the parent chain cannot be read, it has found
+nothing and the marker (rule 1) still applies. So a legitimate standalone
+client under protected ancestors (an SSH login, `sudo -u`, a desktop
+session) is served. Injected servers skip the guard.
 
 **What it does not catch:** a worker whose vendor drops the environment
 for MCP servers (Codex forwards only allowed variables, per its `env_vars`
 setting; whether the marker passes is unverified for every vendor) **and**
 whose server was reparented away from VIA's processes (an intermediate
-process exited, a subreaper outside VIA adopted it) or started by a VIA
-binary other than this file (an upgrade replaced the file) under a daemon
-other than the connected one; deliberate evasion; and macOS until it has
+process exited, a subreaper outside VIA adopted it), sits below an
+ancestor whose `stat` cannot be read, or was started by a VIA binary other
+than this file (an upgrade replaced the file) under a daemon other than
+the connected one; deliberate evasion; and macOS until it has
 its own process-table read (invariant 7). Users who need certainty switch
 inherited MCP servers off for workers where the route can: Claude
 `harnesses.claude.inherit.mcp_servers: off` (`--strict-mcp-config`,
@@ -178,7 +198,7 @@ and credentials never appear in any result or error.
 | `delegate` | **`key`**, **`prompt`**, **`cwd`**, **`model`**, `harness?`, `instructions?`, `bound?`, `effort?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?`, `label?` (M4 adds `delegation?`) | `spawn` with `parent` = node | §3.2 | node (spawn under it) | not read-only |
 | `send` | **`key`**, **`session`**, **`prompt`**, `mode?` (`queue` default, `steer`, `auto`), `expect_turn?` (steer only), `effort?`, `bound?`, `output_schema?`, `wall_ms?`, `idle_ms?`, `max_steps?` (queue only) | `resume` or `steer` | §3.3 | strict descendant | not read-only |
 | `status` | `target?` (node by default) | `status` | C1 §3.7 result | read | read-only |
-| `children` | `target?` (node by default), `state?`, `limit?`, `cursor?` | `list` with `parent` | C1 §3.10 page | read | read-only |
+| `children` | `target?` (node by default), `state?`, `label?`, `limit?`, `cursor?` | `list` with `parent` (and `label`) | C1 §3.10 page | read | read-only |
 | `wait` | **`target`**, `tree?`, `timeout_ms?` | `status` once, then `wait`; or tree `wait` | §3.4 | read | read-only |
 | `result` | **`turn`**, `max_text_bytes?` | `result` | §3.5 | read | read-only |
 | `mailbox` | `after?`, `limit?`, `wait_ms?`, `ack_through?` | `mailbox/ack` (if `ack_through`), then `mailbox` of the node | C1 §3.16 page + cursor | node | not read-only |
@@ -230,8 +250,8 @@ instructions, model or handle (ownership §9).
   ancestor handle did not already give.
 - **Child handle, injected.** None is sent: Core mints it (§6.2).
 - **Result:** `{session, turn, state, parent, root, depth, route,
-  effective, warnings, key}` from the receipt. A `label` the caller sets is
-  how `children` finds the child later (§4.3).
+  effective, warnings, key}` from the receipt. A `label` the caller sets
+  lets `children` find the child later (§4.3), best effort.
 
 ### 3.3 `send`
 
@@ -267,13 +287,15 @@ true`, the node or a strict descendant session (tree-settled wait).
   admitted meanwhile is never waited on instead.
 - Turn results: `{turn, terminal: true, envelope_summary: {state,
   revision, failure_class, stop_reason}}`, or `{turn, terminal: false,
-  timed_out: true}` (C1's `wait_timeout` carries no detail, so none is
-  invented; `status` gives it).
+  timed_out: true}` after a C1 `wait` answered `wait_timeout` (it carries
+  no detail, so none is invented; `status` gives it).
 - Tree results: C1's settled snapshot with `settled: true`, or `{settled:
   false, timed_out: true, queued, running}` from the last `wait_timeout`'s
-  `data` (C1 §3.8; `null` counts when no read completed).
+  `data` (C1 §3.8).
 
-A timed-out wait is a normal result, not a tool error.
+A timed-out wait is a normal result, not a tool error. A result is only
+ever built from a C1 `wait` reply; a call that got none (never started, or
+no reply before D, the session's resolution included) is §5.1's error.
 
 ### 3.5 `result`
 
@@ -289,6 +311,16 @@ With `ack_through`, `mailbox/ack` of the node first (monotonic, C1 §3.17);
 then `mailbox` of the node from `after` (default: the cursor). `wait_ms`
 (default 0, at most 600,000) uses §5.1's loop. Notices are delivered at
 least once; the agent deduplicates by `(turn, revision)` (C1 §3.16).
+
+**Acknowledging and waiting in one call** (`ack_through` and `wait_ms` >
+0). The wait budget counts from admission, as for any blocking read, and
+the acknowledgement consumes it: the page loop ends at P = admission +
+`wait_ms`. The answer deadline is D = max(P, admission + 30 s), so the
+ack keeps a mutation's 30 s under a short `wait_ms`. If the ack's reply
+arrives at or after P, one page read with `wait_ms: 0` follows, within D.
+An ack refusal ends the call with that error and no page read; an ack with
+no reply before D is `outcome_unknown` (`method: "mailbox/ack"`; repeating
+it is safe, the cursor only moves forward).
 
 ### 3.7 `events`
 
@@ -338,7 +370,7 @@ message, data}}` and the same as text, so the model can correct itself
 | `invalid_params` | the arguments fail the tool's schema or §3's rules (a missing `key`, per-turn parameters with `steer`/`auto`, a bare session for plain `cancel`); `data.field` names the first; or the daemon's own `invalid_params` with its `data` |
 | any other C1 `data.kind` (C1 §8.1) | the daemon's refusal, passed through with its `data` (for example `bound_exceeds_parent`, `tree_limit`, `invalid_handle`, `children_open`, `queue_full`, `steer_failed`, `idempotency_conflict` as `invalid_params` kind2) |
 | `out_of_scope` | §6.3's rule refused the target before any C1 request; `data: {target, node}` |
-| `daemon_unreachable` | no connection or no `hello` reply before D; `data.reason`: `no_daemon`, `no_socket` |
+| `daemon_unreachable` | no connection, no `hello` reply, or (for a read) no reply before D; `data.reason`: `no_daemon`, `no_socket`, `no_reply` |
 | `outcome_unknown` | a mutation was sent and its reply did not arrive before D, or the connection failed after sending; `data: {method, key}` (`key` absent for plain `cancel` and `close`, which are repeated as they were) |
 | `server_busy` | the call queue is full (§2.2) |
 | `expired` | the call's D passed before it started (§2.2); nothing was sent |
@@ -365,27 +397,42 @@ Not errors: an envelope whose state is `failed`, `cancelled` or `unknown`
   injected mode the authority rotates per lane, which narrows it (§6.4).
 - **No resend.** The server sends a mutation once per call; only `hello`
   is retried (§2.3). Repeats are the caller's.
-- **Reconciliation.** `idempotency_conflict` means the key was used before
-  with other arguments or another authority; it does not say what that
-  request did. `children` (filtered by `label`) and `status` are how the
-  caller finds what exists; C1 lists no spawn keys.
+- **Reconciliation, best effort.** `idempotency_conflict` means the key
+  was used before with other arguments or another authority; it does not
+  say what that request did, and C1 lists no spawn keys. `children` with
+  `label` (C1 `list` filters by it) and `status` show what exists now.
+  Labels are optional and not unique, so a match does not prove which
+  request made a child, and **no match does not prove that none did**:
+  it never licenses resubmitting under a new key (the first request may
+  still be in flight). Callers that want a match to identify its request
+  give each `delegate` a label unique to it.
 
 ## 5. Long-running calls
 
 ### 5.1 The loop
 
-`wait`, and `mailbox` and `events` with `wait_ms` > 0, run until D (§2.2):
+`wait`, and `mailbox` and `events` with `wait_ms` > 0, loop until their
+end E: E = D (§2.2), except an acknowledging `mailbox`, where E = P
+(§3.6).
 
 1. Send one C1 blocking read on a fresh connection with its own bound
-   `min(30,000 ms, D − now − 1 s)` (the second covers connect, `hello` and
-   the reply): `wait` with `timeout_ms`, or `mailbox`/`events` with
-   `wait_ms`. If that bound is under 1 s, stop.
+   b = `min(30,000 ms, E − now − 1 s)`, floored at 0 (the second covers
+   connect, `hello` and the reply): `wait` with `timeout_ms`, or
+   `mailbox`/`events` with `wait_ms`. **The first step is always sent**
+   once the call starts, so a short positive bound sends b = 0: one read
+   that C1 answers at once. A later step is sent only while b ≥ 1 s.
 2. A terminal, settled or non-empty reply ends the loop and is the result.
 3. Otherwise close the connection, carry the cursor forward (`events`:
    `after` = `next_after`; `mailbox`: `after` = `next_after`), send a
    progress notification if one was asked for (§5.2), and repeat.
 
-At D the last empty or timed-out reply is the result.
+**Results by case**, for every blocking tool:
+
+| Case | Result |
+|---|---|
+| Never started: D passed while queued (§2.2) | tool error `expired`; nothing was sent or read |
+| Started, but no read of the tool's own C1 method replied before D (no daemon, no socket slot, or a reply that did not come; for a bare-session `wait`, also a resolution that did not complete) | tool error `daemon_unreachable`, `data.reason`: `no_daemon`, `no_socket` or `no_reply`. A read is safe to repeat. For an acknowledging `mailbox` whose ack was answered, `data.acked_through` carries the ack's result |
+| At least one reply | the last one: turn `wait` `{turn, terminal: false, timed_out: true}`; tree `wait` `{settled: false, timed_out: true, queued, running}`; `mailbox` the last page with its `next_after`; `events` the last page as C1 returned it (C1's own cut read is the empty page at `after` with `more: true`, C1 §3.11) |
 
 ### 5.2 Progress
 
@@ -397,33 +444,65 @@ admission, and a short `message`: for tree waits the last `queued` and
 text. No token, no notifications. Progress does not extend Claude Code's
 per-server wall-clock `timeout` (its docs); it can reset idle timers.
 
-### 5.3 Cancellation and draining
+### 5.3 Cancellation, draining and shutdown
 
-On `notifications/cancelled` for an admitted call, the server sends no
-response for it (MCP cancellation), and:
+The daemon treats a closed connection in two ways (`server/dispatch.rs`
+`handle_client`, `watches_peer`; `server/serving.rs`): for the
+**peer-watched** requests (`wait`, `events`, `mailbox` page reads, and a
+tree `cancel` or `close` once accepted) closing releases the waiter and
+the socket slot at once; **every other request** (the reads `status`,
+`list`, `result`, `models`, `daemon/status`; every mutation, including
+`mailbox/ack` and a tree operation's acceptance) runs to its end whatever
+the connection does, and holds its slot until then. `models` alone can
+take 20 s (`intake.rs` `DISCOVERY_BOUND`).
+
+**Cancellation.** On `notifications/cancelled` for an admitted call the
+server sends no response for it (MCP cancellation), and:
 
 - **queued:** the call is dropped; nothing was sent;
-- **running read:** the server closes its connection, which releases the
-  daemon's waiter and its socket slot (C1 §3.8, §3.11; the daemon watches
-  the peer for these reads, `server/dispatch.rs` `watches_peer`);
-- **running mutation:** the server keeps the connection open and drains
-  the reply, discarding it. The daemon does not watch the peer of a plain
-  mutation and holds the slot until the handler returns
-  (`server/serving.rs`), so closing early would free nothing; draining
-  keeps the server at one socket and one in-flight request. The next call
-  starts only after the drain. The caller learns the outcome by repeating
+- **a peer-watched read running:** the server closes the connection;
+- **any other request running** (an unwatched read, or a mutation): the
+  server keeps the connection and **drains** the reply, discarding it.
+  Closing early would free no slot, and the next call's connection would
+  be a second socket. A mutation's caller learns the outcome by repeating
   the call (§4.3).
 
-The same applies when D passes during a mutation: the call is answered
-`outcome_unknown` and the reply is drained. At stdin EOF the server drops
-queued calls, closes running reads, finishes draining any mutation (bounded
-by its D) and exits.
+Admission moves on to the next queued call only once the connection is
+closed or the drain has ended, so one server holds one socket while it
+runs. A tree `cancel` or `close` is drained whole (its acceptance is not
+peer-watched, and the server cannot see when it ends); with `wait`, that
+holds the server until the tree settles or its own `force_after_ms` or
+`deadline_ms` acts, so
+agents that want to keep working send it without `wait` and call `wait`
+with `tree`.
+
+**D and a drain are separate.** D bounds the caller's answer (§2.2): when
+it passes during a running call, the call is answered at once
+(`outcome_unknown` for a mutation, §5.1's table for a read) and its
+request is handled as for a cancellation. A drain then lasts until the
+daemon replies or closes the connection; the server sets no timer on it.
+Each C1 request is bounded by the daemon's own limits (`close`, C1 §3.6,
+can outlast its own `deadline_ms` while a lane drains). While a drain
+runs, queued calls still expire at their own D, so no caller waits past
+its D.
+
+**Shutdown** (stdin EOF, or an unresyncable frame, §2.1). The server
+answers nothing more, closes any daemon connection at once, and exits
+(0, or 1 after a framing failure), without waiting for a drain. That keeps
+exit bounded and **does not withdraw a request already sent**: the daemon
+reads the complete request line and serves an unwatched request to its
+end even after the peer closes (`handle_client` dispatches before it
+writes), and a tree operation's acceptance runs to its end. Only the
+reply is lost; the caller recovers by repeating (§4.3). A request whose
+line was not completely written is discarded by the daemon as a partial
+line and never runs. The daemon keeps that slot until its handler
+returns; the server is gone, so its one-socket rule no longer applies.
 
 ### 5.4 Client time limits
 
 | Client | Per-call limit (vendor docs) | What VIA does |
 |---|---|---|
-| Claude Code | per-server `timeout`, else `MCP_TOOL_TIMEOUT`; stdio idle window 30 min. Non-interactive runs do not move long calls to the background unless `CLAUDE_AUTO_BACKGROUND_TASKS=1` is set | injected: `timeout: 660000`; VIA's Claude launch environment is a short allow-list of captured names that does not include that variable (`claude/launch.rs` `env_list`, its test `environment_is_the_allow_list`), so injected calls stay in the turn. Standalone: the person's own environment decides; the docs tell them to set `timeout` above the largest `timeout_ms` used |
+| Claude Code | per-server `timeout`, else `MCP_TOOL_TIMEOUT`; stdio idle window 30 min. Non-interactive runs do not move long calls to the background unless `CLAUDE_AUTO_BACKGROUND_TASKS=1` is set | injected: `timeout: 660000`; VIA's Claude launch environment is a short allow-list of captured names that does not include that variable (`claude/launch.rs` `env_list`, its test `environment_is_the_allow_list`), so it is absent from the **initial launch environment** only. Claude's settings `env` applies at startup and during a session (settings reference) and can set it; VIA does not read the user's settings (invariant 1), so it cannot rule that out. Whether such a backgrounded injected call breaks a turn, and whether a vendor-supported control exists to pin it off, is an M5 item before Claude injection ships. Standalone: the person's own environment decides; the docs tell them to set `timeout` above the largest `timeout_ms` used |
 | Codex | `tool_timeout_sec` 60 | injected: `tool_timeout_sec: 660`. Standalone docs: raise it, or keep bounds ≤ 50,000 ms |
 | OpenCode | execution 12 h | not injected (§8.4) |
 | Pi | per-server `timeout` | not injected (§8.5) |
@@ -783,6 +862,11 @@ decision.
 - Injected keyed repeats replay only within a lane (§6.4).
 - No capacity reservation for waiting parents (§5.5).
 - Socket admission is not fair; retry is best effort (§2.3, §7).
+- A cancelled request the daemon does not watch (an unwatched read, a
+  mutation, a tree operation with `wait`) holds the server until its reply
+  (§5.3).
+- Injected Claude calls may be backgrounded where the user's settings set
+  `CLAUDE_AUTO_BACKGROUND_TASKS=1` (§5.4); M5 decides.
 - OpenCode and Pi agents cannot be injected (§8.4, §8.5); Codex only after
   P-C.
 - Claude under a deployed managed MCP configuration cannot run a

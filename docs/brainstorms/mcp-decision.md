@@ -1,7 +1,8 @@
 # VIA MCP server: standalone first, injection on the caller's opt-in
 
-Status: proposed 2026-11-13 (bead via-o7k, design pass), revision 1 after
-the first review of `54c1d6ec`. Awaiting review and the owner's decisions
+Status: proposed 2026-11-13 (bead via-o7k, design pass), revision 2 after
+the second review (part A's remaining findings; part B stays gated behind
+B-AUTH). Awaiting review and the owner's decisions
 in §8. Design: `docs/specs/mcp.md`; build plan:
 `docs/workstreams/mcp/roadmap.md`. It answers next-phase plan §7.2 item 7
 (`via mcp` over stdio: tools over C1, injection into VIA-spawned agents, a
@@ -125,8 +126,11 @@ path, not a deliberate one.
 boundary.** A standalone server refuses when its own environment holds
 `VIA_PROCESS_MARKER` (which Host sets in every vendor environment), when
 its parent chain reaches the connected daemon or a process running the same
-executable file (VIA's anchor), or when the chain cannot be read. The
-marker check reads only the presence of a name in the server's own
+executable file (VIA's anchor). An ancestor whose executable link cannot
+be read (another user's, or a non-dumpable one: `sshd`, `sudo`, `systemd
+--user`) is passed over, and a chain that cannot be read further ends the
+walk without a refusal, so legitimate clients under protected ancestors
+are served. The marker check reads only the presence of a name in the server's own
 environment, never a value, and so stays within the rules on environment
 values (coding-style §8; invariant 1's exception concerns other processes'
 environments). Neither signal is guaranteed: a vendor can drop the
@@ -194,7 +198,9 @@ Neither is warranted before a refusal is observed.
 4. **Bounded server:** one monotonic deadline per call from admission; a
    queue of at most 8 calls and 4 MiB; frames complete within 10 s;
    notifications never answered; tool-input errors as `isError` results;
-   cancelled mutations drained, not abandoned.
+   cancelled requests the daemon does not watch drained before the next
+   call; the deadline bounds the answer, not a drain; shutdown exits at
+   once without withdrawing a sent request.
 5. **Then (B), on the caller's opt-in,** after design gate B-AUTH: `spawn`
    gains `delegation: true`. Core mints a delegation credential per lane,
    held in daemon memory and written to a 0600 file whose path is the only
@@ -311,8 +317,8 @@ accept, as C1 §2 accepts it for handles; Core-minted child handles and the
 gate keep its reach to S's subtree during S's turns.
 
 **Q6. The standalone guard is a heuristic.** Options: (a) marker plus
-ancestry, refusing indeterminate cases, documented as best effort with the
-advice to turn inherited MCP off for workers where possible; (b) no
+ancestry, never refusing where the chain cannot be read, documented as
+best effort with the advice to turn inherited MCP off for workers where possible; (b) no
 standalone mode until a guaranteed worker-origin mechanism exists.
 **Recommendation: (a).** The hazard is accidental, the guard covers the
 common paths, and the strong option (MCP off) exists for Claude.
