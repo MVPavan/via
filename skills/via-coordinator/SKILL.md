@@ -57,9 +57,9 @@ CLI prints contains its handle. Keep them in a private directory outside
 any checkout, never in a path Git can commit:
 
 ```bash
-BASE="${XDG_STATE_HOME:-$HOME/.local/state}/via-runs"
-mkdir -p "$BASE"
-RUN=$(mktemp -d "$BASE/run-XXXXXXXX")   # created new and private (0700)
+RUNS="${XDG_STATE_HOME:-$HOME/.local/state}/via-runs"
+mkdir -p "$RUNS"
+RUN=$(mktemp -d "$RUNS/run-XXXXXXXX")   # created new and private (0700)
 RUN_ID=$(basename "$RUN")               # unique; part of every key
 umask 077
 new_handle() { printf 'h_%s\n' "$(head -c 32 /dev/urandom | base64 -w0 | tr '+/' '-_' | tr -d '=')"; }
@@ -110,7 +110,8 @@ its notice is recorded. VIA keeps the facts (children, notices, cursor);
 the table keeps your policy (task, brief, round, review state).
 
 After a restart or context loss, set `RUN`, `RUN_ID` and `ROOT` back from
-the existing directory and rebuild from VIA: `via list --root "$ROOT"`
+the existing directory (worktree inputs come back from `$RUN/worktree.env`
+when you load `$RUN/worktree.sh`, section 5) and rebuild from VIA: `via list --root "$ROOT"`
 (every child, closed ones included, paged by `--cursor`), a mailbox pass
 (section 6; unacknowledged notices come back) and `via status "$ROOT"`
 (open children, live turns, any open tree operation).
@@ -145,67 +146,43 @@ Write each brief as a file with:
 
 ### A writer's worktree
 
-Use this recipe exactly. Git can fail part-way and leave something behind:
-a branch with no worktree, or a half-made worktree locked as
-`initializing`. Write the helpers once per run:
+Git can fail part-way and leave a branch with no worktree, or a half-made
+worktree. Use the helpers in `worktree.sh`, in this skill's directory, and
+nothing else (bash, git and jq). Before you prepare any writer, copy them
+into the run, then run `wt_setup` once:
 
 ```bash
-cat > "$RUN/worktree.sh" <<'EOF'
-# Needs REPO, WORKTREES (absolute, symlinks resolved), BASE, RUN, RUN_ID and TASK.
-stop() { echo "STOP: $*" >&2; return 1; }
-task_paths() { WORKTREE="$WORKTREES/$TASK"; BRANCH="wt/$RUN_ID-$TASK"; }
-# BASE is resolved once per run and kept in $RUN/base.sha, so every writer and rerun uses one commit.
-pin_base() {
-  if [ ! -s "$RUN/base.sha" ]; then
-    git -C "$REPO" rev-parse --verify "$BASE^{commit}" > "$RUN/base.sha.tmp" \
-      && mv "$RUN/base.sha.tmp" "$RUN/base.sha" || { stop "no base $BASE"; return 1; }
-  fi
-  BASE_SHA=$(cat "$RUN/base.sha")
-  COMMON=$(git -C "$REPO" rev-parse --path-format=absolute --git-common-dir) \
-    || { stop "not a git repository: $REPO"; return 1; }
-}
-make_worktree() {
-  local gitdir
-  pin_base || return 1
-  task_paths
-  if [ ! -e "$WORKTREE" ]; then
-    if git -C "$REPO" rev-parse -q --verify "refs/heads/$BRANCH" >/dev/null; then
-      stop "branch $BRANCH exists without its worktree: ask before reusing it"; return 1
-    fi
-    git -C "$REPO" worktree add -b "$BRANCH" "$WORKTREE" "$BASE_SHA" \
-      || { stop "worktree add failed: inspect $WORKTREE and $BRANCH"; return 1; }
-  fi
-  # This repository's linked worktree, unlocked, on BRANCH, built from BASE_SHA.
-  gitdir=$(git -C "$WORKTREE" rev-parse --absolute-git-dir) \
-    && [ "$gitdir" != "$COMMON" ] \
-    && [ "$(git -C "$WORKTREE" rev-parse --path-format=absolute --git-common-dir)" = "$COMMON" ] \
-    && [ ! -e "$gitdir/locked" ] \
-    && [ "$(git -C "$WORKTREE" symbolic-ref -q --short HEAD)" = "$BRANCH" ] \
-    && git -C "$REPO" merge-base --is-ancestor "$BASE_SHA" "$BRANCH" \
-    || { stop "$WORKTREE is not this task's finished worktree"; return 1; }
-}
-EOF
+cp -- "$SKILL_DIR/worktree.sh" "$RUN/worktree.sh" || exit 1   # SKILL_DIR: this skill's directory
+. "$RUN/worktree.sh" || exit 1
+# The repository checkout, an existing worktrees directory (inside a --ceiling-allow-dir
+# with a workspace_write ceiling), the base revision, and the branch the work merges into.
+wt_setup /path/to/repo /path/to/worktrees main main || exit 1
 ```
 
-Per writer, in each shell:
+`wt_setup` pins the base to one commit, records the four inputs in
+`$RUN/worktree.env` and refuses to run twice. Prepare writers one at a
+time, in any shell:
 
 ```bash
-. "$RUN/worktree.sh"; TASK=fix-login
-make_worktree || exit 1          # spawn nothing unless it returned 0
+. "$RUN/worktree.sh" || exit 1
+wt_make fix-login || exit 1      # sets WORKTREE and BRANCH; spawn in this shell, nothing on STOP
 ```
 
-- It is safe to rerun. On `STOP`, do not delete or force anything: show
-  the message to the user. A half-made worktree is still the user's.
-- The worktree starts at `BASE_SHA`. Commit anything the writer needs
-  before the run; it does not see uncommitted edits in `$REPO`.
+- `wt_make` is safe to rerun. It accepts an existing worktree only if it
+  is exactly the top of this repository's linked worktree, is unlocked,
+  is on `refs/heads/$BRANCH` and is built from the pinned commit.
+- On `STOP`, do not delete or force anything: show the message to the user.
+- The writer does not see uncommitted edits in the repository. Commit what
+  it needs before `wt_setup`.
 - A Codex `workspace_write` writer may be unable to commit, because a
-  worktree's git data lives in `$REPO/.git`, outside its write roots. Have
-  it leave its changes uncommitted, and commit them yourself.
+  worktree's git data lives in the repository's `.git`, outside its write
+  roots. Have it leave its changes uncommitted, and commit them yourself.
 
 ### Spawn
 
-Inputs: `TASK` (a short name), `MODEL`, `WORKTREE` (from `make_worktree`
-for a writer, any checkout for a read-only worker) and `BRIEF`. Each child
+Inputs: `TASK` (a short name: letters, digits, `.`, `_`, `-`), `MODEL`,
+`WORKTREE` (from `wt_make "$TASK"` for a writer, any checkout for a
+read-only worker) and `BRIEF`. Each child
 has its own handle file, created once:
 
 ```bash
@@ -487,33 +464,41 @@ only after the last worktree is handled.
 
 ### Remove a merged worktree
 
-Removal deletes every ignored file in the worktree (build output, and also
-reports kept in ignored directories). Remove a writer's worktree only when
-all three hold:
-- its branch is merged into `$TARGET`;
-- its session's close shows `cleanup: quiescent`, with no `leftovers`;
-- the user has approved, after seeing the inventory.
+Removal deletes every ignored file in the worktree: build output, and
+also reports kept in ignored directories. Remove a writer's worktree only
+with the three helpers below, in this order:
 
 ```bash
-. "$RUN/worktree.sh"; TASK=fix-login; task_paths
-git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET" || { stop "$BRANCH is not merged"; exit 1; }
-# Every untracked (??) and ignored (!!) file, including inside ignored directories.
-git -C "$WORKTREE" -c status.showUntrackedFiles=all status --porcelain \
-  --untracked-files=all --ignored=traditional > "$RUN/$TASK.inventory"
-cut -c4- "$RUN/$TASK.inventory" | cut -d/ -f1 | sort | uniq -c   # summary for the user
+. "$RUN/worktree.sh" || exit 1
+TASK=fix-login; S=$(jq -er .session_id "$RUN/$TASK.spawn.json") || exit 1
+via close "$S" --handle-file "$RUN/root.handle" --json > "$RUN/$TASK.close.tmp" \
+  && mv "$RUN/$TASK.close.tmp" "$RUN/$TASK.close.json" || exit 1   # a closed session returns its stored result
+wt_inventory "$TASK" || exit 1
 ```
 
-Copy out any report or evidence listed. After the user approves:
+`wt_inventory` stops unless all of these hold:
+- the worktree is the task's, unlocked and on its branch;
+- its actual HEAD is merged into the target branch;
+- `$TASK.close.json` shows the task's session closed and `quiescent` with
+  no leftovers;
+- `via status` shows that session closed in this worktree.
+
+It then saves every modified, untracked and ignored file to
+`$RUN/$TASK.inventory` and prints a summary. Show the summary to the
+user, copy out any report or evidence, and ask. Only after the user
+approves:
 
 ```bash
-. "$RUN/worktree.sh"; TASK=fix-login; task_paths
-git -C "$REPO" merge-base --is-ancestor "$BRANCH" "$TARGET" \
-  && git -C "$REPO" -c status.showUntrackedFiles=all worktree remove "$WORKTREE" \
-  && git -C "$REPO" branch -d "$BRANCH"
+. "$RUN/worktree.sh" || exit 1
+wt_approve fix-login && wt_remove fix-login
 ```
 
-Never add `--force` or `-D`. A refusal means unsaved changes or unmerged
-commits: stop and ask.
+`wt_remove` repeats every check and the inventory. If anything changed, it
+stops: run `wt_inventory` again and ask again. It never uses `--force` or
+`-D`. Exit 2 (`PARTIAL`) means the worktree was removed but
+`git branch -d` kept the branch, because git judges the merge against the
+branch's upstream or the repository's HEAD, not the target. Tell the user,
+and leave the branch.
 
 ## Stop and ask the user
 

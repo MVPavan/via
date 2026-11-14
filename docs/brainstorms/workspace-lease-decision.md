@@ -150,10 +150,15 @@ covers the observed needs.
 ## 6. The caller recipe
 
 Applied 2026-11-14 to `skills/via-coordinator/SKILL.md` (§5 "A writer's
-worktree", §9 "Remove a merged worktree"). That text is the maintained
-copy. The version below is the design-time evidence it was built from.
-The skill adds two things: the pin kept in `$RUN/base.sha`, and the
-removal block re-checking that the branch is merged.
+worktree", §9 "Remove a merged worktree"), with its helpers in
+`skills/via-coordinator/worktree.sh`. Those are the maintained copy, revised
+after a critical review of the first version. The version below is the
+design-time evidence they were built from. The skill adds:
+
+- one serial setup that pins the base;
+- a non-creating identity check;
+- removal bound to an approved inventory and to the session's close evidence;
+- `branch -d` reported as partial cleanup when git refuses it.
 
 `$REPO`, `$WORKTREES` (an absolute, canonical directory, inside a
 `--ceiling-allow-dir` when the ceiling is `workspace_write`), `$BASE` and
