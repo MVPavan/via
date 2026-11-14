@@ -448,10 +448,13 @@ per-server wall-clock `timeout` (its docs); it can reset idle timers.
 
 The daemon treats a closed connection in two ways (`server/dispatch.rs`
 `handle_client`, `watches_peer`; `server/serving.rs`): for the
-**peer-watched** requests (`wait`, `events`, `mailbox` page reads, and a
-tree `cancel` or `close` once accepted) closing releases the waiter and
-the socket slot at once; **every other request** (the reads `status`,
-`list`, `result`, `models`, `daemon/status`; every mutation, including
+**peer-watched** requests (`wait`; `events` and `mailbox` page reads whose
+C1 `wait_ms` is above 0, `long_polls()` in `api.rs`; and a tree `cancel`
+or `close` once accepted) closing releases the waiter and the socket slot
+at once; **every other request** (the reads `status`, `list`, `result`,
+`models`, `daemon/status`; `events` and `mailbox` page reads sent with
+`wait_ms` 0 or absent, which includes the default non-blocking calls, the
+b = 0 first step of §5.1 and the follow-up read of §3.6; every mutation, including
 `mailbox/ack` and a tree operation's acceptance) runs to its end whatever
 the connection does, and holds its slot until then. `models` alone can
 take 20 s (`intake.rs` `DISCOVERY_BOUND`).

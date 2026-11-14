@@ -111,7 +111,10 @@ Tests:
   queued behind it: no response for it, the server keeps one connection
   until the `models` reply, the next call starts only then, and
   `daemon/status.sockets.in_use` never counts more than one for this
-  server; the same for a `status` slowed by a seam;
+  server; the same for a `status` slowed by a seam, and for `events` and
+  `mailbox` page reads sent with `wait_ms: 0` (a non-blocking call, and a
+  short wait's b = 0 first step) held in their Store read by a seam,
+  under both MCP cancellation and deadline expiry;
 - sockets: with 32 slots held by blocking reads, a server's call retries
   and succeeds when one is released; `daemon/status.sockets` counts the
   refusals; with pollers re-taking slots, the call ends
