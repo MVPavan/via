@@ -24,11 +24,11 @@ use tokio::{
 
 use super::{
     End,
-    daemon::{Attempt, C1, Failure, Reply, until_hello},
+    daemon::{Attempt, C1, Failure, Gate, Reply, until_hello},
     exec::{Authority, Context},
     frame::{self, Frame},
     guard,
-    output::Out,
+    output::{Fault, Out},
     serve, session,
     tools::parse_target,
 };
@@ -91,14 +91,20 @@ fn c1_error(kind: &str, data: Value) -> Value {
     json!({"code": -32000, "message": kind, "data": data})
 }
 
-/// The scripted daemon behind the C1 seam; counts requests in flight.
+/// The scripted daemon behind the C1 seam; counts open connections. With
+/// `store_check`, each connection's first exchange is the Store check,
+/// `daemon/status`, answered by the test like any other: a `store_path` of
+/// [`OWN_STORE`] passes.
 struct Fake {
     requests: mpsc::Sender<Request>,
     live: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
+    store_check: bool,
 }
 
-/// One request in flight while it lives.
+const OWN_STORE: &str = "own";
+
+/// One connection while it is open.
 struct Live(Arc<AtomicUsize>);
 
 impl Drop for Live {
@@ -108,19 +114,25 @@ impl Drop for Live {
 }
 
 impl C1 for Fake {
-    fn request(
+    type Connection = Live;
+
+    fn open(
         &self,
+        _gate: &Gate,
+    ) -> impl Future<Output = Result<Result<Live, Value>, Failure>> + Send {
+        let now = self.live.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        std::future::ready(Ok(Ok(Live(Arc::clone(&self.live)))))
+    }
+
+    fn exchange(
+        &self,
+        _connection: &mut Live,
         method: &'static str,
         params: Value,
-        _by: Instant,
     ) -> impl Future<Output = Result<Reply, Failure>> + Send {
         let requests = self.requests.clone();
-        let live = Arc::clone(&self.live);
-        let peak = Arc::clone(&self.peak);
         async move {
-            let now = live.fetch_add(1, Ordering::SeqCst) + 1;
-            peak.fetch_max(now, Ordering::SeqCst);
-            let _live = Live(live);
             let (answer, answered) = oneshot::channel();
             let request = Request {
                 method,
@@ -141,6 +153,14 @@ impl C1 for Fake {
             }
         }
     }
+
+    fn checks_store(&self) -> bool {
+        self.store_check
+    }
+
+    fn same_store(&self, status: &Value) -> bool {
+        status["store_path"] == OWN_STORE
+    }
 }
 
 /// One served MCP session: the client's ends of stdio and the daemon's.
@@ -159,6 +179,7 @@ fn context(
     node: &str,
     authority: Authority,
     marked: bool,
+    store_check: bool,
 ) -> (
     Arc<Context<Fake>>,
     mpsc::Receiver<Request>,
@@ -170,6 +191,7 @@ fn context(
         requests,
         live: Arc::new(AtomicUsize::new(0)),
         peak: Arc::clone(&peak),
+        store_check,
     };
     let node = parse_target(node).expect("node");
     (
@@ -200,7 +222,30 @@ fn start_io(
     stdout: usize,
     stderr: usize,
 ) -> Session {
-    let (context, daemon, peak) = context(node, authority, marked);
+    served(
+        context(node, authority, marked, false),
+        limits,
+        stdout,
+        stderr,
+    )
+}
+
+/// A session whose scripted daemon is Store-checked on each connection.
+fn start_checked(node: &str) -> Session {
+    let parts = context(node, Authority::Handle(HANDLE.to_owned()), false, true);
+    served(parts, limits(), 64 * 1024 * 1024, 1024 * 1024)
+}
+
+fn served(
+    (context, daemon, peak): (
+        Arc<Context<Fake>>,
+        mpsc::Receiver<Request>,
+        Arc<AtomicUsize>,
+    ),
+    limits: frame::Limits,
+    stdout: usize,
+    stderr: usize,
+) -> Session {
     let (input, server_in) = tokio::io::duplex(64 * 1024);
     let (server_out, output) = tokio::io::duplex(stdout);
     let (server_err, errors) = tokio::io::duplex(stderr);
@@ -234,7 +279,7 @@ struct Injected {
 }
 
 fn start_injected(node: &str) -> Injected {
-    let (context, daemon, _) = context(node, Authority::Handle(HANDLE.to_owned()), false);
+    let (context, daemon, _) = context(node, Authority::Handle(HANDLE.to_owned()), false, false);
     let (frames, frames_rx) = mpsc::channel(100_000);
     let (out, writers) = Out::new();
     let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
@@ -695,7 +740,9 @@ async fn mcp_output_a_notification_flood_holds_back_no_expiry() {
 }
 
 /// Row 4: a call cancelled after its answer was queued, while stdout is
-/// behind, is never answered.
+/// behind, is never answered. Milestones: the next queued call's first
+/// read shows the cancelled call ended (its answer queued); the read of a
+/// call queued after the cancellation shows the cancellation was taken.
 #[tokio::test(start_paused = true)]
 async fn mcp_output_a_cancellation_racing_the_answer_s_output_wins() {
     let mut session = held_stdout();
@@ -708,28 +755,82 @@ async fn mcp_output_a_cancellation_racing_the_answer_s_output_wins() {
     }
     session.call(99, "status", json!({})).await;
     session.node_facts().await;
-    session.request().await.ok(root_status());
-    // The answer is queued behind the two replies.
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    let read = session.request().await;
+    session.call(100, "status", json!({})).await;
+    read.ok(root_status());
+    let next = session.request().await;
+    assert_eq!(next.method, "status", "call 100 started: 99 ended");
     session.cancel(99).await;
-    session
-        .send(&json!({"jsonrpc":"2.0","id":100,"method":"ping"}))
-        .await;
+    session.call(101, "status", json!({})).await;
+    next.ok(root_status());
+    let last = session.request().await;
+    assert_eq!(
+        last.method, "status",
+        "call 101 started: the cancel was read"
+    );
+    last.ok(root_status());
     let mut ids = Vec::new();
     loop {
         let line = session.line().await;
         ids.push(line["id"].clone());
-        if line["id"] == 100 {
+        if line["id"] == 101 {
             break;
         }
     }
-    assert_eq!(ids, [json!(10), json!(11), json!(100)], "no answer to 99");
+    assert_eq!(
+        ids,
+        [json!(10), json!(11), json!(100), json!(101)],
+        "no answer to 99"
+    );
+}
+
+/// Row 4: a queued call that expired, then was cancelled while stdout held
+/// its `expired` answer, is never answered. Milestones: the expiry's
+/// diagnostic line; the read of a call queued after the cancellation.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_cancelled_expired_answer_is_never_written() {
+    let mut session = held_stdout();
+    session.init().await;
+    session.fill_stdout().await;
+    session
+        .call(
+            1,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":60_000}),
+        )
+        .await;
+    session.node_facts().await;
+    session.request().await.ok(session_status(A, ROOT, 1));
+    let wait = session.request().await;
+    assert_eq!(wait.method, "wait");
+    session.call(2, "status", json!({})).await;
+    let mut diagnostic = String::new();
+    timeout(SAFETY, session.stderr.read_line(&mut diagnostic))
+        .await
+        .expect("a diagnostic in time")
+        .expect("stderr");
+    assert_eq!(diagnostic, "via mcp: status: -: expired\n");
+    session.cancel(2).await;
+    session.call(3, "status", json!({})).await;
+    wait.ok(json!({"state":"completed","revision":3}));
+    let read = session.request().await;
+    assert_eq!(read.method, "status", "call 3 started: the cancel was read");
+    read.ok(root_status());
+    let mut ids = Vec::new();
+    loop {
+        let line = session.line().await;
+        if line["id"] == 3 {
+            break;
+        }
+        ids.push(line["id"].clone());
+    }
+    assert!(!ids.contains(&json!(2)), "no answer to 2: {ids:?}");
+    assert!(ids.contains(&json!(1)));
 }
 
 /// Row 5: a cancellation that arrives with the reply of an acknowledging
-/// `mailbox`'s first read sends no acknowledgement.
+/// `mailbox`'s first read sends no acknowledgement. Milestone: the next
+/// call's read is the next request the daemon gets.
 #[tokio::test(start_paused = true)]
 async fn mcp_output_a_cancellation_racing_a_read_before_an_ack_sends_no_ack() {
     let mut session = start_injected(ROOT);
@@ -742,15 +843,13 @@ async fn mcp_output_a_cancellation_racing_a_read_before_an_ack_sends_no_ack() {
     facts.ok(root_status());
     session.push(&json!({"jsonrpc":"2.0","method":"notifications/cancelled",
         "params":{"requestId":1}}));
-    session.push(&json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    session.push(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"status","arguments":{}}}));
+    let next = session.request().await;
+    assert_eq!(next.method, "status", "no ack before call 2's read");
+    next.ok(root_status());
     let lines = session.until(2).await;
     assert!(lines.iter().all(|line| line["id"] != 1), "{lines:?}");
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
-    if let Ok(request) = session.daemon.try_recv() {
-        panic!("sent after the cancellation: {}", request.method);
-    }
     drop(session.frames);
     assert_eq!(session.server.await.expect("server"), End::Eof);
 }
@@ -769,6 +868,322 @@ async fn mcp_output_a_reply_ready_together_with_d_loses_to_d() {
     assert_eq!(admitted.elapsed(), Duration::from_secs(30));
     assert_eq!(error_kind(&reply), "daemon_unreachable");
     assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_reply");
+}
+
+// ------------------------------------------------------ stdout's writer
+
+/// A stdout that takes only the bytes the test grants, and counts each
+/// write it was asked for: the test's milestones.
+#[derive(Clone)]
+struct Held {
+    state: Arc<std::sync::Mutex<HeldState>>,
+    changed: Arc<tokio::sync::watch::Sender<()>>,
+}
+
+#[derive(Default)]
+struct HeldState {
+    granted: usize,
+    attempts: usize,
+    written: Vec<u8>,
+    waker: Option<std::task::Waker>,
+}
+
+impl Held {
+    fn new() -> Self {
+        Self {
+            state: Arc::default(),
+            changed: Arc::new(tokio::sync::watch::Sender::new(())),
+        }
+    }
+
+    fn grant(&self, bytes: usize) {
+        let mut state = self.state.lock().expect("held");
+        state.granted += bytes;
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn written(&self) -> Vec<u8> {
+        self.state.lock().expect("held").written.clone()
+    }
+
+    /// Waits until `done` holds of the state.
+    async fn until(&self, done: impl Fn(&HeldState) -> bool) {
+        let mut changed = self.changed.subscribe();
+        timeout(
+            SAFETY,
+            changed.wait_for(|()| done(&self.state.lock().expect("held"))),
+        )
+        .await
+        .expect("the writer in time")
+        .expect("held");
+    }
+}
+
+impl tokio::io::AsyncWrite for Held {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        bytes: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut state = self.state.lock().expect("held");
+        state.attempts += 1;
+        let taken = state.granted.min(bytes.len());
+        if taken == 0 {
+            state.waker = Some(context.waker().clone());
+        } else {
+            state.granted -= taken;
+            state.written.extend_from_slice(&bytes[..taken]);
+        }
+        drop(state);
+        self.changed.send_replace(());
+        if taken == 0 {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(Ok(taken))
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+/// An [`Out`] whose stdout is [`Held`] and whose stderr is discarded.
+fn held_out() -> (Out, Held, tokio::task::JoinSet<()>) {
+    let (out, writers) = Out::new();
+    let held = Held::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    writers.spawn(&out, held.clone(), tokio::io::sink(), &mut tasks);
+    (out, held, tasks)
+}
+
+fn line_of(value: &Value) -> Vec<u8> {
+    let mut line = serde_json::to_vec(value).expect("encode");
+    line.push(b'\n');
+    line
+}
+
+/// Row 4 (round 2): a call cancelled while the writer waits for stdout to
+/// take the first byte of its line gets nothing written.
+#[tokio::test]
+async fn mcp_output_a_call_cancelled_while_its_first_byte_waits_writes_nothing() {
+    let (out, held, _tasks) = held_out();
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    out.send_for(&json!({"id":99}), &cancelled);
+    held.until(|state| state.attempts >= 1).await;
+    cancel.send_replace(true);
+    out.send(&json!({"id":100}));
+    held.grant(usize::MAX / 2);
+    let expected = line_of(&json!({"id":100}));
+    held.until(|state| state.written.ends_with(&expected)).await;
+    assert_eq!(held.written(), expected);
+}
+
+/// Row 4 (round 2): once stdout took part of a line, the line is finished
+/// although its call is cancelled; the next line starts whole.
+#[tokio::test]
+async fn mcp_output_a_line_partly_written_is_finished_after_its_call_is_cancelled() {
+    let (out, held, _tasks) = held_out();
+    let (cancel, cancelled) = tokio::sync::watch::channel(false);
+    let first = json!({"id":99,"result":{}});
+    held.grant(5);
+    out.send_for(&first, &cancelled);
+    held.until(|state| state.written.len() == 5 && state.attempts >= 2)
+        .await;
+    cancel.send_replace(true);
+    out.send(&json!({"id":100}));
+    held.grant(usize::MAX / 2);
+    let next = line_of(&json!({"id":100}));
+    held.until(|state| state.written.ends_with(&next)).await;
+    let mut expected = line_of(&first);
+    expected.extend(next);
+    assert_eq!(held.written(), expected);
+}
+
+/// Row 17 (round 2): stdout holds exactly [`output::LINES_MAX`] lines, the
+/// one being written included.
+#[tokio::test]
+async fn mcp_output_stdout_holds_exactly_its_line_bound_with_a_line_being_written() {
+    let (out, held, _tasks) = held_out();
+    out.send(&json!(0));
+    held.until(|state| state.attempts >= 1).await;
+    for line in 1..super::output::LINES_MAX {
+        out.send(&json!(line));
+    }
+    assert_eq!(out.state(), (None, super::output::LINES_MAX, out.state().2));
+    out.send(&json!("one more"));
+    assert_eq!(out.state().0, Some(Fault::Unread));
+}
+
+/// Row 17 (round 2): stdout holds exactly [`output::BYTES_MAX`] bytes, the
+/// line being written included.
+#[tokio::test]
+async fn mcp_output_stdout_holds_exactly_its_byte_bound_with_a_line_being_written() {
+    let (out, held, _tasks) = held_out();
+    // Each line `"x…x"\n`: a quarter of the bound.
+    let quarter = json!("x".repeat(super::output::BYTES_MAX / 4 - 3));
+    assert_eq!(line_of(&quarter).len(), super::output::BYTES_MAX / 4);
+    out.send(&quarter);
+    held.until(|state| state.attempts >= 1).await;
+    for _ in 0..3 {
+        out.send(&quarter);
+    }
+    assert_eq!(out.state(), (None, 4, super::output::BYTES_MAX));
+    out.send(&json!(1));
+    assert_eq!(out.state().0, Some(Fault::Unread));
+}
+
+/// N2 (round 2): a line that cannot be queued because the writer is gone
+/// keeps no reservation, so it never adds up to an overflow.
+#[tokio::test]
+async fn mcp_output_a_failed_enqueue_reserves_nothing() {
+    let (out, writers) = Out::new();
+    drop(writers);
+    let line = json!("x".repeat(64 * 1024));
+    for _ in 0..super::output::LINES_MAX + 10 {
+        out.send(&line);
+    }
+    assert_eq!(out.state(), (None, 0, 0));
+}
+
+/// N2 (round 2): a stdout write that fails ends the server, exit 1, with
+/// stdin still open.
+#[tokio::test(start_paused = true)]
+async fn mcp_output_a_failed_stdout_ends_the_server_with_exit_1() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let reader = std::mem::replace(&mut session.output, BufReader::new(tokio::io::duplex(1).0));
+    drop(reader);
+    session
+        .send(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .await;
+    assert!(session.input.is_some(), "stdin open");
+    assert_eq!(session.exit().await, 1);
+}
+
+// -------------------------------------------------- the Store check's life
+
+/// The next request, which must be a connection's Store check.
+async fn store_check(session: &mut Session) -> Request {
+    let request = session.request().await;
+    assert_eq!(request.method, "daemon/status", "{}", request.params);
+    assert_eq!(request.params, json!({}));
+    request
+}
+
+fn own_store() -> Value {
+    json!({"store_path": OWN_STORE})
+}
+
+/// A root-node `wait` on `A/1` started with Store checks: its Store-checked
+/// node and scope reads answered, its own connection's check returned.
+async fn wait_to_its_store_check(session: &mut Session, timeout_ms: u64) -> Request {
+    session
+        .call(
+            1,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":timeout_ms}),
+        )
+        .await;
+    store_check(session).await.ok(own_store());
+    session.node_facts().await;
+    store_check(session).await.ok(own_store());
+    let scope = session.request().await;
+    assert_eq!(scope.method, "status");
+    scope.ok(session_status(A, ROOT, 1));
+    store_check(session).await
+}
+
+/// After the held check of call 1: call 2 queued and a ping answered (the
+/// barrier), the check still drains with nothing else sent; once it
+/// replies, call 2's own check is the next request, never call 1's method.
+async fn drains_then_call_2(session: &mut Session, held: Request) {
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9, "no answer to call 1");
+    assert!(!held.closed(), "the Store check drains");
+    assert!(!session.requested(), "nothing more while it drains");
+    held.ok(own_store());
+    let next = store_check(session).await;
+    next.ok(own_store());
+    session.request().await.ok(root_status());
+    assert_eq!(session.reply().await["id"], 2);
+    assert_eq!(session.peak.load(Ordering::SeqCst), 1, "one connection");
+}
+
+/// N1 (round 2): a watched `wait` cancelled while its connection's Store
+/// check is in flight: the check, a read the daemon does not watch, drains
+/// on the one connection, and the `wait` is never sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_store_check_of_a_cancelled_watched_call_drains_and_sends_nothing_more() {
+    let mut session = start_checked(ROOT);
+    session.init().await;
+    let held = wait_to_its_store_check(&mut session, 60_000).await;
+    session.cancel(1).await;
+    drains_then_call_2(&mut session, held).await;
+}
+
+/// N1 (round 2): a `wait` whose Store check is still in flight at D is
+/// answered at D; the check drains, and the `wait` is never sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_store_check_held_past_d_drains_and_sends_nothing_more() {
+    let mut session = start_checked(ROOT);
+    session.init().await;
+    let admitted = Instant::now();
+    let held = wait_to_its_store_check(&mut session, 5_000).await;
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), Duration::from_secs(5));
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "daemon_unreachable");
+    drains_then_call_2(&mut session, held).await;
+}
+
+/// Row 6 (round 2): a Store check that replies at D: the call is answered
+/// at D, and its `status` is never sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_store_check_replying_at_d_sends_no_requested_method() {
+    let mut session = start_checked(ROOT);
+    session.init().await;
+    session.call(1, "status", json!({})).await;
+    let admitted = Instant::now();
+    store_check(&mut session).await.ok(own_store());
+    session.node_facts().await;
+    let held = store_check(&mut session).await;
+    held.ok_at(admitted + super::tools::PLAIN_BOUND, own_store());
+    let reply = session.reply().await;
+    assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+    assert_eq!(error_kind(&reply), "daemon_unreachable");
+    session.call(2, "status", json!({})).await;
+    let next = store_check(&mut session).await;
+    next.ok(own_store());
+    session.request().await.ok(root_status());
+    assert_eq!(session.reply().await["id"], 2);
+}
+
+/// Row 5 (round 2): an acknowledging `mailbox` cancelled while its ack's
+/// connection is Store-checked: the check drains, and no `mailbox/ack` is
+/// sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_store_check_of_a_cancelled_ack_sends_no_ack() {
+    let mut session = start_checked(ROOT);
+    session.init().await;
+    session.call(1, "mailbox", json!({"ack_through":3})).await;
+    store_check(&mut session).await.ok(own_store());
+    session.node_facts().await;
+    let held = store_check(&mut session).await;
+    session.cancel(1).await;
+    drains_then_call_2(&mut session, held).await;
 }
 
 // --------------------------------------------------------------- protocol
@@ -1794,16 +2209,32 @@ fn mcp_result_final_text_is_cut_at_a_utf8_boundary() {
 // ------------------------------------------------------ the real transport
 
 /// A scripted daemon on a real Unix socket in a private runtime directory;
-/// records every method sent to it.
+/// records every method sent to it and counts accepted connections. With
+/// `hold`, the daemon/status of that index (0-based, over all
+/// connections) is answered only once `release` is notified, and whether
+/// that reply reached a connection the server still had open is kept in
+/// `delivered`.
 struct ScriptedSocket {
     _dir: tempfile::TempDir,
     paths: crate::client::Paths,
     methods: Arc<std::sync::Mutex<Vec<String>>>,
+    accepted: Arc<AtomicUsize>,
+    release: Arc<tokio::sync::Notify>,
+    delivered: Arc<std::sync::Mutex<Option<bool>>>,
 }
 
 /// Answers `hello` and `daemon/status` with what `replies` builds from the
-/// server's own Store path; any other method with an empty result.
-fn scripted_socket(replies: impl Fn(&str, &str) -> Value + Send + 'static) -> ScriptedSocket {
+/// method, its params and the server's own Store path.
+fn scripted_socket(
+    replies: impl Fn(&str, &Value, &str) -> Value + Send + Sync + 'static,
+) -> ScriptedSocket {
+    scripted_socket_holding(None, replies)
+}
+
+fn scripted_socket_holding(
+    hold: Option<usize>,
+    replies: impl Fn(&str, &Value, &str) -> Value + Send + Sync + 'static,
+) -> ScriptedSocket {
     use std::os::unix::fs::DirBuilderExt as _;
     let dir = tempfile::tempdir().expect("temp dir");
     let runtime = dir.path().join("runtime");
@@ -1817,30 +2248,75 @@ fn scripted_socket(replies: impl Fn(&str, &str) -> Value + Send + 'static) -> Sc
     let store = state.join("store.sqlite3").display().to_string();
     let listener = tokio::net::UnixListener::bind(runtime.join("via.sock")).expect("bind");
     let methods = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&methods);
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let delivered = Arc::new(std::sync::Mutex::new(None));
+    let release = Arc::new(tokio::sync::Notify::new());
+    let statuses = Arc::new(AtomicUsize::new(0));
+    let replies = Arc::new(replies);
+    let daemon = (
+        Arc::clone(&methods),
+        Arc::clone(&accepted),
+        Arc::clone(&release),
+        Arc::clone(&delivered),
+    );
     tokio::spawn(async move {
+        let (seen, accepted, release, delivered) = daemon;
         while let Ok((stream, _)) = listener.accept().await {
-            let (read, mut write) = stream.into_split();
-            let mut lines = BufReader::new(read).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let request: Value = serde_json::from_str(&line).expect("request");
-                let method = request["method"].as_str().unwrap_or_default().to_owned();
-                seen.lock().expect("methods").push(method.clone());
-                let mut reply = replies(&method, &store);
-                reply["jsonrpc"] = json!("2.0");
-                reply["id"] = request["id"].clone();
-                let mut bytes = serde_json::to_vec(&reply).expect("encode");
-                bytes.push(b'\n');
-                if write.write_all(&bytes).await.is_err() {
-                    break;
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let (seen, delivered, release, statuses, replies, store) = (
+                Arc::clone(&seen),
+                Arc::clone(&delivered),
+                Arc::clone(&release),
+                Arc::clone(&statuses),
+                Arc::clone(&replies),
+                store.clone(),
+            );
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let request: Value = serde_json::from_str(&line).expect("request");
+                    let method = request["method"].as_str().unwrap_or_default().to_owned();
+                    seen.lock().expect("methods").push(method.clone());
+                    let paused = method == "daemon/status"
+                        && Some(statuses.fetch_add(1, Ordering::SeqCst)) == hold;
+                    if paused {
+                        release.notified().await;
+                    }
+                    let mut reply = replies(&method, &request["params"], &store);
+                    reply["jsonrpc"] = json!("2.0");
+                    reply["id"] = request["id"].clone();
+                    let mut bytes = serde_json::to_vec(&reply).expect("encode");
+                    bytes.push(b'\n');
+                    // A peer that closed makes the write fail (EPIPE).
+                    let written = write.write_all(&bytes).await.is_ok();
+                    if paused {
+                        *delivered.lock().expect("delivered") = Some(written);
+                    }
+                    if !written {
+                        break;
+                    }
                 }
-            }
+            });
         }
     });
     ScriptedSocket {
         _dir: dir,
         paths: crate::client::Paths { state, runtime },
         methods,
+        accepted,
+        release,
+        delivered,
+    }
+}
+
+/// An open gate 5 s long that is never cancelled.
+fn gate() -> Gate {
+    // A dropped sender reads as never cancelled.
+    let (_, cancelled) = tokio::sync::watch::channel(false);
+    Gate {
+        deadline: Instant::now() + Duration::from_secs(5),
+        cancelled,
     }
 }
 
@@ -1866,7 +2342,7 @@ impl ScriptedSocket {
 /// rule runs after every `hello`, with the socket peer's pid.
 #[tokio::test]
 async fn mcp_guard_runs_after_a_mismatched_hello_before_any_restart_traffic() {
-    let daemon = scripted_socket(|method, store| match method {
+    let daemon = scripted_socket(|method, _, store| match method {
         "hello" => json!({"error":{"code":-32001,"message":"versions differ",
             "data":{"kind":"version_mismatch","store_path":store}}}),
         _ => json!({"result":{"stopping":true}}),
@@ -1877,8 +2353,8 @@ async fn mcp_guard_runs_after_a_mismatched_hello_before_any_restart_traffic() {
         Ok(std::process::id()),
         Err(io::ErrorKind::NotFound),
     )]);
-    let by = Instant::now() + Duration::from_secs(5);
-    let result = daemon.socket(table).request("status", json!({}), by).await;
+    let result =
+        super::daemon::request(&daemon.socket(table), "status", json!({}), false, gate()).await;
     assert_eq!(result.err(), Some(Failure::UnderVia));
     assert_eq!(
         daemon.methods(),
@@ -1893,27 +2369,22 @@ async fn mcp_guard_runs_after_a_mismatched_hello_before_any_restart_traffic() {
 async fn mcp_daemon_a_daemon_on_another_store_gets_no_request() {
     let other = tempfile::tempdir().expect("temp dir");
     let elsewhere = other.path().join("store.sqlite3").display().to_string();
-    let daemon = scripted_socket(move |method, _| match method {
+    let daemon = scripted_socket(move |method, _, _| match method {
         "hello" => json!({"result":{"api_version":1,"daemon_pid":1}}),
         _ => json!({"result":{"store_path":elsewhere}}),
     });
-    let by = Instant::now() + Duration::from_secs(5);
-    let result = daemon
-        .socket(Table(vec![]))
-        .request("status", json!({}), by)
-        .await;
+    let socket = daemon.socket(Table(vec![]));
+    let result = super::daemon::request(&socket, "status", json!({}), false, gate()).await;
     assert_eq!(result.err(), Some(Failure::OtherStore));
     assert_eq!(daemon.methods(), ["hello", "daemon/status"]);
     // A daemon on this server's Store is served.
-    let same = scripted_socket(|method, store| match method {
+    let same = scripted_socket(|method, _, store| match method {
         "hello" => json!({"result":{"api_version":1,"daemon_pid":1}}),
         "daemon/status" => json!({"result":{"store_path":store}}),
         _ => json!({"result":{"ok":true}}),
     });
-    let result = same
-        .socket(Table(vec![]))
-        .request("status", json!({}), by)
-        .await;
+    let socket = same.socket(Table(vec![]));
+    let result = super::daemon::request(&socket, "status", json!({}), false, gate()).await;
     assert_eq!(result, Ok(Ok(json!({"ok":true}))));
     assert_eq!(same.methods(), ["hello", "daemon/status", "status"]);
 }
@@ -1937,4 +2408,114 @@ async fn mcp_children_an_empty_label_is_a_filter() {
     let reply = session.reply().await;
     assert_eq!(error_kind(&reply), "invalid_params");
     assert_eq!(structured(&reply)["error"]["data"]["field"], "label");
+}
+
+/// A tree daemon on [`ScriptedSocket`]: this Store, the root, session A.
+fn tree_daemon(method: &str, params: &Value, store: &str) -> Value {
+    match method {
+        "hello" => json!({"result":{"api_version":1,"daemon_pid":1}}),
+        "daemon/status" => json!({"result":{"store_path":store}}),
+        "status" if params.get("root").is_some() => json!({"result": root_status()}),
+        "status" => json!({"result": session_status(A, ROOT, 1)}),
+        _ => json!({"result":{}}),
+    }
+}
+
+/// The real server over the real transport and `daemon`'s socket.
+fn served_by(daemon: &ScriptedSocket) -> Session {
+    let context = Context::new(
+        daemon.socket(Table(vec![])),
+        parse_target(ROOT).expect("node"),
+        Authority::Handle(HANDLE.to_owned()),
+        false,
+    );
+    let (input, server_in) = tokio::io::duplex(64 * 1024);
+    let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
+    let (server_err, errors) = tokio::io::duplex(1024 * 1024);
+    let server = tokio::spawn(serve(
+        Arc::new(context),
+        server_in,
+        server_out,
+        server_err,
+        limits(),
+    ));
+    // Unused: requests go to the socket.
+    let (_, idle) = mpsc::channel(1);
+    Session {
+        input: Some(input),
+        output: BufReader::new(output),
+        stderr: BufReader::new(errors),
+        daemon: idle,
+        server,
+        peak: Arc::new(AtomicUsize::new(0)),
+        started: Instant::now(),
+    }
+}
+
+/// N1 (round 2) on real sockets: a `wait` whose connection's Store check
+/// the daemon holds, stopped by a cancellation or by D (2 s): after a
+/// ping barrier with call 2 queued, no other connection was made; the
+/// check's reply reaches the still-open connection; `wait` is never sent;
+/// and call 2 runs after.
+async fn store_check_held_on_real_sockets(cancel: bool) {
+    // daemon/status 0 and 1: the node and scope reads; 2: the wait's.
+    let daemon = scripted_socket_holding(Some(2), tree_daemon);
+    let mut session = served_by(&daemon);
+    session.init().await;
+    let timeout_ms = if cancel { 60_000 } else { 2_000 };
+    session
+        .call(
+            1,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":timeout_ms}),
+        )
+        .await;
+    let statuses = || {
+        daemon
+            .methods()
+            .iter()
+            .filter(|method| *method == "daemon/status")
+            .count()
+    };
+    let by = std::time::Instant::now() + Duration::from_secs(20);
+    while statuses() < 3 {
+        assert!(std::time::Instant::now() < by, "{:?}", daemon.methods());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    if cancel {
+        session.cancel(1).await;
+    } else {
+        let reply = session.reply().await;
+        assert_eq!(error_kind(&reply), "daemon_unreachable", "answered at D");
+    }
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9, "no answer to call 1");
+    assert_eq!(
+        daemon.accepted.load(Ordering::SeqCst),
+        3,
+        "no new connection"
+    );
+    daemon.release.notify_one();
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 2);
+    assert_eq!(
+        *daemon.delivered.lock().expect("delivered"),
+        Some(true),
+        "the check's connection was kept until its reply"
+    );
+    let methods = daemon.methods();
+    assert!(
+        !methods.iter().any(|method| method == "wait"),
+        "{methods:?}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_store_check_of_a_cancelled_wait_drains_on_one_real_socket() {
+    store_check_held_on_real_sockets(true).await;
+}
+
+#[tokio::test]
+async fn mcp_store_check_held_past_d_drains_on_one_real_socket() {
+    store_check_held_on_real_sockets(false).await;
 }

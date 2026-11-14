@@ -12,7 +12,7 @@ use tokio::{
 };
 
 use super::{
-    daemon::{C1, Failure, Reply},
+    daemon::{self, C1, Failure, Gate, Reply, cancellation},
     output::Out,
     protocol,
     tools::{Target, Tool},
@@ -132,7 +132,7 @@ fn unreachable(failure: Failure, extra: &Value) -> Value {
         Failure::NoDaemon => "no_daemon",
         Failure::NoSocket => "no_socket",
         Failure::OtherStore => "other_store",
-        Failure::NoReply | Failure::Lost | Failure::UnderVia => "no_reply",
+        Failure::NoReply | Failure::Lost | Failure::UnderVia | Failure::Stopped => "no_reply",
     };
     let mut data = json!({"reason": reason});
     if let (Some(data), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
@@ -321,14 +321,6 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Resolves once the client cancelled; never if the server dropped the
-/// sender (it is ending, and drops this call too).
-async fn cancellation(cancelled: &mut watch::Receiver<bool>) {
-    if cancelled.wait_for(|cancelled| *cancelled).await.is_err() {
-        std::future::pending::<()>().await;
-    }
-}
-
 /// Runs `call` and sends its answer, unless cancelled or already answered
 /// at D. Returns only once no request of the call is in flight: a request
 /// the daemon does not watch is drained to its reply first (§5.3).
@@ -380,11 +372,13 @@ impl<D: C1> Execution<'_, D> {
         Stop::Ended
     }
 
-    /// One C1 request within the call's deadline. A cancelled call, or one
-    /// past D, sends no new request. Cancellation answers nothing; at D the
-    /// call is answered `at_deadline`, also when the reply is first seen at
-    /// D. Either way a watched request's connection is closed at once and
-    /// any other is drained to its reply (§5.3), and the call ends.
+    /// One C1 request within the call's deadline ([`daemon::request`]
+    /// checks the call's cancellation and D at each of its exchanges). A
+    /// cancelled call, or one past D, sends no new request. Cancellation
+    /// answers nothing; at D the call is answered `at_deadline`, also when
+    /// the reply is first seen at D. Either way the request is awaited to
+    /// its end: at once, unless an exchange the daemon does not watch is in
+    /// flight, which drains to its reply (§5.3); then the call ends.
     async fn send(
         &mut self,
         method: &'static str,
@@ -402,32 +396,34 @@ impl<D: C1> Execution<'_, D> {
             return Err(self.at_deadline(&at_deadline));
         }
         self.method = method;
-        let request = self.ctx.daemon.request(method, params, deadline);
+        let gate = Gate {
+            deadline,
+            cancelled: self.reply.cancelled.clone(),
+        };
+        let request = daemon::request(&self.ctx.daemon, method, params, watched, gate);
         let mut request = pin!(request);
         let mut cancelled = self.reply.cancelled.clone();
         // The request is polled before D's timer, so it has started before
-        // either later branch drains it.
+        // either later branch awaits its end.
         tokio::select! {
             biased;
             () = cancellation(&mut cancelled) => {
-                if !watched {
-                    // Drained: the reply is discarded (§5.3).
-                    drop(request.await);
-                }
+                drop(request.await);
                 Err(Stop::Ended)
             }
             done = &mut request => match done {
+                Err(Failure::Stopped) if self.reply.cancelled() => Err(Stop::Ended),
                 // A reply first seen at D loses to D (§5.1); a failure keeps
                 // its own reason (`no_socket` at D).
-                Ok(_) if Instant::now() >= deadline => Err(self.at_deadline(&at_deadline)),
+                Ok(_) | Err(Failure::Stopped) if Instant::now() >= deadline => {
+                    Err(self.at_deadline(&at_deadline))
+                }
                 Ok(reply) => Ok(Sent::Reply(reply)),
                 Err(failure) => Ok(Sent::Failed(failure)),
             },
             () = sleep_until(deadline) => {
                 let stop = self.at_deadline(&at_deadline);
-                if !watched {
-                    drop(request.await);
-                }
+                drop(request.await);
                 Err(stop)
             }
         }

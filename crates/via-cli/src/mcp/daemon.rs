@@ -1,7 +1,8 @@
 //! The server's C1 client (spec `docs/specs/mcp.md` §2.3): one fresh
 //! connection per request, `hello` first, the standalone guard at every
 //! `hello`, the CLI's Store check and auto-start, and the pre-`hello` retry
-//! within the call's deadline.
+//! within the call's deadline. [`request`] runs one request's exchanges and
+//! checks the call's [`Gate`] between them (§5.3).
 
 use std::{io, time::Duration};
 
@@ -9,6 +10,7 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
+    sync::watch,
     time::{Instant, sleep_until, timeout_at},
 };
 
@@ -37,19 +39,125 @@ pub(super) enum Failure {
     /// The daemon on this socket uses another Store than this server's
     /// state directory names (the CLI's check, §2.3); nothing was sent.
     OtherStore,
+    /// The call was cancelled or reached D at an exchange boundary; the
+    /// requested method was not sent, or its watched exchange was closed.
+    Stopped,
 }
 
-/// The seam between a call and the daemon: one request, on a connection
-/// of its own. `by` bounds connect, `hello` and its retries only; the
-/// reply has no timer of the transport's, so a caller that keeps awaiting
-/// drains it, and a caller that drops the future closes the connection.
+/// What stops a call's exchanges: its cancellation and its D (§5.1,
+/// §5.3), checked before each one is sent.
+#[derive(Clone)]
+pub(super) struct Gate {
+    pub(super) deadline: Instant,
+    pub(super) cancelled: watch::Receiver<bool>,
+}
+
+impl Gate {
+    /// Cancelled, or at or past D: nothing more may be sent.
+    pub(super) fn closed(&self) -> bool {
+        *self.cancelled.borrow() || Instant::now() >= self.deadline
+    }
+
+    /// `work`, unless the call is cancelled first, or D passes first; a
+    /// result ready at D is still taken, so a failure keeps its reason.
+    async fn unless_stopped<T>(&self, work: impl Future<Output = T>) -> Option<T> {
+        let mut cancelled = self.cancelled.clone();
+        tokio::select! {
+            biased;
+            () = cancellation(&mut cancelled) => None,
+            done = work => Some(done),
+            () = sleep_until(self.deadline) => None,
+        }
+    }
+}
+
+/// Resolves once the client cancelled; never if the server dropped the
+/// sender (it is ending, and drops this call too).
+pub(super) async fn cancellation(cancelled: &mut watch::Receiver<bool>) {
+    if cancelled.wait_for(|cancelled| *cancelled).await.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// The seam between a call and the daemon: connections and the exchanges
+/// on them. An exchange has no timer of the transport's: a caller that
+/// keeps awaiting it drains the reply, and one that drops it closes the
+/// connection.
 pub(super) trait C1: Send + Sync + 'static {
-    fn request(
+    type Connection: Send;
+
+    /// Connect, `hello`, the guard and, as the CLI, auto-start and the
+    /// version-mismatch restart; within `gate`'s D. A C1 error from
+    /// `hello` is passed on. Safe to drop: nothing but `hello` (and the
+    /// restart's `daemon/stop`, sent only while `gate` is open) is asked.
+    fn open(
         &self,
+        gate: &Gate,
+    ) -> impl Future<Output = Result<Result<Self::Connection, Value>, Failure>> + Send;
+
+    /// One request on `connection` and its reply.
+    fn exchange(
+        &self,
+        connection: &mut Self::Connection,
         method: &'static str,
         params: Value,
-        by: Instant,
     ) -> impl Future<Output = Result<Reply, Failure>> + Send;
+
+    /// Whether each connection's daemon is checked to use this server's
+    /// Store (`daemon/status` after `hello`, §2.3).
+    fn checks_store(&self) -> bool;
+
+    /// The check: whether a `daemon/status` result names this Store.
+    fn same_store(&self, status: &Value) -> bool;
+}
+
+/// One C1 request on a connection of its own (§2.3, §5.3), its
+/// exchanges in order: `open`; the Store check, a read the daemon does not
+/// watch; then `method`. Before the Store check and before `method`, a
+/// closed `gate` ends the request ([`Failure::Stopped`]) with nothing more
+/// sent. While `open` runs, or a `watched` method's exchange, a gate that
+/// closes closes the connection at once; any other exchange, once sent, is
+/// drained to its reply whatever happens to the call.
+pub(super) async fn request<D: C1>(
+    daemon: &D,
+    method: &'static str,
+    params: Value,
+    watched: bool,
+    gate: Gate,
+) -> Result<Reply, Failure> {
+    let Some(opened) = gate.unless_stopped(daemon.open(&gate)).await else {
+        return Err(Failure::Stopped);
+    };
+    let mut connection = match opened? {
+        Ok(connection) => connection,
+        Err(error) => return Ok(Err(error)),
+    };
+    if daemon.checks_store() {
+        if gate.closed() {
+            return Err(Failure::Stopped);
+        }
+        // Unwatched: drained to its reply (§5.3).
+        let status = daemon
+            .exchange(&mut connection, "daemon/status", json!({}))
+            .await;
+        match status {
+            Ok(Ok(status)) if daemon.same_store(&status) => {}
+            Ok(Ok(_)) => return Err(Failure::OtherStore),
+            Ok(Err(error)) => return Ok(Err(error)),
+            Err(_) => return Err(Failure::NoReply),
+        }
+    }
+    if gate.closed() {
+        return Err(Failure::Stopped);
+    }
+    let exchange = daemon.exchange(&mut connection, method, params);
+    if watched {
+        gate.unless_stopped(exchange)
+            .await
+            .unwrap_or(Err(Failure::Stopped))
+    } else {
+        exchange.await
+    }
 }
 
 /// First pre-`hello` retry delay, doubled up to [`RETRY_MAX`] (§2.3).
@@ -149,13 +257,13 @@ impl Socket {
         }
     }
 
-    /// A connection whose `hello` succeeded and whose daemon uses this
-    /// server's Store, or the error to pass on. After every `hello`, before
-    /// anything else is sent, the guard (§2.4) runs with the daemon's pid
-    /// (`hello`'s `daemon_pid`, else the socket peer's). Auto-starts as the
-    /// CLI; a version-mismatched daemon on this Store is stopped while idle
-    /// and replaced once.
-    async fn connect(&self, by: Instant) -> Result<Result<BufReader<UnixStream>, Value>, Failure> {
+    /// A connection whose `hello` succeeded, or the error to pass on.
+    /// After every `hello`, before anything else is sent, the guard (§2.4)
+    /// runs with the daemon's pid (`hello`'s `daemon_pid`, else the socket
+    /// peer's). Auto-starts as the CLI; a version-mismatched daemon on this
+    /// Store is stopped while idle, unless `gate` closed, and replaced once.
+    async fn connect(&self, gate: &Gate) -> Result<Result<Connection, Value>, Failure> {
+        let by = gate.deadline;
         if self.paths.runtime.exists() && crate::server::validate_dir(&self.paths.runtime).is_err()
         {
             return Err(Failure::NoDaemon);
@@ -178,7 +286,7 @@ impl Socket {
                 return Err(Failure::UnderVia);
             }
             let Some(error) = hello.get("error") else {
-                return self.same_store(stream, by).await;
+                return Ok(Ok(Connection { stream, next: 2 }));
             };
             let store = error["data"]["store_path"].as_str().unwrap_or_default();
             if restarted
@@ -190,6 +298,9 @@ impl Socket {
             }
             // The CLI's rule (runtime design §6.2): stop the idle
             // mismatched daemon, then start this binary's once.
+            if gate.closed() {
+                return Err(Failure::Stopped);
+            }
             let stop = json!({"drain": false, "force": false});
             let stopped = timeout_at(by, exchange(&mut stream, 2, "daemon/stop", &stop)).await;
             match stopped {
@@ -215,50 +326,44 @@ impl Socket {
     }
 }
 
-impl Socket {
-    /// The CLI's check after a normal `hello` (`client::request_within`):
-    /// `daemon/status` on the same connection names this server's Store.
-    async fn same_store(
-        &self,
-        mut stream: BufReader<UnixStream>,
-        by: Instant,
-    ) -> Result<Result<BufReader<UnixStream>, Value>, Failure> {
-        let Ok(Ok(status)) =
-            timeout_at(by, exchange(&mut stream, 2, "daemon/status", &json!({}))).await
-        else {
-            return Err(Failure::NoReply);
-        };
-        if let Some(error) = status.get("error") {
-            return Ok(Err(error.clone()));
-        }
-        let reported = status["result"]["store_path"].as_str().unwrap_or_default();
-        if client::same_store(&self.paths.state.join("store.sqlite3"), reported).unwrap_or(false) {
-            Ok(Ok(stream))
-        } else {
-            Err(Failure::OtherStore)
-        }
-    }
+/// A connection whose `hello` was answered, and its next request id.
+pub(super) struct Connection {
+    stream: BufReader<UnixStream>,
+    next: u64,
 }
 
 impl C1 for Socket {
-    async fn request(
+    type Connection = Connection;
+
+    async fn open(&self, gate: &Gate) -> Result<Result<Connection, Value>, Failure> {
+        self.connect(gate).await
+    }
+
+    async fn exchange(
         &self,
+        connection: &mut Connection,
         method: &'static str,
         params: Value,
-        by: Instant,
     ) -> Result<Reply, Failure> {
-        let mut stream = match self.connect(by).await? {
-            Ok(ready) => ready,
-            Err(error) => return Ok(Err(error)),
-        };
-        // No timer here: a caller that keeps this future drains the reply.
-        let reply = exchange(&mut stream, 3, method, &params)
+        let id = connection.next;
+        connection.next += 1;
+        let reply = exchange(&mut connection.stream, id, method, &params)
             .await
             .map_err(|_| Failure::Lost)?;
         Ok(match reply.get("error") {
             Some(error) => Err(error.clone()),
             None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
         })
+    }
+
+    fn checks_store(&self) -> bool {
+        true
+    }
+
+    /// The CLI's check after a normal `hello` (`client::request_within`).
+    fn same_store(&self, status: &Value) -> bool {
+        let reported = status["store_path"].as_str().unwrap_or_default();
+        client::same_store(&self.paths.state.join("store.sqlite3"), reported).unwrap_or(false)
     }
 }
 

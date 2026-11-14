@@ -849,7 +849,9 @@ does, and checks, as the CLI does, that the daemon uses this state
 directory's Store (`daemon_unreachable`, reason `other_store`, otherwise).
 It opens one connection per C1 request, at most one at a time (a call such
 as `capabilities`, or a long `wait`, makes several in turn), and keeps none
-between calls.
+between calls. A client must read the server's stdout: one that stops
+reading while it keeps sending (past 1,024 lines or 16 MiB held), or that
+closes it, ends the server with exit 1.
 
 **Claude Code.** In the project's `.mcp.json` (or with `claude mcp add`):
 

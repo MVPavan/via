@@ -4,10 +4,19 @@
 //! therefore never waits for a client that does not read its output.
 //!
 //! Policies: stdout holds at most [`LINES_MAX`] lines and [`BYTES_MAX`]
-//! bytes; a line past either bound means the client has stopped reading
-//! while it keeps writing, and the server ends (exit 1). stderr holds at
-//! most [`DIAGNOSTICS_MAX`] lines; past that a line is dropped and counted,
-//! and the count is written before the next line that fits.
+//! bytes, the line being written included: each line's reservation lasts
+//! until it is written or dropped. A line past either bound means the
+//! client has stopped reading while it keeps writing ([`Fault::Unread`]);
+//! a write that fails means stdout is gone ([`Fault::Failed`]). Either
+//! ends the server (exit 1). stderr holds at most [`DIAGNOSTICS_MAX`]
+//! lines; past that a line is dropped and counted, and the count is
+//! written before the next line that fits; a stderr that fails is ignored.
+//!
+//! A call's line is dropped unwritten if the call is cancelled before
+//! stdout accepts any of its bytes, also while the writer waits for stdout
+//! to take the first. Once stdout accepted part of a line, the line is
+//! finished whatever happens to the call: a partial line would break the
+//! framing of every later one.
 
 use std::sync::{
     Arc,
@@ -17,12 +26,11 @@ use std::sync::{
 use serde_json::Value;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::{
-        mpsc::{self, error::TrySendError},
-        watch,
-    },
+    sync::{mpsc, watch},
     task::JoinSet,
 };
+
+use super::daemon::cancellation;
 
 /// Lines stdout may hold before the server ends.
 pub(super) const LINES_MAX: usize = 1024;
@@ -34,21 +42,48 @@ pub(super) const BYTES_MAX: usize = 16 * 1024 * 1024;
 /// stderr lines held; later ones are dropped and counted.
 pub(super) const DIAGNOSTICS_MAX: usize = 64;
 
-/// One stdout line, and the call it answers or reports on: a line whose
-/// call was cancelled before the writer takes it is never written.
+/// Why stdout ends the server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Fault {
+    /// A line past stdout's bounds: the client does not read.
+    Unread,
+    /// A write to stdout failed.
+    Failed,
+}
+
+/// One stdout line, and the call it answers or reports on.
 struct Line {
     bytes: Vec<u8>,
     cancelled: Option<watch::Receiver<bool>>,
 }
 
 struct Shared {
-    /// Holds [`LINES_MAX`] lines.
+    /// Never full: [`Shared::lines_held`] bounds it first.
     lines: mpsc::Sender<Line>,
-    queued_bytes: AtomicUsize,
-    overflow: watch::Sender<bool>,
+    /// Lines and bytes reserved: queued, or being written.
+    lines_held: AtomicUsize,
+    bytes_held: AtomicUsize,
+    fault: watch::Sender<Option<Fault>>,
     /// Holds [`DIAGNOSTICS_MAX`] lines.
     diagnostics: mpsc::Sender<Vec<u8>>,
     dropped: AtomicU64,
+}
+
+impl Shared {
+    fn release(&self, length: usize) {
+        self.lines_held.fetch_sub(1, Ordering::AcqRel);
+        self.bytes_held.fetch_sub(length, Ordering::AcqRel);
+    }
+
+    fn fail(&self, fault: Fault) {
+        self.fault.send_if_modified(|current| {
+            let first = current.is_none();
+            if first {
+                *current = Some(fault);
+            }
+            first
+        });
+    }
 }
 
 /// Queues lines for stdout and stderr; cloned into each call.
@@ -67,8 +102,9 @@ impl Out {
         let (diagnostics, diagnostics_rx) = mpsc::channel(DIAGNOSTICS_MAX);
         let out = Self(Arc::new(Shared {
             lines,
-            queued_bytes: AtomicUsize::new(0),
-            overflow: watch::Sender::new(false),
+            lines_held: AtomicUsize::new(0),
+            bytes_held: AtomicUsize::new(0),
+            fault: watch::Sender::new(None),
             diagnostics,
             dropped: AtomicU64::new(0),
         }));
@@ -84,15 +120,15 @@ impl Out {
         self.queue(line, None);
     }
 
-    /// Queues a line of a call; it is dropped unwritten if the call is
-    /// cancelled before the writer takes it.
+    /// Queues a line of a call; dropped unwritten if the call is cancelled
+    /// before stdout accepts any of it.
     pub(super) fn send_for(&self, line: &Value, cancelled: &watch::Receiver<bool>) {
         self.queue(line, Some(cancelled.clone()));
     }
 
     fn queue(&self, line: &Value, cancelled: Option<watch::Receiver<bool>>) {
         let shared = &self.0;
-        if *shared.overflow.borrow() {
+        if shared.fault.borrow().is_some() {
             return;
         }
         let Ok(mut bytes) = serde_json::to_vec(line) else {
@@ -100,16 +136,16 @@ impl Out {
         };
         bytes.push(b'\n');
         let length = bytes.len();
-        if shared.queued_bytes.fetch_add(length, Ordering::AcqRel) + length > BYTES_MAX {
-            shared.queued_bytes.fetch_sub(length, Ordering::AcqRel);
-            shared.overflow.send_replace(true);
+        let lines = shared.lines_held.fetch_add(1, Ordering::AcqRel) + 1;
+        let held = shared.bytes_held.fetch_add(length, Ordering::AcqRel) + length;
+        if lines > LINES_MAX || held > BYTES_MAX {
+            shared.release(length);
+            shared.fail(Fault::Unread);
             return;
         }
-        // Closed: the writer ended because stdout failed, and the client
-        // can receive nothing more.
-        if let Err(TrySendError::Full(_)) = shared.lines.try_send(Line { bytes, cancelled }) {
-            shared.queued_bytes.fetch_sub(length, Ordering::AcqRel);
-            shared.overflow.send_replace(true);
+        if shared.lines.try_send(Line { bytes, cancelled }).is_err() {
+            // Closed: the writer ended, and reported why.
+            shared.release(length);
         }
     }
 
@@ -117,16 +153,29 @@ impl Out {
     pub(super) fn diagnostic(&self, text: &str) {
         let mut line = format!("via mcp: {text}").into_bytes();
         line.push(b'\n');
-        if let Err(TrySendError::Full(_)) = self.0.diagnostics.try_send(line) {
+        if self.0.diagnostics.try_send(line).is_err() {
             self.0.dropped.fetch_add(1, Ordering::AcqRel);
         }
     }
 
-    /// Resolves once stdout overflowed (see the module's policies).
-    pub(super) async fn overflowed(&self) {
-        let mut overflow = self.0.overflow.subscribe();
+    /// Resolves once stdout ends the server (see the module's policies).
+    pub(super) async fn faulted(&self) -> Fault {
+        let mut fault = self.0.fault.subscribe();
         // The sender lives in `self`, so the wait cannot fail.
-        let _ = overflow.wait_for(|overflowed| *overflowed).await;
+        match fault.wait_for(Option::is_some).await {
+            Ok(fault) => (*fault).unwrap_or(Fault::Failed),
+            Err(_) => Fault::Failed,
+        }
+    }
+
+    /// The fault so far, and the lines and bytes reserved.
+    #[cfg(test)]
+    pub(super) fn state(&self) -> (Option<Fault>, usize, usize) {
+        (
+            *self.0.fault.borrow(),
+            self.0.lines_held.load(Ordering::Acquire),
+            self.0.bytes_held.load(Ordering::Acquire),
+        )
     }
 }
 
@@ -157,23 +206,42 @@ async fn write_lines<W: AsyncWrite + Unpin>(
     let sender = Arc::downgrade(&shared);
     drop(shared);
     while let Some(line) = lines.recv().await {
+        let written = write_line(&mut stdout, &line).await;
         if let Some(shared) = sender.upgrade() {
-            shared
-                .queued_bytes
-                .fetch_sub(line.bytes.len(), Ordering::AcqRel);
+            shared.release(line.bytes.len());
+            if written.is_err() {
+                shared.fail(Fault::Failed);
+            }
         }
-        // §5.3: nothing is written for a call cancelled before this point.
-        if line
-            .cancelled
-            .as_ref()
-            .is_some_and(|cancelled| *cancelled.borrow())
-        {
-            continue;
-        }
-        if stdout.write_all(&line.bytes).await.is_err() || stdout.flush().await.is_err() {
+        if written.is_err() {
             return;
         }
     }
+}
+
+/// Writes `line` unless its call is cancelled before stdout accepts any
+/// of it; once part of it is accepted, the rest follows.
+async fn write_line<W: AsyncWrite + Unpin>(stdout: &mut W, line: &Line) -> std::io::Result<()> {
+    let bytes = &line.bytes;
+    let first = match &line.cancelled {
+        Some(cancelled) => {
+            let mut cancelled = cancelled.clone();
+            if *cancelled.borrow() {
+                return Ok(());
+            }
+            tokio::select! {
+                biased;
+                () = cancellation(&mut cancelled) => return Ok(()),
+                first = stdout.write(bytes) => first?,
+            }
+        }
+        None => stdout.write(bytes).await?,
+    };
+    if first == 0 {
+        return Err(std::io::ErrorKind::WriteZero.into());
+    }
+    stdout.write_all(&bytes[first..]).await?;
+    stdout.flush().await
 }
 
 async fn write_diagnostics<E: AsyncWrite + Unpin>(

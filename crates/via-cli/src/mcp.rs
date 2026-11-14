@@ -33,7 +33,7 @@ use tokio::{
 use daemon::C1;
 use exec::{Authority, Call, Context, Responder, tool_error};
 use frame::Frame;
-use output::Out;
+use output::{Fault, Out};
 use protocol::Message;
 use tools::Target;
 
@@ -108,7 +108,7 @@ enum End {
     /// A line could not be resynchronized: its `-32600` gets a bounded
     /// flush, then exit 1 (§2.1).
     Framing,
-    /// stdin failed, or stdout overflowed (`output`): exit 1 at once.
+    /// stdin failed, or stdout ended the server (`output`): exit 1 at once.
     Failed,
 }
 
@@ -231,7 +231,7 @@ async fn until(at: Option<Instant>) {
 
 impl<D: C1> Server<D> {
     /// Each pass expires the queue, then takes, in this order: stdout's
-    /// overflow; a frame, unless [`BURST`] were taken in a row; the running
+    /// fault; a frame, unless [`BURST`] were taken in a row; the running
     /// call's end; the next queued deadline; and after a burst, a pass that
     /// only polled the running call.
     async fn serve(&mut self, frames: &mut mpsc::Receiver<io::Result<Frame>>) -> End {
@@ -241,8 +241,11 @@ impl<D: C1> Server<D> {
             let expiry = self.queue.iter().map(|queued| queued.call.deadline).min();
             tokio::select! {
                 biased;
-                () = self.out.overflowed() => {
-                    self.out.diagnostic("stdout is not read; ending");
+                fault = self.out.faulted() => {
+                    self.out.diagnostic(match fault {
+                        Fault::Unread => "stdout is not read; ending",
+                        Fault::Failed => "stdout failed; ending",
+                    });
                     return End::Failed;
                 }
                 frame = frames.recv(), if taken < BURST => {
@@ -345,20 +348,29 @@ impl<D: C1> Server<D> {
         self.out.send(&reply);
     }
 
-    fn refuse_envelope(&self, id: &Value, message: &str) {
-        self.out
-            .send(&protocol::error(id, protocol::INVALID_PARAMS, message));
+    /// Queues the one answer to `tools/call` `id` from the server itself,
+    /// a refusal: a cancellation of `id` still drops it while stdout holds
+    /// it (§5.3), as it would a running call's answer.
+    fn answer(&mut self, id: &Value, line: &Value) {
+        let (cancel, cancelled) = watch::channel(false);
+        self.out.send_for(line, &cancelled);
+        self.prune();
+        self.finished.push((id.clone(), cancel));
+    }
+
+    fn refuse_envelope(&mut self, id: &Value, message: &str) {
+        self.answer(id, &protocol::error(id, protocol::INVALID_PARAMS, message));
     }
 
     /// Answers a call that never started: `server_busy` or `expired`.
-    fn refuse(&self, id: &Value, call: &Call, kind: &str, message: &str) {
+    fn refuse(&mut self, id: &Value, call: &Call, kind: &str, message: &str) {
         self.out
             .diagnostic(&format!("{}: -: {kind}", call.tool.name()));
         let error = tool_error(kind, message, json!({}));
-        self.out.send(&protocol::success(id, &error));
+        self.answer(id, &protocol::success(id, &error));
     }
 
-    fn expired(&self, queued: &Queued) {
+    fn expired(&mut self, queued: &Queued) {
         self.refuse(
             &queued.id,
             &queued.call,
@@ -391,7 +403,7 @@ impl<D: C1> Server<D> {
                     &invalid.message,
                     json!({"field": invalid.field}),
                 );
-                self.out.send(&protocol::success(&id, &error));
+                self.answer(&id, &protocol::success(&id, &error));
                 return;
             }
             Some(Ok(tool)) => tool,
@@ -433,8 +445,7 @@ impl<D: C1> Server<D> {
 
     /// Starts the next queued call whose D has not passed.
     fn start_next(&mut self) {
-        self.finished
-            .retain(|(_, cancel)| cancel.receiver_count() > 0);
+        self.prune();
         while let Some(queued) = self.queue.pop_front() {
             self.queued_bytes -= queued.bytes;
             if Instant::now() >= queued.call.deadline {
@@ -464,6 +475,13 @@ impl<D: C1> Server<D> {
         self.queue = kept;
     }
 
+    /// Forgets ended calls whose lines stdout no longer holds; what is
+    /// left is bounded by stdout's own bound.
+    fn prune(&mut self) {
+        self.finished
+            .retain(|(_, cancel)| cancel.receiver_count() > 0);
+    }
+
     /// `notifications/cancelled` (§5.3): a queued call is dropped; the
     /// running call answers nothing more and ends its request as
     /// [`exec::run`] says. Unmatched or malformed: ignored.
@@ -484,8 +502,7 @@ impl<D: C1> Server<D> {
             return;
         }
         // An ended call whose answer stdout has not taken yet.
-        self.finished
-            .retain(|(_, cancel)| cancel.receiver_count() > 0);
+        self.prune();
         if let Some((_, cancel)) = self.finished.iter().find(|(ended, _)| ended == id) {
             cancel.send_replace(true);
         }

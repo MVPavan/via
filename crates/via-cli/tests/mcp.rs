@@ -82,6 +82,23 @@ fn scenario(
     .require_pass()
 }
 
+/// [`scenario`] for a body that runs no turn, so no per-turn evidence
+/// folder exists: the daemon, its Store and the records are still kept.
+fn turnless(
+    name: &str,
+    body: impl FnOnce(&Sandbox, &Evidence) -> Result<(), ScenarioError>,
+) -> TestResult {
+    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
+    let mut evidence = Evidence::new(name, &sandbox.fake, &sandbox.fixture)?;
+    evidence.folders_expected = false;
+    run_scenario(
+        evidence,
+        |evidence| body(&sandbox, evidence),
+        |evidence| collect_available(evidence, &sandbox.state, &sandbox.teardown),
+    )
+    .require_pass()
+}
+
 /// Writes `envelopes.ndjson` (every ended turn's `via result`) and
 /// `events.ndjson` (every session's `via events`).
 fn record(sandbox: &Sandbox, evidence: &Evidence) -> Result<(), ScenarioError> {
@@ -978,38 +995,91 @@ fn initialize() -> String {
     .to_string()
 }
 
+/// Writes `lines` to `stdin` on a thread of its own, within `within`: a
+/// server that stopped reading stdin fails the test instead of hanging it.
+/// The handle is given back, still open.
+fn drive(
+    mut stdin: ChildStdin,
+    lines: Vec<String>,
+    within: Duration,
+) -> Result<ChildStdin, ScenarioError> {
+    let (done, written) = mpsc::channel();
+    thread::spawn(move || {
+        let wrote = lines
+            .iter()
+            .try_for_each(|line| stdin.write_all(line.as_bytes()))
+            .and_then(|()| stdin.flush());
+        let _ = done.send(wrote.map(|()| stdin));
+    });
+    match written.recv_timeout(within) {
+        Ok(Ok(stdin)) => Ok(stdin),
+        Ok(Err(error)) => Err(infra(error)),
+        Err(_) => Err(failure("via mcp did not take its input in time")),
+    }
+}
+
+fn tools_lists(count: u64) -> Vec<String> {
+    (1..=count)
+        .map(|id| format!("{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/list\"}}\n"))
+        .collect()
+}
+
 /// Review rv-mcp-m1 rows 1 and 15: a client that never reads stdout. 300
-/// `tools/list` replies are far more than the pipe holds; at EOF the
-/// server exits 0 at once, and after a stalled line it exits 1.
+/// `tools/list` replies are far more than the pipe holds, and all 300 are
+/// still taken; at EOF the server exits 0 at once, and after a stalled
+/// line it exits 1.
 #[test]
 fn mcp_e2e_a_held_stdout_holds_back_no_eof_or_framing_failure() -> TestResult {
-    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
-    for stall in [false, true] {
-        let mut child = Reaped(unauthorized(&sandbox, Stdio::piped(), Stdio::null())?);
-        let child = &mut child.0;
-        let held = child.stdout.take();
-        let mut stdin = child.stdin.take().ok_or("no stdin")?;
-        writeln!(stdin, "{}", initialize())?;
-        for id in 1..=300 {
-            writeln!(
-                stdin,
-                r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/list"}}"#
-            )?;
+    turnless("mcp_e2e_held_stdout", |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        for stall in [false, true] {
+            let mut child = Reaped(unauthorized(sandbox, Stdio::piped(), Stdio::null())?);
+            let held = child.0.stdout.take();
+            let stdin = child.0.stdin.take().ok_or_else(|| infra("no stdin"))?;
+            let mut lines = vec![format!("{}\n", initialize())];
+            lines.extend(tools_lists(300));
+            if stall {
+                // Lowered to 500 ms in test builds; 10 s otherwise.
+                lines.push(r#"{"jsonrpc":"2.0","#.to_owned());
+            }
+            let stdin = drive(stdin, lines, Duration::from_secs(10))?;
+            let status = if stall {
+                let status = exit_within(&mut child.0, Duration::from_secs(15))?;
+                drop(stdin);
+                status
+            } else {
+                drop(stdin);
+                exit_within(&mut child.0, Duration::from_secs(5))?
+            };
+            let expected = i32::from(stall);
+            check(status.code() == Some(expected), || {
+                format!("stall {stall}: exit {status}")
+            })?;
+            drop(held);
         }
-        if stall {
-            // Lowered to 500 ms in test builds; 10 s otherwise.
-            write!(stdin, r#"{{"jsonrpc":"2.0","#)?;
-            stdin.flush()?;
-            let status = exit_within(child, Duration::from_secs(15))?;
-            assert_eq!(status.code(), Some(1), "a stalled line ends the server");
-        } else {
-            drop(stdin);
-            let status = exit_within(child, Duration::from_secs(5))?;
-            assert_eq!(status.code(), Some(0), "EOF ends the server");
-        }
-        drop(held);
-    }
-    Ok(())
+        record(sandbox, evidence)
+    })
+}
+
+/// N2 of round 2: a stdout whose reader is gone ends the server, exit 1,
+/// while stdin stays open.
+#[test]
+fn mcp_e2e_a_closed_stdout_ends_the_server_with_exit_1() -> TestResult {
+    turnless("mcp_e2e_closed_stdout", |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let mut child = Reaped(unauthorized(sandbox, Stdio::piped(), Stdio::null())?);
+        drop(child.0.stdout.take());
+        let stdin = child.0.stdin.take().ok_or_else(|| infra("no stdin"))?;
+        let stdin = drive(
+            stdin,
+            vec![format!("{}\n", initialize())],
+            Duration::from_secs(5),
+        )?;
+        let status = exit_within(&mut child.0, Duration::from_secs(5))?;
+        check(status.code() == Some(1), || format!("exit {status}"))?;
+        drop(stdin);
+        record(sandbox, evidence)
+    })
 }
 
 /// Row 2: a client that never reads stderr. 3,000 refused calls each write
@@ -1017,40 +1087,47 @@ fn mcp_e2e_a_held_stdout_holds_back_no_eof_or_framing_failure() -> TestResult {
 /// comes, and EOF still exits 0.
 #[test]
 fn mcp_e2e_a_held_stderr_holds_back_no_reply_or_eof() -> TestResult {
-    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
-    let mut child = Reaped(unauthorized(&sandbox, Stdio::piped(), Stdio::piped())?);
-    let child = &mut child.0;
-    let held = child.stderr.take();
-    let stdout = child.stdout.take().ok_or("no stdout")?;
-    let mut stdin = child.stdin.take().ok_or("no stdin")?;
-    let (lines, replies) = mpsc::channel();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            let Ok(line) = line else { return };
-            if lines.send(line).is_err() {
-                return;
+    turnless("mcp_e2e_held_stderr", |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let mut child = Reaped(unauthorized(sandbox, Stdio::piped(), Stdio::piped())?);
+        let held = child.0.stderr.take();
+        let stdout = child.0.stdout.take().ok_or_else(|| infra("no stdout"))?;
+        let mut stdin = child.0.stdin.take().ok_or_else(|| infra("no stdin"))?;
+        let (lines, replies) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { return };
+                if lines.send(line).is_err() {
+                    return;
+                }
             }
+        });
+        let reply = |replies: &mpsc::Receiver<String>| -> Result<Value, ScenarioError> {
+            let line = replies
+                .recv_timeout(REPLY)
+                .map_err(|_| failure("no reply in time"))?;
+            serde_json::from_str(&line).map_err(infra)
+        };
+        stdin = drive(stdin, vec![format!("{}\n", initialize())], REPLY)?;
+        reply(&replies)?;
+        for id in 1..=3000 {
+            let call = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"status\",\"arguments\":{{}}}}}}\n"
+            );
+            stdin = drive(stdin, vec![call], REPLY)?;
+            let answer = reply(&replies)?;
+            check(
+                answer["id"] == id
+                    && answer["result"]["structuredContent"]["error"]["kind"] == "not_authorized",
+                || format!("call {id}: {answer}"),
+            )?;
         }
-    });
-    writeln!(stdin, "{}", initialize())?;
-    replies.recv_timeout(REPLY)?;
-    for id in 1..=3000 {
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"status","arguments":{{}}}}}}"#
-        )?;
-        let reply: Value = serde_json::from_str(&replies.recv_timeout(REPLY)?)?;
-        assert_eq!(reply["id"], id);
-        assert_eq!(
-            reply["result"]["structuredContent"]["error"]["kind"],
-            "not_authorized"
-        );
-    }
-    drop(stdin);
-    let status = exit_within(child, Duration::from_secs(5))?;
-    assert_eq!(status.code(), Some(0));
-    drop(held);
-    Ok(())
+        drop(stdin);
+        let status = exit_within(&mut child.0, Duration::from_secs(5))?;
+        check(status.code() == Some(0), || format!("exit {status}"))?;
+        drop(held);
+        record(sandbox, evidence)
+    })
 }
 
 // --------------------------------------------- with the daemon's failpoints
@@ -1237,10 +1314,35 @@ fn mcp_e2e_a_long_wait_steps_on_fresh_connections() -> TestResult {
     )
 }
 
+/// After a held read's cancellations and a queued call: a `ping` answered
+/// first (the barrier: the server has taken both), then the daemon counts
+/// the drained connection and the probe only, and the server holds one
+/// connection.
+#[cfg(feature = "test-failpoints")]
+fn drained_on_one_connection(
+    server: &mut Mcp,
+    probe: &mut Raw,
+    baseline: &[String],
+) -> Result<(), ScenarioError> {
+    server.send(&json!({"jsonrpc":"2.0","id":4,"method":"ping"}))?;
+    let pong = server.recv()?;
+    check(pong["id"] == 4, || {
+        format!("the cancelled call was answered: {pong}")
+    })?;
+    let sockets = sockets(probe)?;
+    check(sockets["in_use"] == 2, || {
+        format!("the drained read and the probe only: {sockets}")
+    })?;
+    let held = sockets_of(server.child.id(), baseline)?;
+    check(held.len() == 1, || {
+        format!("the server holds one connection: {held:?}")
+    })
+}
+
 /// Row 10: an unwatched `events` page read (`wait_ms` 0) held in its Store
 /// read (`store.read.stall`), cancelled three times with a call queued
 /// behind it: no response for it, the server keeps its one connection
-/// until the read's reply (`daemon/status.sockets.in_use` never counts a
+/// until the read's reply (`daemon/status.sockets.in_use` counts no
 /// second), and the queued call starts only then.
 #[cfg(feature = "test-failpoints")]
 #[test]
@@ -1277,26 +1379,112 @@ fn mcp_e2e_a_cancelled_unwatched_read_drains_on_one_connection() -> TestResult {
             }
             server.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
                 "params":{"name":"status","arguments":{}}}))?;
-            // Best effort over a window: the queued call opens no second
-            // connection while the read is held.
-            let window = Instant::now() + Duration::from_millis(500);
-            while Instant::now() < window {
-                let sockets = sockets(&mut probe)?;
-                check(sockets["in_use"] == 2, || {
-                    format!("the drained read and the probe only: {sockets}")
-                })?;
-                let held = sockets_of(server.child.id(), &baseline)?;
-                check(held.len() == 1, || {
-                    format!("the server holds one connection: {held:?}")
-                })?;
-                thread::sleep(Duration::from_millis(20));
-            }
+            drained_on_one_connection(&mut server, &mut probe, &baseline)?;
             controller.disarm(STALL).map_err(infra)?;
             controller.release(STALL, next).map_err(infra)?;
             let reply = server.recv()?;
             check(
                 reply["id"] == 3 && reply["result"]["isError"] == false,
                 || format!("the queued call, after the drain: {reply}"),
+            )?;
+            let (status, _, _) = server.close()?;
+            check(status.code() == Some(0), || format!("exit {status}"))?;
+            record(sandbox, evidence)
+        },
+    )
+}
+
+/// `pi` in the sandbox: the fake vendor replaying a Pi models probe that
+/// never answers, VIA's private Pi agent directory, and the daemon config
+/// naming the binary. Returns the program's path.
+#[cfg(feature = "test-failpoints")]
+fn silent_pi(sandbox: &Sandbox) -> Result<PathBuf, ScenarioError> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let root = sandbox
+        .state
+        .parent()
+        .ok_or_else(|| infra("sandbox state has no parent"))?;
+    let vendor = root.join("vendor");
+    daemon::private_dir(&vendor).map_err(infra)?;
+    let program = vendor.join("pi");
+    std::os::unix::fs::symlink(&sandbox.fake, &program).map_err(infra)?;
+    let probe = json!({
+        "source": "synthetic (via-o7k.1): a Pi models probe that never answers",
+        "argv": ["--mode","rpc","--no-session","--no-approve","-ne","-np","--offline"],
+        "deadline_ms": 20000,
+        "steps": [{"expect":{"line":{"type":"get_available_models"}}}, {"await_eof":{}}],
+    });
+    fs::write(
+        vendor.join("pi.replay.json"),
+        serde_json::to_vec(&probe).map_err(infra)?,
+    )
+    .map_err(infra)?;
+    let agent = sandbox.state.join("vendor/pi/agent");
+    for dir in [
+        sandbox.state.join("vendor"),
+        sandbox.state.join("vendor/pi"),
+        agent.clone(),
+    ] {
+        daemon::private_dir(&dir).map_err(infra)?;
+    }
+    let settings = agent.join("settings.json");
+    fs::write(&settings, br#"{"cacheWarming":"off"}"#).map_err(infra)?;
+    let config = sandbox.state.join("daemon.json");
+    fs::write(
+        &config,
+        json!({"harnesses":{"pi":{"binary":program}}}).to_string(),
+    )
+    .map_err(infra)?;
+    for file in [&settings, &config] {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).map_err(infra)?;
+    }
+    Ok(program)
+}
+
+/// Row 10 (round 2): `capabilities` whose `models` read is held in a real
+/// harness discovery (a Pi probe that never answers, bounded at 4 s by
+/// `VIA_TEST_MODELS_DISCOVERY_MS`), cancelled three times with a call
+/// queued behind it: no response, one connection until the discovery's
+/// reply, and the queued call answered only then.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn mcp_e2e_a_cancelled_capabilities_drains_its_blocked_models_discovery() -> TestResult {
+    scenario(
+        "mcp_e2e_drain_models",
+        |_| json!({"scripts":[]}),
+        |sandbox, evidence| {
+            let pi = silent_pi(sandbox)?;
+            let _daemon = Daemon::start_with(sandbox, evidence, |command| {
+                command.env("VIA_TEST_MODELS_DISCOVERY_MS", "4000");
+            })?;
+            let handle = handle_file(sandbox, ROOT_HANDLE)?;
+            let root = root_open(sandbox, evidence, "root_open", ROOT_HANDLE)?;
+            let mut probe = Raw::open(sandbox)?;
+            let mut server = Mcp::standalone(sandbox, &root, &handle)?;
+            server.init()?;
+            server.read(1, "status", &json!({}))?;
+            let baseline = sockets_of(server.child.id(), &[])?;
+            server.send(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":"capabilities","arguments":{"harness":"pi"}}}))?;
+            // The discovery started: `models` is in flight.
+            let launches = pi.with_extension("launches");
+            let deadline = Instant::now() + REPLY;
+            while fs::read_to_string(&launches).map_or(true, |text| text.trim().is_empty()) {
+                if Instant::now() >= deadline {
+                    return Err(failure("the Pi probe never started"));
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            for _ in 0..3 {
+                server.send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2}}))?;
+            }
+            server.send(&json!({"jsonrpc":"2.0","id":3,"method":"tools/call",
+                "params":{"name":"status","arguments":{}}}))?;
+            drained_on_one_connection(&mut server, &mut probe, &baseline)?;
+            let reply = server.recv()?;
+            check(
+                reply["id"] == 3 && reply["result"]["isError"] == false,
+                || format!("the queued call, after the discovery: {reply}"),
             )?;
             let (status, _, _) = server.close()?;
             check(status.code() == Some(0), || format!("exit {status}"))?;

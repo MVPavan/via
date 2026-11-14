@@ -16,7 +16,10 @@ JSON at all is answered `-32700` (JSON-RPC's parse error) rather than
 `-32600`, and §2.2's 4 MiB queue bound counts each queued call's whole
 request line, which is never less than its arguments. Its first review
 (rv-mcp-m1) added §2.1's output rule, §2.3's Store check and
-`daemon_unreachable` reason `other_store`, and §5.3's ordering rules.
+`daemon_unreachable` reason `other_store`, and §5.3's ordering rules;
+round 2 made the Store check an exchange of its own with the gate before
+every exchange (§2.3), and fixed §2.1's and §5.3's stdout rules (exact
+bounds, writer failure, cancellation up to the first accepted byte).
 
 **Rule for every choice below: the smallest mechanism that lets an agent
 delegate through VIA without gaining authority or bounds.** "C1 §n" refers
@@ -81,9 +84,12 @@ a server restart rests on caller-supplied keys (§4.3).
 - **Output never holds back serving.** stdout and stderr are queues that
   the server never waits on; their writers drain them. A client that stops
   reading stdout therefore delays no deadline, cancellation, EOF or framing
-  failure. stdout holds at most 1,024 lines and 16 MiB; past either, the
-  client has stopped reading while it keeps writing, and the server ends
-  (exit 1). stderr holds 64 lines; past that a line is dropped and counted,
+  failure. stdout holds at most 1,024 lines and 16 MiB, the line being
+  written included (each line keeps its share until written or dropped);
+  past either, the client has stopped reading while it keeps writing, and
+  the server ends (exit 1). A stdout write that fails (the reader is gone)
+  also ends the server, exit 1, whether or not stdin is still open.
+  stderr holds 64 lines; past that a line is dropped and counted,
   and the count is written before the next line that fits. Input is taken
   ahead of a running call's reply (so a cancellation already received
   applies first), but at most 16 frames in a row before the running call
@@ -134,10 +140,17 @@ a server restart rests on caller-supplied keys (§4.3).
   the guard (§2.4), with `hello`'s `daemon_pid`, or the socket peer's pid
   when `hello` names none (a `version_mismatch` reply), so that no restart
   traffic precedes it. Then, as the CLI (`client.rs` `request_within`), a
-  normal `hello` is followed by `daemon/status` on the same connection:
-  a daemon whose `store_path` is not this state directory's Store gets no
-  request, and the call is `daemon_unreachable` with `data.reason:
-  "other_store"`. The request then follows on that connection.
+  normal `hello` is followed by the **Store check**, `daemon/status` on
+  the same connection: a daemon whose `store_path` is not this state
+  directory's Store gets no request, and the call is `daemon_unreachable`
+  with `data.reason: "other_store"`. The request then follows on that
+  connection. The Store check is an exchange of its own: a read the
+  daemon does not watch, so once sent it is drained to its reply on
+  cancellation or at D like any unwatched read (§5.3), whatever the
+  requested method is. Before each exchange of a call (a mismatched
+  daemon's `daemon/stop`, the Store check, the requested method) the
+  server checks the call's cancellation and D: after either, nothing more
+  is sent.
 - **Refused connections.** A connection closed before the `hello` reply
   (no free socket slot, or a stopping daemon) is retried with backoff
   (100 ms doubling to 2 s) while D allows, then answered
@@ -490,15 +503,21 @@ take 20 s (`intake.rs` `DISCOVERY_BOUND`).
 
 **Cancellation.** On `notifications/cancelled` for an admitted call the
 server sends no response for it (MCP cancellation): no line of the call
-is queued after it, and a line already queued but not yet taken by the
-stdout writer is dropped, also when the call has ended meanwhile. A
-cancelled call starts no further C1 request; one whose reply is ready
-together with its cancellation takes the cancellation. Then:
+is queued after it, and a line already queued is dropped unless stdout
+has already accepted part of it, also when the call has ended meanwhile
+and while the writer waits for stdout to take the line's first byte. A
+line stdout accepted in part is finished, since a partial line would break
+the framing of every later one. The same holds for the server's own answer
+to a call (`expired`, `server_busy`, `invalid_params` or a refused
+envelope): a cancellation of its id drops it while stdout holds it. A
+cancelled call sends no further C1 exchange (§2.3); one whose reply is
+ready together with its cancellation takes the cancellation. Then:
 
 - **queued:** the call is dropped; nothing was sent;
 - **a peer-watched read running:** the server closes the connection;
-- **any other request running** (an unwatched read, or a mutation): the
-  server keeps the connection and **drains** the reply, discarding it.
+- **any other exchange running** (an unwatched read, a mutation, or the
+  Store check before any method): the server keeps the connection and
+  **drains** the reply, discarding it; nothing is sent after it.
   Closing early would free no slot, and the next call's connection would
   be a second socket. A mutation's caller learns the outcome by repeating
   the call (§4.3).
@@ -517,7 +536,8 @@ it passes during a running call, the call is answered at once
 (`outcome_unknown` for a mutation, §5.1's table for a read) and its
 request is handled as for a cancellation. A reply first seen at D loses to
 D; a transport failure seen at D keeps its own reason (`no_socket`). No
-request is started at or after D. A drain then lasts until the
+exchange is started at or after D: a Store check that replies at D is
+followed by no requested method. A drain then lasts until the
 daemon replies or closes the connection; the server sets no timer on it.
 Each C1 request is bounded by the daemon's own limits (`close`, C1 §3.6,
 can outlast its own `deadline_ms` while a lane drains). While a drain
