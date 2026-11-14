@@ -1,8 +1,10 @@
-# Worktrees: caller recipe now, VIA provisioning decided at the MCP checkpoint
+# Worktrees: caller recipe now, VIA provisioning decided at MCP B-AUTH
 
 Status: **accepted 2026-11-14** (bead via-4yf, design pass; revisions r1
 and r2 after critical reviews; owner decisions in §8). Plan §7.2 item 8
-(the "workspace lease") is deferred to the MCP checkpoint (§7). No spec or
+(the "workspace lease") is deferred to the MCP checkpoint: B-AUTH
+(via-o7k.4, `docs/workstreams/mcp/roadmap.md`), with the Q4 live check run
+first (§7). No spec or
 roadmap is written, because nothing is being built. §9 scopes the smaller
 build that the checkpoint would decide on.
 
@@ -85,7 +87,8 @@ Corrections to revision r0, which claimed:
 - **An MCP agent parent provisions its writers' worktrees.** This is
   scheduled, not hypothetical: plan item 7 lets VIA-spawned agents delegate
   through VIA, the skill gives every writer its own worktree, and the MCP
-  design (via-o7k) is running now.
+  design (via-o7k) is accepted with agent parents (its part B) behind the
+  B-AUTH review (via-o7k.4).
 - **A caller without a shell or git,** for example a hosted façade. A thin
   SDK spawns the `via` binary. That says nothing about whether its process
   can run git or write the repository, so such callers have to be
@@ -124,8 +127,9 @@ Size estimate (unverified): three or four slices for §9.
    checks the worktree's identity, handles leftover branches and
    `initializing` locks, and leaves removal to the user, reporting each
    worktree's state and the commands the user may run (§6).
-3. **Checkpoint: decide VIA provisioning when the MCP design (via-o7k) is
-   accepted,** using the scenario and decision rule in §7. If the rule says
+3. **Checkpoint: decide VIA provisioning at B-AUTH** (via-o7k.4, the design
+   review of MCP part B's delegation gate in `docs/workstreams/mcp/roadmap.md`),
+   using the scenario and decision rule in §7. If the rule says
    build, the build is §9 (creation, association and retention; never
    deletion), with its own spec and roadmap.
 4. **Live check Q4 (F12) before the checkpoint**, because the decision
@@ -142,7 +146,7 @@ it.
 This is the candidate at the checkpoint. For a shell caller it buys almost
 nothing. For a limited-bound agent parent it may be the only way to give a
 writer its own worktree. It is not built now, because that parent does not
-exist yet and its bound model is being designed in via-o7k.
+exist yet and its delegation gate is reviewed at B-AUTH (via-o7k.4).
 
 **C. The caller recipe** (§6). Chosen now. It costs nothing in Core and
 covers the observed needs.
@@ -152,7 +156,7 @@ covers the observed needs.
 Applied 2026-11-14 to `skills/via-coordinator/SKILL.md` (§5 "A writer's
 worktree", §9 "Report the worktrees, then stop"), with its helpers in
 `skills/via-coordinator/worktree.sh`. Those are the maintained copy, revised
-after four critical reviews. The creation recipe below is the design-time
+after five critical reviews. The creation recipe below is the design-time
 evidence they were built from. Its removal step no longer applies. The
 skill adds:
 
@@ -161,27 +165,49 @@ skill adds:
 - **no automated removal.**
 
 **Removal stays with the user.** The coordinator never removes, moves or
-prunes a worktree and never deletes a branch. A read-only `wt_report`
-shows, per worktree:
-- its path and branch;
+prunes a worktree and never deletes a branch. `wt_make` records each task
+in the run directory before `git worktree add` and marks it made after;
+that record, not branch names, is the inventory. A read-only `wt_report`
+shows, per recorded task:
+- its path and branch, or a mismatch (never marked made, or its branch or
+  worktree gone);
 - whether its actual HEAD is merged into the target commit;
-- whether the session closed quiescent with no leftovers;
+- whether the session closed quiescent (C1 leaves `leftovers` null unless
+  the close stopped the server, so null proves nothing);
+- whether any of this user's processes has its working directory or an
+  open file inside, from `/proc`; "unknown", and no commands, where `/proc`
+  cannot be read;
 - its tracked, untracked and ignored file counts;
+- assume-unchanged and skip-worktree entries, whose changes status hides,
+  and populated submodules;
 - whether it is locked.
 
-For a worktree that is merged, quiescent, unlocked and clean apart from
-ignored files, it prints two commands for the user to run themselves:
-`git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`
-(no `--force`; the setting keeps git's untracked-file refusal, F8) and
-`git branch -d`. It warns that removal deletes ignored files such as
-reports and build output. It also warns that the commands reflect a
-snapshot: `git worktree remove` does not recheck that HEAD is merged.
+The identity check also requires the worktree's git directory to lie under
+the repository's `worktrees/` and its `gitdir` file to point back at this
+path's `.git`.
 
-The report reads git without side effects. Its `git status` runs with
-`--no-optional-locks`, which keeps the index from being refreshed, and
+For a worktree that passes all of these, it prints commands for the user
+to run themselves. The removal is guarded by the report's snapshot: it
+rechecks that HEAD is the reported commit and is merged into the target,
+then runs `git -C <repo> -c status.showUntrackedFiles=all worktree remove
+<path>` (no `--force`; the setting keeps git's untracked-file refusal, F8).
+`git branch -d` is printed only when the branch is merged into what that
+command checks against (its upstream, else the repository's HEAD);
+otherwise a note says why, and `-D` is never suggested. It warns that
+removal deletes ignored files such as reports and build output, and that a
+change between the removal's recheck and the removal is not caught.
+
+The report changes no git state and no files. Its `git status` and
+`git ls-files` run with `--no-optional-locks`, which keeps the index from being refreshed, and
 `core.fsmonitor=false`, which keeps any FSMonitor hook or daemon from
-starting (probe: a configured hook runs on plain `status`). Its other git
-calls run no hooks and no FSMonitor.
+starting (probe: a configured hook runs on plain `status`); none runs a
+hook. Git may still run configured clean or process filters (git-lfs, for
+example) to compare file content, and `via status` may start the VIA
+daemon. Processes that `/proc` does not show (another user's, non-dumpable
+ones, or ones outside this system, such as a Windows editor under WSL)
+are not seen. This user's processes whose entries cannot be read (such as
+`systemd --user`) are named in the report but do not withhold the
+commands; withholding on them would withhold on most systemd hosts.
 
 **Why.** Every automated design reviewed could lose refs or objects:
 - **Delete after checks** (inventory, approval digest, content
@@ -261,8 +287,10 @@ make_worktree() {
 
 ## 7. Checkpoint and revisit conditions
 
-**Checkpoint: acceptance of the MCP design (via-o7k).** Representative
-scenario, which that design's acceptance answers:
+**Checkpoint: B-AUTH (via-o7k.4),** the design review of MCP part B's
+delegation gate. `docs/workstreams/mcp/roadmap.md` lists this scenario and
+rule among the deferred decisions B-AUTH answers, with the Q4 live check
+run first. Representative scenario:
 
 > **Layout.** Two sibling directories under `/work/proj`:
 > - `/work/proj/repo` is the main checkout; its common git directory is
@@ -295,18 +323,18 @@ scenario, which that design's acceptance answers:
 scenario grants. A probe that adds authority (a wider bound, another write
 root, `full`) is recorded, but it does not decide.
 - **Build §9** only if all of these hold:
-  - the accepted MCP design admits the scenario;
+  - the design B-AUTH approves admits the scenario;
   - Q4 shows that the parent, inside exactly this bound, cannot run
     `git worktree add` for a writer, for example because Codex's sandbox
     protects `.git` beneath a writable root;
   - the design offers no pre-provisioning instead (the root's caller
     creating the destinations before delegation and naming them in the
     brief).
-- **Stay deferred** if the MCP design gives such parents only `full`
+- **Stay deferred** if B-AUTH gives such parents only `full`
   bounds (F11), if pre-provisioning is accepted, or if the parent succeeds
   inside exactly this bound.
 
-The subscription design records its own MCP checkpoint (via-3ew).
+B-AUTH also answers the subscription design's scenarios (via-3ew).
 
 **Recipe incidents (observed trigger):**
 - **Workload:** writer worktrees created with the §6 recipe, in VIA's own
@@ -328,11 +356,12 @@ capability stated, reopens Q3.
 ## 8. Owner decisions and the questions as asked
 
 Decided by the owner on 2026-11-14:
-- **Q1:** defer item 8 to the MCP checkpoint.
+- **Q1:** defer item 8 to the MCP checkpoint, which is B-AUTH
+  (via-o7k.4).
 - **Q2:** apply the recipe to the coordinator skill now (done).
 - **Q5:** the name is **provisioned worktree**.
 - **Q3, Q4 and Q6:** stay as recommended. The build waits for the
-  checkpoint. The Q4 live check runs before the checkpoint, inside the §7
+  checkpoint. The Q4 live check runs before B-AUTH, inside the §7
   scenario bound. If the build goes ahead, authority is a root-level grant.
 
 The questions as asked:

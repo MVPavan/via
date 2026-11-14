@@ -168,9 +168,15 @@ time, in any shell:
 wt_make fix-login || exit 1      # sets WORKTREE and BRANCH; spawn in this shell, nothing on STOP
 ```
 
-- `wt_make` is safe to rerun. It accepts an existing worktree only if it
-  is exactly the top of this repository's linked worktree, is unlocked,
-  is on `refs/heads/$BRANCH` and is built from the pinned commit.
+- `wt_make` records the task in `$RUN/<task>.worktree` before it runs
+  `git worktree add`, and marks it made once the worktree checks out.
+  These records are the run's inventory.
+- `wt_make` is safe to rerun. It accepts only a task it marked made whose
+  worktree is still exactly the top of this repository's linked worktree,
+  with git's records pointing back at it, is unlocked, is on
+  `refs/heads/$BRANCH` and is built from the pinned commit. A task recorded
+  but never marked made, or a path or branch this run did not record, is a
+  `STOP`.
 - On `STOP`, do not delete or force anything: show the message to the user.
 - The writer does not see uncommitted edits in the repository. Commit what
   it needs before `wt_setup`.
@@ -467,42 +473,57 @@ when satisfied.
 
 Never remove, move or prune a worktree, and never delete a branch. Each
 automated way of doing it could lose commits or files, so removal is the
-user's own act. After the tree close above, record each writer's close
-result and run the read-only report:
+user's own act. After the tree close above, if the run made worktrees,
+record each writer's close result and run the read-only report. A run
+without writers has no `$RUN/worktree.env` and skips this:
 
 ```bash
-. "$RUN/worktree.sh" || exit 1
-for TASK in $(wt_tasks); do      # the run's writer tasks
-  S=$(jq -er .session_id "$RUN/$TASK.spawn.json") || continue
-  via close "$S" --handle-file "$RUN/root.handle" --json > "$RUN/$TASK.close.tmp" \
-    && mv "$RUN/$TASK.close.tmp" "$RUN/$TASK.close.json"   # a closed session returns its stored result
-done
-wt_report
+if [ -e "$RUN/worktree.env" ]; then
+  . "$RUN/worktree.sh" || exit 1
+  tasks=$(wt_tasks) || exit 1    # the run's writer tasks, from its inventory
+  for TASK in $tasks; do
+    S=$(jq -er .session_id "$RUN/$TASK.spawn.json") || continue
+    via close "$S" --handle-file "$RUN/root.handle" --json > "$RUN/$TASK.close.tmp" \
+      && mv "$RUN/$TASK.close.tmp" "$RUN/$TASK.close.json"   # a closed session returns its stored result
+  done
+  wt_report
+fi
 ```
 
-For each worktree, `wt_report` shows:
-- its path and branch;
+For each recorded task, `wt_report` shows:
+- its path and branch, or a `MISMATCH` if the task was never marked made
+  or its branch or worktree is gone;
 - whether its actual HEAD is merged into the target;
-- whether the session closed `quiescent` with no leftovers;
+- whether the session closed `quiescent`;
+- whether any of this user's processes has its working directory or an
+  open file inside (read from `/proc`; `unknown` where it cannot be read);
 - counts of tracked changes, untracked files and ignored files;
+- index entries whose changes status hides (assume-unchanged,
+  skip-worktree) and populated submodules;
 - whether it is locked.
 
-For a worktree that is merged, quiescent, unlocked and has no tracked
-changes or untracked files, it prints two commands. The first is
+For a worktree that is merged, quiescent, with no process inside, no
+tracked changes or untracked files, no hidden entries or populated
+submodules, and unlocked, it prints the commands. The removal first
+rechecks that HEAD is still the reported commit and merged, then runs
 `git -C <repo> -c status.showUntrackedFiles=all worktree remove <path>`;
 the setting keeps git's refusal on untracked files, and there is never a
-`--force`. The second is `git branch -d`. For any other worktree it says
-why none are offered.
+`--force`. It prints `git branch -d` only when the branch is merged into
+what that command checks against (its upstream, else the repository's
+HEAD), and otherwise a note; never `-D`. For any other worktree it says
+why no commands are offered.
 
-The report reads git without side effects: its `git status` runs with
-`--no-optional-locks` and `core.fsmonitor=false`.
+The report changes no git state and no files: its `git status` and
+`git ls-files` run with `--no-optional-locks` and `core.fsmonitor=false`. Git may still run
+configured clean or process filters (git-lfs, for example) to compare file
+content, and `via status` may start the VIA daemon.
 
 Show the whole output to the user and stop. The commands are for the user
 to run, if they choose, after saving what they want to keep:
 - Removal deletes ignored files such as reports and build output.
-- The commands reflect the moment of the report. `git worktree remove`
-  does not recheck that HEAD is merged, so if a worktree changes, rerun
-  `wt_report` first.
+- The commands reflect the moment of the report. A change between the
+  removal's own recheck and the removal is not caught; if a worktree
+  changes, rerun `wt_report` first.
 
 Never run them yourself.
 

@@ -11,7 +11,7 @@ Routing map: read a path only when its trigger applies.
 | Public C1 VIA API contract | `docs/specs/via-api-v1.md` |
 | Internal C2 adapter contract | `docs/specs/adapter-contract.md` |
 | Parent/child ownership, mailbox, tree operations (proposed) | `docs/specs/ownership.md`; boundary in `docs/brainstorms/ownership-decision.md`; slices in `docs/workstreams/ownership/roadmap.md` |
-| Worktrees for writers; whether VIA should provision them: deferred to the MCP checkpoint (accepted) | `docs/brainstorms/workspace-lease-decision.md` |
+| Worktrees for writers; whether VIA should provision them: deferred to MCP B-AUTH (accepted) | `docs/brainstorms/workspace-lease-decision.md` |
 | Global or per-tree event feed, push/streaming, "subscription" (plan item 6; deferred to the MCP checkpoint, accepted) | `docs/brainstorms/subscription-decision.md` |
 | Writing Rust code: coding standard | `.repo-context/coding-style.md` |
 | Agent-facing MCP server `via mcp`, injection into children (accepted; part A first, part B behind B-AUTH) | `docs/specs/mcp.md`; decision `docs/brainstorms/mcp-decision.md`; slices `docs/workstreams/mcp/roadmap.md` |
