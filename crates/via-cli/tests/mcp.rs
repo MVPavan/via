@@ -3,9 +3,11 @@
 //! tool's result against its C1 method's, the scope rule and node
 //! validation, the standalone guard's process shapes (spec
 //! `docs/specs/mcp.md` §2.4), socket contention and its counter, a held
-//! stdout and stderr, and a secrecy scan. In test builds, with the
-//! daemon's failpoints: a cancelled wait releasing its registered waiter, a
-//! long wait's steps on fresh connections, and a drained unwatched read.
+//! stdout and stderr, a cancellation while stdout is a full pipe, and a
+//! secrecy scan. In test builds, with the daemon's failpoints: a cancelled
+//! wait releasing its registered waiter, a long wait's steps on fresh
+//! connections, a drained unwatched read, and auto-started daemons reaped
+//! after their idle exits.
 //! The protocol, admission, deadline and drain cases also run in-process
 //! with paused time (`src/mcp/tests.rs`).
 
@@ -668,7 +670,7 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
 /// The client lines every guarded server gets: one `status` of the node.
 fn guard_lines() -> Value {
     json!([
-        {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}},
+        {"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0"}}},
         {"jsonrpc":"2.0","method":"notifications/initialized"},
         {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status","arguments":{}}},
     ])
@@ -991,7 +993,8 @@ fn exit_within(child: &mut Child, within: Duration) -> Result<ExitStatus, Scenar
 
 fn initialize() -> String {
     json!({"jsonrpc":"2.0","id":0,"method":"initialize",
-        "params":{"protocolVersion":"2025-11-25","capabilities":{}}})
+        "params":{"protocolVersion":"2025-11-25","capabilities":{},
+            "clientInfo":{"name":"test","version":"0"}}})
     .to_string()
 }
 
@@ -1082,6 +1085,72 @@ fn mcp_e2e_a_closed_stdout_ends_the_server_with_exit_1() -> TestResult {
     })
 }
 
+/// Review crit-mcp-m1 row 1, through the binary: the server's stdout is
+/// a pipe the test filled to the brim, so a refused call's answer waits
+/// for its first byte. Cancelled then, it is never written; the next
+/// call's answer is. Its stderr line orders the cancellation before it.
+#[test]
+fn mcp_e2e_a_call_cancelled_while_stdout_is_full_writes_nothing() -> TestResult {
+    turnless("mcp_e2e_full_stdout", |sandbox, evidence| {
+        let _daemon = Daemon::start(sandbox, evidence)?;
+        let (read, write) = rustix::pipe::pipe().map_err(infra)?;
+        let filler = write.try_clone().map_err(infra)?;
+        let mut child = Reaped(unauthorized(sandbox, Stdio::from(write), Stdio::piped())?);
+        let stderr = child.0.stderr.take().ok_or_else(|| infra("no stderr"))?;
+        let (lines, diagnostics) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { return };
+                if lines.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        let refused = |diagnostics: &mpsc::Receiver<String>| -> Result<(), ScenarioError> {
+            let line = diagnostics
+                .recv_timeout(REPLY)
+                .map_err(|_| failure("no diagnostic in time"))?;
+            check(line.ends_with("status: -: not_authorized"), || line)
+        };
+        let mut stdout = BufReader::new(fs::File::from(read));
+        let stdin = child.0.stdin.take().ok_or_else(|| infra("no stdin"))?;
+        let mut stdin = drive(stdin, vec![format!("{}\n", initialize())], REPLY)?;
+        let mut line = String::new();
+        stdout.read_line(&mut line).map_err(infra)?;
+        // Whole pages: the empty pipe then holds exactly its size.
+        let size = rustix::pipe::fcntl_getpipe_size(&filler).map_err(infra)?;
+        let page = vec![b'x'; 4096];
+        for _ in 0..size / page.len() {
+            rustix::io::write(&filler, &page).map_err(infra)?;
+        }
+        let call = |id: u64| {
+            format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"tools/call\",\"params\":{{\"name\":\"status\",\"arguments\":{{}}}}}}\n"
+            )
+        };
+        stdin = drive(stdin, vec![call(7)], REPLY)?;
+        refused(&diagnostics)?;
+        // Time for the writer to take the answer and wait on the full pipe;
+        // the in-process test (`mcp_output_a_call_cancelled_before_a_full_pipe_…`)
+        // has the exact milestone.
+        thread::sleep(Duration::from_millis(300));
+        let cancel = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7,"reason":"test"}}"#;
+        stdin = drive(stdin, vec![format!("{cancel}\n"), call(8)], REPLY)?;
+        refused(&diagnostics)?;
+        let mut head = vec![0; size];
+        std::io::Read::read_exact(&mut stdout, &mut head).map_err(infra)?;
+        line.clear();
+        stdout.read_line(&mut line).map_err(infra)?;
+        let answer: Value = serde_json::from_str(&line).map_err(infra)?;
+        check(answer["id"] == 8, || format!("after the filler: {answer}"))?;
+        drop(stdin);
+        let status = exit_within(&mut child.0, Duration::from_secs(5))?;
+        check(status.code() == Some(0), || format!("exit {status}"))?;
+        drop(filler);
+        record(sandbox, evidence)
+    })
+}
+
 /// Row 2: a client that never reads stderr. 3,000 refused calls each write
 /// a diagnostic line, far more than the pipe holds: every reply still
 /// comes, and EOF still exits 0.
@@ -1160,6 +1229,39 @@ fn sockets_of(pid: u32, baseline: &[String]) -> Result<Vec<String>, ScenarioErro
     Ok(sockets)
 }
 
+/// `pid`'s children, each with its state letter (`Z`: a zombie).
+#[cfg(feature = "test-failpoints")]
+fn children_of(pid: u32) -> Result<Vec<(u32, char)>, ScenarioError> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir("/proc").map_err(infra)? {
+        let entry = entry.map_err(infra)?;
+        let Some(child) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse().ok())
+        else {
+            continue;
+        };
+        // Gone since the listing: not a child any more.
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // `pid (comm) state ppid …`; comm may hold anything but the last `)`.
+        let mut fields = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest.split_whitespace())
+            .ok_or_else(|| infra("unreadable stat"))?;
+        let state = fields.next().and_then(|state| state.chars().next());
+        let parent = fields.next().and_then(|parent| parent.parse::<u32>().ok());
+        if let (Some(state), Some(parent)) = (state, parent)
+            && parent == pid
+        {
+            children.push((child, state));
+        }
+    }
+    Ok(children)
+}
+
 /// Polls `hits` of `point` until it reaches `count`.
 #[cfg(feature = "test-failpoints")]
 fn await_hits(dir: &Path, point: &str, count: u64) -> Result<(), ScenarioError> {
@@ -1224,6 +1326,54 @@ fn mcp_e2e_a_cancelled_wait_releases_its_registered_daemon_waiter() -> TestResul
             record(sandbox, evidence)
         },
     )
+}
+
+/// Review crit-mcp-m1 row 2: each daemon `via mcp` auto-starts, which
+/// exits idle (lowered to 300 ms) after the call, is reaped: three
+/// start/exit cycles leave the server without a child, not even a zombie.
+/// The daemon is not stopped by the server; it exits on its own. No
+/// scenario harness: its daemon would be the one the server finds, and
+/// every daemon here is the server's own, gone by the end.
+#[cfg(feature = "test-failpoints")]
+#[test]
+fn mcp_e2e_auto_started_daemons_that_exit_idle_are_reaped() -> TestResult {
+    let sandbox = Sandbox::new(&json!({"scripts":[]}))?;
+    let sandbox = &sandbox;
+    {
+        let handle = handle_file(sandbox, ROOT_HANDLE)?;
+        let mut command = sandbox.command();
+        command
+            .args(["mcp", "--node", "r_9c2kq7m1zt4a", "--handle-file"])
+            .arg(&handle)
+            .env("VIA_TEST_IDLE_EXIT_MS", "300");
+        let mut server = Mcp::spawn(command)?;
+        server.init()?;
+        let pid = server.child.id();
+        for id in 1..=3 {
+            server.call(id, "status", &json!({}))?;
+            let started = children_of(pid)?;
+            check(started.iter().any(|(_, state)| *state != 'Z'), || {
+                format!("cycle {id}: no daemon was started: {started:?}")
+            })?;
+            let bound = Instant::now() + Duration::from_secs(20);
+            loop {
+                let children = children_of(pid)?;
+                if children.is_empty() {
+                    break;
+                }
+                if Instant::now() >= bound {
+                    return Err(failure(format!(
+                        "cycle {id}: children left after the daemon's idle exit: {children:?}"
+                    ))
+                    .into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let (status, _, _) = server.close()?;
+        check(status.code() == Some(0), || format!("exit {status}"))?;
+    }
+    Ok(())
 }
 
 /// Row 10: a `wait` past one step's bound (lowered to 1 s by

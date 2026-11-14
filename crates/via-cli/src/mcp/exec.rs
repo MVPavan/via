@@ -373,8 +373,11 @@ impl<D: C1> Execution<'_, D> {
     }
 
     /// The call ends at D: answered `at_deadline`, nothing more is sent.
+    /// Only an error is logged: a blocking read's last result is no failure.
     fn at_deadline(&mut self, at_deadline: &Value) -> Stop {
-        self.log(at_deadline);
+        if at_deadline["isError"] == true {
+            self.log(at_deadline);
+        }
         self.reply.answer(at_deadline);
         Stop::Ended
     }

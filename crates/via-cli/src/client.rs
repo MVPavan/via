@@ -274,9 +274,11 @@ impl Starter {
     }
 
     /// A daemon answered `hello`: the starting daemon's stderr pipe is
-    /// dropped, and its later writes fail silently.
+    /// dropped, and its later writes fail silently; the daemon is reaped.
     pub(crate) fn ready(&mut self) {
-        self.starting = None;
+        if let Some(starting) = self.starting.take() {
+            reap(starting.child);
+        }
     }
 
     /// What is left of the startup budget; fails once it is spent.
@@ -287,6 +289,31 @@ impl Starter {
         }
         Ok(left)
     }
+}
+
+/// A startup given up before `hello` (`via mcp` drops a call's pending
+/// connect at its deadline or cancellation) leaves its daemon running and
+/// reaped.
+impl Drop for Starter {
+    fn drop(&mut self) {
+        if let Some(starting) = self.starting.take() {
+            reap(starting.child);
+        }
+    }
+}
+
+/// Hands a daemon this process started to a thread that waits for its
+/// exit, so that a long-lived client (`via mcp`) keeps no zombie after the
+/// daemon exits idle. The daemon is never signalled: it is shared, and
+/// outlives the client that started it. A one-shot CLI exits first, and
+/// its daemon is reaped by init as before.
+fn reap(mut child: std::process::Child) {
+    // Without a thread, the child stays unreaped until this process exits.
+    drop(
+        std::thread::Builder::new()
+            .name("via-reap".to_owned())
+            .spawn(move || drop(child.wait())),
+    );
 }
 
 impl Starting {

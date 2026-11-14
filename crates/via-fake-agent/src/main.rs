@@ -285,7 +285,7 @@ fn agent_main() -> Result<(), Box<dyn std::error::Error>> {
                 grandchildren.push(spawn_grandchild(&sync_dir, &name)?);
             }
             Step::DumpEnvironment => dump_environment(&sync_dir)?,
-            Step::McpClient(client) => mcp_client::run(&sync_dir, *client)?,
+            Step::McpClient(client) => mcp_client::run(&sync_dir, &client)?,
             Step::Hang => loop {
                 thread::park();
             },

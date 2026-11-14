@@ -1,6 +1,6 @@
 //! The server's stdout and stderr (spec `docs/specs/mcp.md` §2.1, §5.3):
 //! bounded queues that never make the caller wait, each drained by its own
-//! writer task. Serving (deadlines, cancellation, EOF, framing failure)
+//! writer (a thread for the process's stdout, a task otherwise). Serving (deadlines, cancellation, EOF, framing failure)
 //! therefore never waits for a client that does not read its output.
 //!
 //! Policies: stdout holds at most [`LINES_MAX`] lines and [`BYTES_MAX`]
@@ -13,23 +13,33 @@
 //! written before the next line that fits; a stderr that fails is ignored.
 //!
 //! A call's line is dropped unwritten if the call is cancelled before
-//! stdout accepts any of its bytes, also while the writer waits for stdout
-//! to take the first. Once stdout accepted part of a line, the line is
-//! finished whatever happens to the call: a partial line would break the
-//! framing of every later one.
+//! the OS accepts any of its bytes, also while the writer waits for stdout
+//! to take the first. The process's own stdout ([`Stdout::Os`]) is written
+//! from a thread of its own with no buffer in between: for a call's line
+//! the writer waits until stdout reports room (`poll`), checks the call,
+//! and only then makes the `write` that hands the OS its first byte. Once
+//! the OS accepted part of a line, the line is finished whatever happens
+//! to the call: a partial line would break the framing of every later one.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+use std::{
+    fs::File,
+    io::{self, Write as _},
+    os::fd::OwnedFd,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
+use rustix::event::{PollFd, PollFlags};
 use serde_json::Value;
 use tokio::{
     io::{AsyncWrite, AsyncWriteExt},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
 };
 
+#[cfg(test)]
 use super::daemon::cancellation;
 
 /// Lines stdout may hold before the server ends.
@@ -41,6 +51,17 @@ pub(super) const BYTES_MAX: usize = 16 * 1024 * 1024;
 
 /// stderr lines held; later ones are dropped and counted.
 pub(super) const DIAGNOSTICS_MAX: usize = 64;
+
+/// Where stdout's lines go.
+pub(super) enum Stdout {
+    /// The process's stdout: its descriptor, written directly, so that
+    /// what a `write` accepted is what the OS accepted.
+    Os(OwnedFd),
+    /// A test's in-memory stdout, written by a task with the same
+    /// policies; what it accepted stands for what the OS accepted.
+    #[cfg(test)]
+    Writer(Box<dyn AsyncWrite + Unpin + Send>),
+}
 
 /// Why stdout ends the server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +88,9 @@ struct Shared {
     /// Holds [`DIAGNOSTICS_MAX`] lines.
     diagnostics: mpsc::Sender<Vec<u8>>,
     dropped: AtomicU64,
+    /// How often the [`Stdout::Os`] writer waited for room: a test's
+    /// milestone.
+    waits: AtomicUsize,
 }
 
 impl Shared {
@@ -107,6 +131,7 @@ impl Out {
             fault: watch::Sender::new(None),
             diagnostics,
             dropped: AtomicU64::new(0),
+            waits: AtomicUsize::new(0),
         }));
         let writers = Writers {
             lines: lines_rx,
@@ -177,17 +202,44 @@ impl Out {
             self.0.bytes_held.load(Ordering::Acquire),
         )
     }
+
+    /// How often the [`Stdout::Os`] writer waited for stdout to have room.
+    #[cfg(test)]
+    pub(super) fn waits(&self) -> usize {
+        self.0.waits.load(Ordering::Acquire)
+    }
 }
 
 impl Writers {
     /// Starts both writers on `tasks`; each ends when its output fails, or
-    /// once its queue is written after every [`Out`] is gone.
-    pub(super) fn spawn<W, E>(self, out: &Out, stdout: W, stderr: E, tasks: &mut JoinSet<()>)
+    /// once its queue is written after every [`Out`] is gone. The
+    /// [`Stdout::Os`] writer is a thread, which `tasks` holds a task of: a
+    /// write the OS holds cannot be cancelled, and process exit ends it.
+    pub(super) fn spawn<E>(self, out: &Out, stdout: Stdout, stderr: E, tasks: &mut JoinSet<()>)
     where
-        W: AsyncWrite + Unpin + Send + 'static,
         E: AsyncWrite + Unpin + Send + 'static,
     {
-        tasks.spawn(write_lines(stdout, self.lines, Arc::clone(&out.0)));
+        match stdout {
+            Stdout::Os(stdout) => {
+                let (done, ended) = oneshot::channel::<()>();
+                let shared = Arc::downgrade(&out.0);
+                let lines = self.lines;
+                let spawned = std::thread::Builder::new()
+                    .name("via-mcp-stdout".to_owned())
+                    .spawn(move || {
+                        write_lines_os(&File::from(stdout), lines, &shared);
+                        drop(done);
+                    });
+                if spawned.is_err() {
+                    out.0.fail(Fault::Failed);
+                }
+                tasks.spawn(async move { drop(ended.await) });
+            }
+            #[cfg(test)]
+            Stdout::Writer(stdout) => {
+                tasks.spawn(write_lines(stdout, self.lines, Arc::clone(&out.0)));
+            }
+        }
         tasks.spawn(write_diagnostics(
             stderr,
             self.diagnostics,
@@ -196,6 +248,7 @@ impl Writers {
     }
 }
 
+#[cfg(test)]
 async fn write_lines<W: AsyncWrite + Unpin>(
     mut stdout: W,
     mut lines: mpsc::Receiver<Line>,
@@ -221,6 +274,7 @@ async fn write_lines<W: AsyncWrite + Unpin>(
 
 /// Writes `line` unless its call is cancelled before stdout accepts any
 /// of it; once part of it is accepted, the rest follows.
+#[cfg(test)]
 async fn write_line<W: AsyncWrite + Unpin>(stdout: &mut W, line: &Line) -> std::io::Result<()> {
     let bytes = &line.bytes;
     let first = match &line.cancelled {
@@ -242,6 +296,75 @@ async fn write_line<W: AsyncWrite + Unpin>(stdout: &mut W, line: &Line) -> std::
     }
     stdout.write_all(&bytes[first..]).await?;
     stdout.flush().await
+}
+
+/// [`write_lines`] on the process's stdout, from a thread.
+fn write_lines_os(stdout: &File, mut lines: mpsc::Receiver<Line>, sender: &Weak<Shared>) {
+    while let Some(line) = lines.blocking_recv() {
+        let written = write_line_os(stdout, &line, sender);
+        if let Some(shared) = sender.upgrade() {
+            shared.release(line.bytes.len());
+            if written.is_err() {
+                shared.fail(Fault::Failed);
+            }
+        }
+        if written.is_err() {
+            return;
+        }
+    }
+}
+
+/// Whether `line`'s call was cancelled.
+fn dropped(line: &Line) -> bool {
+    line.cancelled
+        .as_ref()
+        .is_some_and(|cancelled| *cancelled.borrow())
+}
+
+/// Writes `line` to the descriptor itself. A call's line first waits for
+/// stdout to report room, then is dropped if its call was cancelled; the
+/// next `write` is what hands the OS its first byte. Once the OS accepted
+/// part of it, the rest follows. A nonblocking stdout that is full waits
+/// for room the same way.
+fn write_line_os(stdout: &File, line: &Line, shared: &Weak<Shared>) -> io::Result<()> {
+    let bytes = &line.bytes;
+    let mut written = 0;
+    let mut wait = line.cancelled.is_some();
+    while written < bytes.len() {
+        if written == 0 && dropped(line) {
+            return Ok(());
+        }
+        if wait {
+            if let Some(shared) = shared.upgrade() {
+                shared.waits.fetch_add(1, Ordering::AcqRel);
+            }
+            room(stdout)?;
+            wait = false;
+            continue;
+        }
+        let mut stdout = stdout;
+        match stdout.write(&bytes[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(count) => written += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => wait = true,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Blocks until stdout can take a byte, or has failed or hung up: the
+/// `write` that follows then reports it.
+fn room(stdout: &File) -> io::Result<()> {
+    let mut fds = [PollFd::new(stdout, PollFlags::OUT)];
+    loop {
+        match rustix::event::poll(&mut fds, None) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 async fn write_diagnostics<E: AsyncWrite + Unpin>(

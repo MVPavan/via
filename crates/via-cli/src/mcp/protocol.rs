@@ -108,13 +108,36 @@ pub(super) fn error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
+/// Whether a request's `params` has the shape of every MCP request's:
+/// absent, or an object.
+pub(super) fn params_shaped(params: Option<&Value>) -> bool {
+    matches!(params, None | Some(Value::Object(_)))
+}
+
 /// The `initialize` result: the client's version when served, else the
 /// newest; `tools` is the only capability; no `instructions` (owner Q2).
+/// The request's required members are checked first: `protocolVersion`,
+/// `capabilities` and `clientInfo` with its `name` and `version`.
 pub(super) fn initialize(params: Option<&Value>) -> Result<Value, &'static str> {
+    let Some(Value::Object(params)) = params else {
+        return Err("initialize needs params");
+    };
     let requested = params
-        .and_then(|params| params.get("protocolVersion"))
+        .get("protocolVersion")
         .and_then(Value::as_str)
         .ok_or("initialize needs params.protocolVersion")?;
+    if !params.get("capabilities").is_some_and(Value::is_object) {
+        return Err("initialize needs params.capabilities");
+    }
+    let client = params.get("clientInfo").and_then(Value::as_object);
+    let named = |member| {
+        client
+            .and_then(|client| client.get(member))
+            .is_some_and(Value::is_string)
+    };
+    if !named("name") || !named("version") {
+        return Err("initialize needs params.clientInfo with a name and a version");
+    }
     let version = VERSIONS
         .iter()
         .find(|version| **version == requested)
@@ -133,9 +156,15 @@ pub(super) fn progress(token: &Value, progress: u64, total: u64, message: &str) 
             "message": message}})
 }
 
-/// The request a `notifications/cancelled` names, if it is well formed.
+/// The request a `notifications/cancelled` names, if it is well formed:
+/// its `reason`, when given, a string, and its `_meta` an object.
 pub(super) fn cancelled_request(params: Option<&Value>) -> Option<&Value> {
+    let Some(Value::Object(params)) = params else {
+        return None;
+    };
+    let shaped = params.get("reason").is_none_or(Value::is_string)
+        && params.get("_meta").is_none_or(Value::is_object);
     params
-        .and_then(|params| params.get("requestId"))
-        .filter(|id| matches!(id, Value::String(_) | Value::Number(_)))
+        .get("requestId")
+        .filter(|id| shaped && matches!(id, Value::String(_) | Value::Number(_)))
 }

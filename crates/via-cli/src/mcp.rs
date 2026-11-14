@@ -19,7 +19,10 @@ mod tools;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::VecDeque, io, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque, io, os::fd::AsFd as _, path::PathBuf, pin::Pin, sync::Arc,
+    time::Duration,
+};
 
 use clap::Args;
 use serde_json::{Map, Value, json};
@@ -33,7 +36,7 @@ use tokio::{
 use daemon::C1;
 use exec::{Authority, Call, Context, Responder, tool_error};
 use frame::Frame;
-use output::{Fault, Out};
+use output::{Fault, Out, Stdout};
 use protocol::Message;
 use tools::Target;
 
@@ -90,10 +93,13 @@ pub(crate) async fn run(args: McpArgs) -> anyhow::Result<i32> {
         guard: guard::Guard::live(),
     };
     let context = Context::new(socket, node, authority, guard::marked());
+    // The descriptor itself, not tokio's buffered stdout: §5.3's boundary
+    // is the first byte the OS accepted (`output`).
+    let stdout = io::stdout().as_fd().try_clone_to_owned()?;
     Ok(serve(
         Arc::new(context),
         tokio::io::stdin(),
-        tokio::io::stdout(),
+        Stdout::Os(stdout),
         tokio::io::stderr(),
         frame::Limits::get(),
     )
@@ -114,17 +120,16 @@ enum End {
 
 /// Serves one MCP session over `input`, `output` and `diagnostics`; the
 /// exit code.
-async fn serve<D, R, W, E>(
+async fn serve<D, R, E>(
     context: Arc<Context<D>>,
     input: R,
-    output: W,
+    output: Stdout,
     diagnostics: E,
     limits: frame::Limits,
 ) -> i32
 where
     D: C1,
     R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
     E: AsyncWrite + Unpin + Send + 'static,
 {
     let mut reader = JoinSet::new();
@@ -339,6 +344,9 @@ impl<D: C1> Server<D> {
             }
             _ if !self.initialized => {
                 protocol::error(&id, protocol::INVALID_REQUEST, "initialize first")
+            }
+            "ping" | "tools/list" if !protocol::params_shaped(params.as_ref()) => {
+                protocol::error(&id, protocol::INVALID_PARAMS, "params must be an object")
             }
             "ping" => protocol::success(&id, &json!({})),
             "tools/list" => protocol::success(&id, &tools::list()),

@@ -28,7 +28,7 @@ use super::{
     exec::{Authority, Context},
     frame::{self, Frame},
     guard,
-    output::{Fault, Out},
+    output::{Fault, Out, Stdout},
     serve, session,
     tools::parse_target,
 };
@@ -293,7 +293,13 @@ fn served(
     let (input, server_in) = tokio::io::duplex(64 * 1024);
     let (server_out, output) = tokio::io::duplex(stdout);
     let (server_err, errors) = tokio::io::duplex(stderr);
-    let server = tokio::spawn(serve(context, server_in, server_out, server_err, limits));
+    let server = tokio::spawn(serve(
+        context,
+        server_in,
+        Stdout::Writer(Box::new(server_out)),
+        server_err,
+        limits,
+    ));
     Session {
         input: Some(input),
         output: BufReader::new(output),
@@ -329,7 +335,12 @@ fn start_injected(node: &str) -> Injected {
     let (out, writers) = Out::new();
     let (server_out, output) = tokio::io::duplex(64 * 1024 * 1024);
     let mut tasks = tokio::task::JoinSet::new();
-    writers.spawn(&out, server_out, tokio::io::sink(), &mut tasks);
+    writers.spawn(
+        &out,
+        Stdout::Writer(Box::new(server_out)),
+        tokio::io::sink(),
+        &mut tasks,
+    );
     let server = tokio::spawn(session(context, frames_rx, out));
     Injected {
         frames,
@@ -1111,7 +1122,12 @@ fn held_out() -> (Out, Held, tokio::task::JoinSet<()>) {
     let (out, writers) = Out::new();
     let held = Held::new();
     let mut tasks = tokio::task::JoinSet::new();
-    writers.spawn(&out, held.clone(), tokio::io::sink(), &mut tasks);
+    writers.spawn(
+        &out,
+        Stdout::Writer(Box::new(held.clone())),
+        tokio::io::sink(),
+        &mut tasks,
+    );
     (out, held, tasks)
 }
 
@@ -1156,6 +1172,136 @@ async fn mcp_output_a_line_partly_written_is_finished_after_its_call_is_cancelle
     let mut expected = line_of(&first);
     expected.extend(next);
     assert_eq!(held.written(), expected);
+}
+
+// ------------------------------------------- the process's stdout, a pipe
+
+/// A real pipe as the server's stdout ([`Stdout::Os`], written by its
+/// thread): the test's read end, and the [`Out`]. The write end is first
+/// filled to the brim when `full`, and left nonblocking when `nonblocking`.
+/// Returns the filler's length too.
+fn os_out(full: bool, nonblocking: bool) -> (Out, std::fs::File, usize, tokio::task::JoinSet<()>) {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let (read, write) = rustix::pipe::pipe().expect("pipe");
+    let flags = fcntl_getfl(&write).expect("flags");
+    let mut filler = 0;
+    if full {
+        fcntl_setfl(&write, flags | OFlags::NONBLOCK).expect("nonblocking");
+        // Whole pages, then single bytes, until the pipe takes no more.
+        for chunk in [4096, 1] {
+            while rustix::io::write(&write, &vec![b'x'; chunk]).is_ok_and(|count| count > 0) {
+                filler += chunk;
+            }
+        }
+    }
+    let flags = if nonblocking {
+        flags | OFlags::NONBLOCK
+    } else {
+        flags
+    };
+    fcntl_setfl(&write, flags).expect("flags");
+    // The test's reads are bounded (`read_until`).
+    let read_flags = fcntl_getfl(&read).expect("flags");
+    fcntl_setfl(&read, read_flags | OFlags::NONBLOCK).expect("nonblocking");
+    let (out, writers) = Out::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    writers.spawn(&out, Stdout::Os(write), tokio::io::sink(), &mut tasks);
+    (out, std::fs::File::from(read), filler, tasks)
+}
+
+/// Waits, in real time, until the stdout writer waited for room `count`
+/// times: the milestone that it holds the line it waits for.
+fn until_waits(out: &Out, count: usize) {
+    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    while out.waits() < count {
+        assert!(std::time::Instant::now() < bound, "the writer never waited");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Reads from the pipe until `got` holds `total` bytes, never more; a
+/// pipe that stops short of it fails the test at a 20 s bound.
+fn read_until(read: &mut std::fs::File, got: &mut Vec<u8>, total: usize) {
+    use std::io::Read as _;
+    let bound = std::time::Instant::now() + Duration::from_secs(20);
+    let mut buffer = vec![0; 64 * 1024];
+    while got.len() < total {
+        let want = (total - got.len()).min(buffer.len());
+        match read.read(&mut buffer[..want]) {
+            Ok(0) => panic!("stdout ended after {} bytes", got.len()),
+            Ok(count) => got.extend_from_slice(&buffer[..count]),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                assert!(
+                    std::time::Instant::now() < bound,
+                    "{} of {total} bytes in time",
+                    got.len()
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(error) => panic!("read: {error}"),
+        }
+    }
+}
+
+/// Review crit-mcp-m1 row 1: stdout is a full pipe. A call's line waits
+/// for room before the OS took any byte of it; cancelled then, it is never
+/// written, and the next line is, whole. Both with a blocking and a
+/// nonblocking descriptor.
+#[tokio::test]
+async fn mcp_output_a_call_cancelled_before_a_full_pipe_takes_its_first_byte_writes_nothing() {
+    for nonblocking in [false, true] {
+        let (out, mut read, filler, _tasks) = os_out(true, nonblocking);
+        assert!(filler >= 4096, "the pipe was filled");
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        out.send_for(&json!({"id":99}), &cancelled);
+        until_waits(&out, 1);
+        cancel.send_replace(true);
+        out.send(&json!({"id":100}));
+        let next = line_of(&json!({"id":100}));
+        let mut got = Vec::new();
+        read_until(&mut read, &mut got, filler + next.len());
+        assert!(
+            got[..filler].iter().all(|byte| *byte == b'x'),
+            "nonblocking {nonblocking}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&got[filler..]),
+            String::from_utf8_lossy(&next),
+            "nonblocking {nonblocking}"
+        );
+    }
+}
+
+/// Review crit-mcp-m1 row 1: once the OS took part of a call's line (a
+/// line larger than the pipe), the line is finished although the call is
+/// cancelled, then the next line follows. With a nonblocking descriptor,
+/// the writer is waiting for room in the middle of the line when the call
+/// is cancelled.
+#[tokio::test]
+async fn mcp_output_a_line_a_pipe_took_part_of_is_finished_after_its_call_is_cancelled() {
+    for nonblocking in [false, true] {
+        let (out, mut read, _, _tasks) = os_out(false, nonblocking);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let first = json!({"id":99,"result":{"text":"y".repeat(256 * 1024)}});
+        out.send_for(&first, &cancelled);
+        // The line's first byte: its pipe page stays taken, so the writer
+        // still has no room.
+        let mut got = Vec::new();
+        read_until(&mut read, &mut got, 1);
+        if nonblocking {
+            // Once for the first byte, once with part of the line written.
+            until_waits(&out, 2);
+        }
+        cancel.send_replace(true);
+        out.send(&json!({"id":100}));
+        let mut expected = line_of(&first);
+        expected.extend(line_of(&json!({"id":100})));
+        read_until(&mut read, &mut got, expected.len());
+        assert!(
+            got == expected,
+            "nonblocking {nonblocking}: the line was cut"
+        );
+    }
 }
 
 /// Row 17 (round 2): stdout holds exactly [`output::LINES_MAX`] lines, the
@@ -1344,7 +1490,8 @@ async fn mcp_protocol_initialize_negotiates_each_supported_version() {
         let mut session = start(ROOT);
         session
             .send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize",
-                "params":{"protocolVersion":asked,"capabilities":{}}}))
+                "params":{"protocolVersion":asked,"capabilities":{},
+                    "clientInfo":{"name":"test","version":"0"}}}))
             .await;
         let reply = session.line().await;
         let result = &reply["result"];
@@ -1356,6 +1503,95 @@ async fn mcp_protocol_initialize_negotiates_each_supported_version() {
         assert_eq!(result["serverInfo"]["name"], "via");
         assert!(result.get("instructions").is_none());
     }
+}
+
+/// Review crit-mcp-m1 row 5: an `initialize` without its required members
+/// is `-32602` and leaves the server uninitialized; `ping` and
+/// `tools/list` with params that are no object are `-32602` too.
+#[tokio::test(start_paused = true)]
+async fn mcp_protocol_malformed_params_are_refused_before_the_handshake_changes() {
+    let mut session = start(ROOT);
+    let version = "2025-11-25";
+    let client = json!({"name":"test","version":"0"});
+    for (id, params) in [
+        (1, json!(17)),
+        (2, json!({"protocolVersion":version,"clientInfo":client})),
+        (
+            3,
+            json!({"protocolVersion":version,"capabilities":[],"clientInfo":client}),
+        ),
+        (4, json!({"protocolVersion":version,"capabilities":{}})),
+        (
+            5,
+            json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":"test"}}),
+        ),
+        (
+            6,
+            json!({"protocolVersion":version,"capabilities":{},"clientInfo":{"name":1,"version":"0"}}),
+        ),
+    ] {
+        session
+            .send(&json!({"jsonrpc":"2.0","id":id,"method":"initialize","params":params}))
+            .await;
+        let reply = session.line().await;
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["error"]["code"], -32602, "{params}: {reply}");
+    }
+    session
+        .send(&json!({"jsonrpc":"2.0","id":7,"method":"tools/list"}))
+        .await;
+    let reply = session.line().await;
+    assert_eq!(
+        reply["error"]["code"], -32600,
+        "still uninitialized: {reply}"
+    );
+    session.init().await;
+    for (id, method, params) in [
+        (8, "ping", json!(17)),
+        (9, "tools/list", json!(false)),
+        (10, "ping", json!([])),
+    ] {
+        session
+            .send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        let reply = session.line().await;
+        assert_eq!(reply["id"], id, "{reply}");
+        assert_eq!(reply["error"]["code"], -32602, "{method} {params}: {reply}");
+    }
+    for (id, method, params) in [(11, "ping", json!({})), (12, "tools/list", json!({}))] {
+        session
+            .send(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await;
+        let reply = session.line().await;
+        assert!(reply.get("result").is_some(), "{method}: {reply}");
+    }
+}
+
+/// Review crit-mcp-m1 row 6: a cancellation whose `reason` is no string,
+/// or whose `_meta` is no object, is ignored: the held call still answers.
+#[tokio::test(start_paused = true)]
+async fn mcp_protocol_a_malformed_cancellation_leaves_its_call_running() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session.call(1, "status", json!({})).await;
+    let held = session.request().await;
+    assert_eq!(held.method, "status");
+    for params in [
+        json!({"requestId":1,"reason":{}}),
+        json!({"requestId":1,"reason":7}),
+        json!({"requestId":1,"_meta":5}),
+        json!({"requestId":1,"reason":"ok","_meta":[]}),
+    ] {
+        session
+            .send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":params}))
+            .await;
+    }
+    assert_eq!(session.ping(2).await["id"], 2);
+    held.ok(root_status());
+    session.request().await.ok(root_status());
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1652,6 +1888,14 @@ async fn mcp_deadline_a_wait_queued_behind_another_call_answers_at_its_own_bound
         elapsed >= Duration::from_secs(39) && elapsed <= Duration::from_secs(40),
         "{elapsed:?}"
     );
+    // Review crit-mcp-m1 row 8: the answer is call 2's timeout snapshot.
+    let reply: Value = serde_json::from_str(&sink).expect("JSON");
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        *structured(&reply),
+        json!({"turn":format!("{A}/1"),"terminal":false,"timed_out":true})
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -1666,6 +1910,48 @@ async fn mcp_deadline_with_every_slot_held_the_call_ends_at_d_with_no_socket() {
     assert_eq!(error_kind(&reply), "daemon_unreachable");
     assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_socket");
     assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+}
+
+/// Review crit-mcp-m1 row 7: a wait whose first step timed out and whose
+/// second step crosses D is answered at D with the first step's result,
+/// a success, and logs no error: the next stderr line is a later call's.
+#[tokio::test(start_paused = true)]
+async fn mcp_deadline_a_last_result_answered_at_d_logs_no_error() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let admitted = Instant::now();
+    session
+        .call(
+            1,
+            "wait",
+            json!({"target":format!("{A}/1"),"timeout_ms":40_000}),
+        )
+        .await;
+    session.node_facts().await;
+    session.request().await.ok(session_status(A, ROOT, 1));
+    let first = session.request().await;
+    assert_eq!(first.method, "wait");
+    first.refuse("wait_timeout", json!({}));
+    let second = session.request().await;
+    assert_eq!(second.method, "wait");
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(
+        *structured(&reply),
+        json!({"turn":format!("{A}/1"),"terminal":false,"timed_out":true})
+    );
+    assert_eq!(admitted.elapsed(), Duration::from_secs(40));
+    drop(second);
+    session.call(2, "status", json!({})).await;
+    session.request().await.refuse("not_found", json!({}));
+    assert_eq!(error_kind(&session.reply().await), "not_found");
+    let mut line = String::new();
+    timeout(SAFETY, session.stderr.read_line(&mut line))
+        .await
+        .expect("a diagnostic in time")
+        .expect("read");
+    assert_eq!(line, "via mcp: status: status: not_found\n");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1848,6 +2134,17 @@ async fn mcp_mailbox_ack_then_wait_returns_at_its_bound_from_admission() {
         "the first page reads from the cursor"
     );
     assert_eq!(afters[1], 4, "each step carries next_after");
+    // Review crit-mcp-m1 row 8: the answer is call 2's final page, whose
+    // cursor is the last step's.
+    let reply: Value = serde_json::from_str(&sink).expect("JSON");
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let last = 3 + u64::try_from(afters.len()).expect("small");
+    assert_eq!(*structured(&reply), empty_page("notices", last));
+    for (step, after) in afters.iter().enumerate().skip(1) {
+        let step = u64::try_from(step).expect("small");
+        assert_eq!(*after, 3 + step, "step {step} reads from the one before");
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -1891,6 +2188,92 @@ async fn mcp_mailbox_an_ack_refusal_ends_the_call_without_a_page_read() {
     assert_eq!(error_kind(&reply), "invalid_params");
     assert_eq!(structured(&reply)["error"]["data"]["field"], "through");
     assert_eq!(session.ping(2).await["id"], 2);
+    assert!(!session.requested());
+}
+
+/// Review crit-mcp-m1 row 4: an acknowledgement sent whose reply is lost
+/// (the connection failed after it was written) is `outcome_unknown`, and
+/// no page read follows.
+#[tokio::test(start_paused = true)]
+async fn mcp_mailbox_an_ack_whose_reply_is_lost_is_outcome_unknown() {
+    let mut session = start(ROOT);
+    session.init().await;
+    session
+        .call(1, "mailbox", json!({"wait_ms":5000,"ack_through":3}))
+        .await;
+    session.node_facts().await;
+    let ack = session.request().await;
+    assert_eq!(ack.method, "mailbox/ack");
+    ack.fail_at(Instant::now(), Failure::Lost);
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "outcome_unknown");
+    assert_eq!(
+        structured(&reply)["error"]["data"],
+        json!({"method":"mailbox/ack"})
+    );
+    assert_eq!(session.ping(2).await["id"], 2);
+    assert!(!session.requested(), "no page read after a lost ack");
+}
+
+/// Review crit-mcp-m1 row 4: an acknowledgement sent and held past D (30 s)
+/// is answered `outcome_unknown` at D and drained: its connection stays
+/// open, a queued call waits for its reply, and no page read follows it.
+#[tokio::test(start_paused = true)]
+async fn mcp_mailbox_an_ack_held_past_d_is_outcome_unknown_and_drains() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let admitted = Instant::now();
+    session
+        .call(1, "mailbox", json!({"wait_ms":5000,"ack_through":3}))
+        .await;
+    session.node_facts().await;
+    let ack = session.request().await;
+    assert_eq!(ack.method, "mailbox/ack");
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "outcome_unknown");
+    assert_eq!(admitted.elapsed(), super::tools::PLAIN_BOUND);
+    session.call(2, "status", json!({})).await;
+    assert_eq!(session.ping(9).await["id"], 9);
+    assert!(!ack.closed(), "the sent ack is drained");
+    assert!(!session.requested(), "call 2 waits for the drain");
+    ack.ok(json!({"parent":ROOT,"acked_through":3,"head":3,"pending":0}));
+    let next = session.request().await;
+    assert_eq!(next.method, "status", "no page read after the drained ack");
+    next.ok(root_status());
+    assert_eq!(session.reply().await["id"], 2);
+    assert!(!session.requested());
+}
+
+/// Review crit-mcp-m1 row 4: after a successful acknowledgement, a page
+/// read the daemon never answers ends at D (60 s) as `daemon_unreachable`
+/// carrying `acked_through`; the watched page's connection is closed and
+/// nothing more is sent.
+#[tokio::test(start_paused = true)]
+async fn mcp_mailbox_a_stalled_page_after_an_ack_carries_acked_through() {
+    let mut session = start(ROOT);
+    session.init().await;
+    let admitted = Instant::now();
+    session
+        .call(1, "mailbox", json!({"wait_ms":60_000,"ack_through":3}))
+        .await;
+    session.node_facts().await;
+    let ack = session.request().await;
+    assert_eq!(ack.method, "mailbox/ack");
+    ack.ok(json!({"parent":ROOT,"acked_through":3,"head":5,"pending":2}));
+    let page = session.request().await;
+    assert_eq!(page.method, "mailbox");
+    let reply = session.reply().await;
+    assert_eq!(reply["id"], 1);
+    assert_eq!(error_kind(&reply), "daemon_unreachable");
+    assert_eq!(
+        structured(&reply)["error"]["data"],
+        json!({"reason":"no_reply","acked_through":3})
+    );
+    assert_eq!(admitted.elapsed(), Duration::from_secs(60));
+    assert_eq!(session.ping(2).await["id"], 2);
+    assert!(page.closed(), "the watched page is closed at D");
     assert!(!session.requested());
 }
 
@@ -2367,6 +2750,9 @@ struct ScriptedSocket {
     accepted: Arc<AtomicUsize>,
     release: Arc<tokio::sync::Notify>,
     delivered: Arc<std::sync::Mutex<Option<bool>>>,
+    /// While set, every connection is closed after its first line, before
+    /// any reply: a daemon whose socket slots are all taken.
+    refusing: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Answers `hello` and `daemon/status` with what `replies` builds from the
@@ -2398,24 +2784,27 @@ fn scripted_socket_holding(
     let delivered = Arc::new(std::sync::Mutex::new(None));
     let release = Arc::new(tokio::sync::Notify::new());
     let statuses = Arc::new(AtomicUsize::new(0));
+    let refusing = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let replies = Arc::new(replies);
     let daemon = (
         Arc::clone(&methods),
         Arc::clone(&accepted),
         Arc::clone(&release),
         Arc::clone(&delivered),
+        Arc::clone(&refusing),
     );
     tokio::spawn(async move {
-        let (seen, accepted, release, delivered) = daemon;
+        let (seen, accepted, release, delivered, refusing) = daemon;
         while let Ok((stream, _)) = listener.accept().await {
             accepted.fetch_add(1, Ordering::SeqCst);
-            let (seen, delivered, release, statuses, replies, store) = (
+            let (seen, delivered, release, statuses, replies, store, refusing) = (
                 Arc::clone(&seen),
                 Arc::clone(&delivered),
                 Arc::clone(&release),
                 Arc::clone(&statuses),
                 Arc::clone(&replies),
                 store.clone(),
+                Arc::clone(&refusing),
             );
             tokio::spawn(async move {
                 let (read, mut write) = stream.into_split();
@@ -2424,6 +2813,9 @@ fn scripted_socket_holding(
                     let request: Value = serde_json::from_str(&line).expect("request");
                     let method = request["method"].as_str().unwrap_or_default().to_owned();
                     seen.lock().expect("methods").push(method.clone());
+                    if refusing.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let paused = method == "daemon/status"
                         && Some(statuses.fetch_add(1, Ordering::SeqCst)) == hold;
                     if paused {
@@ -2453,6 +2845,7 @@ fn scripted_socket_holding(
         accepted,
         release,
         delivered,
+        refusing,
     }
 }
 
@@ -2604,7 +2997,7 @@ fn served_by(daemon: &ScriptedSocket) -> Session {
     let server = tokio::spawn(serve(
         Arc::new(context),
         server_in,
-        server_out,
+        Stdout::Writer(Box::new(server_out)),
         server_err,
         limits(),
     ));
@@ -2688,4 +3081,60 @@ async fn mcp_store_check_of_a_cancelled_wait_drains_on_one_real_socket() {
 #[tokio::test]
 async fn mcp_store_check_held_past_d_drains_on_one_real_socket() {
     store_check_held_on_real_sockets(false).await;
+}
+
+/// Review crit-mcp-m1 row 3: every socket slot stays taken until D (2 s):
+/// three servers poll the same refusing daemon at once, each through the
+/// real transport and its call's executor. Each call is answered at its
+/// D, no later than half a second after, `daemon_unreachable` with
+/// `no_socket`; nothing but `hello` reached the daemon. Once slots free
+/// up, each server's next call is served.
+#[tokio::test]
+async fn mcp_deadline_contention_through_d_ends_each_poller_at_d_with_no_socket() {
+    let daemon = scripted_socket(tree_daemon);
+    daemon.refusing.store(true, Ordering::SeqCst);
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        let mut session = served_by(&daemon);
+        session.init().await;
+        sessions.push(session);
+    }
+    let admitted = std::time::Instant::now();
+    for session in &mut sessions {
+        session
+            .call(
+                1,
+                "wait",
+                json!({"target":format!("{A}/1"),"timeout_ms":2_000}),
+            )
+            .await;
+    }
+    for session in &mut sessions {
+        let reply = session.reply().await;
+        let elapsed = admitted.elapsed();
+        assert_eq!(reply["id"], 1);
+        assert_eq!(error_kind(&reply), "daemon_unreachable", "{reply}");
+        assert_eq!(structured(&reply)["error"]["data"]["reason"], "no_socket");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed < Duration::from_millis(2_500),
+            "{elapsed:?}"
+        );
+    }
+    let methods = daemon.methods();
+    assert!(
+        methods.len() >= 3 * 4 && methods.iter().all(|method| method == "hello"),
+        "each poller retried, and sent only hello: {methods:?}"
+    );
+    daemon.refusing.store(false, Ordering::SeqCst);
+    for session in &mut sessions {
+        session.call(2, "status", json!({})).await;
+        let reply = session.reply().await;
+        assert_eq!(reply["id"], 2);
+        assert_eq!(reply["result"]["isError"], false, "{reply}");
+    }
+    let methods = daemon.methods();
+    assert!(
+        !methods.iter().any(|method| method == "wait"),
+        "{methods:?}"
+    );
 }

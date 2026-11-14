@@ -21,6 +21,10 @@ round 2 made the Store check an exchange of its own with the gate before
 every exchange (§2.3); round 3 drained the restart's `daemon/stop` too and
 answers an unsent mutation at D `daemon_unreachable` (§3.6, §5.3), and fixed §2.1's and §5.3's stdout rules (exact
 bounds, writer failure, cancellation up to the first accepted byte).
+Its critical review (crit-mcp-m1) made that byte the first one the OS
+accepted, with stdout written directly (§5.3), had the auto-started
+daemon reaped (§2.3), and checked request and cancellation params
+(§2.1).
 
 **Rule for every choice below: the smallest mechanism that lets an agent
 delegate through VIA without gaining authority or bounds.** "C1 §n" refers
@@ -75,10 +79,16 @@ a server restart rests on caller-supplied keys (§4.3).
   prompts, sampling, elicitation, logging or tasks.
 - **Requests served:** `initialize`, `ping`, `tools/list`, `tools/call`.
   Any other request (it has an `id`) gets `-32601`; a request before
-  `initialize` gets `-32600`.
+  `initialize` gets `-32600`. `params` that are not an object get
+  `-32602`, and so does an `initialize` without `protocolVersion`,
+  `capabilities` (an object) or `clientInfo` with a string `name` and
+  `version`; the server then stays uninitialized.
 - **Notifications** (no `id`) **never get a response.** Served:
   `notifications/initialized`, `notifications/cancelled` (§5.3). Any other
-  notification, and a malformed or unmatched cancellation, is ignored.
+  notification, and a malformed or unmatched cancellation, is ignored. A
+  cancellation is malformed unless its `params` is an object whose
+  `requestId` is a string or number, whose `reason`, when given, is a
+  string, and whose `_meta`, when given, is an object.
 - **Server info:** `{name: "via", version: <binary version>}`. No
   `instructions` text (owner question Q2).
 - **End:** stdin EOF shuts the server down at once (§5.3); exit 0.
@@ -136,7 +146,10 @@ a server restart rests on caller-supplied keys (§4.3).
   runtime §6.1). Injected: the absolute path in the credential file (§6.2).
 - **Starting the daemon.** Standalone: as the CLI does (auto-start, and the
   CLI's idle-restart on `version_mismatch` when the Store path matches).
-  Injected: never; a missing daemon is `daemon_unreachable`.
+  A daemon the server started, also one whose startup a call gave up on,
+  is waited for by a thread of its own, so that its exit (idle, or a
+  restart) leaves no zombie; the server never stops it, and it outlives
+  the server. Injected: never; a missing daemon is `daemon_unreachable`.
 - **After every `hello`**, before anything else is sent on the connection:
   the guard (§2.4), with `hello`'s `daemon_pid`, or the socket peer's pid
   when `hello` names none (a `version_mismatch` reply), so that no restart
@@ -402,7 +415,8 @@ the `mailbox`'s; `events` is for one session's lifecycle records.
 Only for messages the server cannot treat as a tool call: a malformed
 request envelope (no `name`, `arguments` not an object), an unknown tool
 name, a request method of §2.1 not served, a request before `initialize`,
-an invalid frame (§2.1). Codes `-32600`, `-32601`, `-32602`.
+`params` of §2.1's wrong shape, an invalid frame (§2.1). Codes `-32600`,
+`-32601`, `-32602`.
 
 ### 4.2 Tool execution errors (`isError: true`)
 
@@ -508,11 +522,19 @@ take 20 s (`intake.rs` `DISCOVERY_BOUND`).
 
 **Cancellation.** On `notifications/cancelled` for an admitted call the
 server sends no response for it (MCP cancellation): no line of the call
-is queued after it, and a line already queued is dropped unless stdout
+is queued after it, and a line already queued is dropped unless the OS
 has already accepted part of it, also when the call has ended meanwhile
-and while the writer waits for stdout to take the line's first byte. A
-line stdout accepted in part is finished, since a partial line would break
-the framing of every later one. The same holds for the server's own answer
+and while the writer waits for stdout to take the line's first byte. The
+server writes its stdout descriptor directly, from a thread, with no
+buffer of its own: for a call's line the writer waits until stdout
+reports room (`poll`), checks the call's cancellation, and only then
+makes the `write` that gives the OS the line's first byte. That check is
+the boundary honoured: a cancellation the server applied before it drops
+the line. (Another writer to the same pipe, such as a stderr redirected
+into it, could take the room between the check and the `write`; the
+line then waits inside that `write` and is written.) A line the OS
+accepted in part is finished, since a partial line would break the
+framing of every later one. The same holds for the server's own answer
 to a call (`expired`, `server_busy`, `invalid_params` or a refused
 envelope): a cancellation of its id drops it while stdout holds it. A
 cancelled call sends no further C1 exchange (§2.3); one whose reply is
